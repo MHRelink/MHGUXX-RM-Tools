@@ -29,3 +29,12 @@
 
 - **Windows 端**：通过临时个人镜像跑 `workbench.yml`（见下节）；Linux 端已本地实测；未在真实 Windows 桌面交互测试。
 - 未实现：Audit/Pack 按钮、原生文件对话框、外部/内置代码编辑器、启动 Relink + 日志采集、API 详情/插入片段、Monster-Ports 面板、中文 UI（当前英文；`--cjk-font` 可加载 CJK 字体）、键盘快捷键等。
+
+## 跨平台 CI（M2 提交 `6ae3a19`）
+
+- 临时个人镜像 `MEKCCK/rm-tools-ci`（org `MHRelink` Actions 仍禁用）：
+  - `RM Workbench build`（`.github/workflows/workbench.yml`）run **`52520252287`**：**ubuntu-latest + windows-latest 均 success**（CMake FetchContent 静态 SDL3 3.4.18 + ImGui/nlohmann → 构建 `rmworkbench` → clone 公开 `MHGUXX-Relink` → `--self-test`：mods=19/heáo-f1/catalog 计数/check+inspect OK）；Windows 端编译使用 runner 的 MinGW-w64 g++，Linux 端使用 clang/g++（X11 依赖通过 apt 安装）。
+  - `RM tools tests` run `52519035222`：6/6 jobs success（ubuntu/windows × Python 3.10/3.12/3.13，31 tests）。
+  - 临时镜像已删除。
+- 首次 CI 暴露并修复：① vendor 的 nlohmann 头需 `-I third_party`（不是 `-I third_party/nlohmann`；本机因系统装有 nlohmann 未暴露）；② Linux FetchContent SDL3 需 X11/Wayland 开发库（workflow 安装 `libx11-dev … libxtst-dev libxrender-dev libxinerama-dev` 等）。
+- 本地（Linux）`rmworkbench --self-test`、离屏/真实显示 GUI、截图均通过；未在真实 Windows 桌面交互测试（仅 CI 构建+无窗口自测）。
