@@ -39,3 +39,12 @@
 ## 跨平台 CI
 
 - 见 CI 记录追加（提交后补充）：临时个人镜像 `MEKCCK/rm-tools-ci`；预期 tests 405（ubuntu/windows × Python 3.10/3.12/3.13）与 Workbench 双平台构建 + 全部自检。
+
+## 跨平台 CI（提交 `512d1cb`）
+
+- 临时个人镜像 `MEKCCK/rm-tools-ci`（org Actions 仍禁用；与本批作者 CI 验证用的临时仓库无关，作者临时仓库已删）：
+  - `RM Workbench build` run **`52584223727`**：**ubuntu-latest + windows-latest 均 success**（FetchContent SDL3；`--self-test-install` / `--self-test-authoring` / `--self-test-locale` / 完整 `--self-test`；Windows 端覆盖 Insert snippet / Ports 表单 helper 断言与全部既有检查）。
+  - `RM tools tests` run **`52584223682`**：**6/6 jobs success**（ubuntu/windows × Python 3.10/3.12/3.13；**405 tests**）。
+  - 首次运行（`4b54889`）tests 仅 Windows 失败 4 项：① `test_distribution` 三例安装文件对比：fixture 中 locale 强制 LF 而 fake 安装 `write_text` 在 Windows 写 CRLF → fixture 改平台原生换行使 fake 文本安装往返一致；② `test_ports_extra::test_preflight_map_port_template_validation`：Windows 大小写不敏感使 `Q0011210.arc` 解析到已有小写文件而通过 → preflight 先用**原始参数文件名**做大小写敏感校验（同时保留 resolve 后校验防符号链接）；修复后（`512d1cb`）全绿。
+  - 临时镜像已删除。
+- 本地 Linux：405 tests OK；真实 index/install/release --with-index、ports dry-run、Workbench 独立重建+全自检/截图均通过；`.work/` 清理；`/tmp` 无我方文件。
