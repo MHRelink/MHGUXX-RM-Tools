@@ -85,3 +85,8 @@
   - `--self-test --ports <Monster-Ports>`：`… install=ok launch=ok api_matches=12 ports=6`；
   - 构建成功；未在真实 Relink 上点击 Launch/Install（本地 Relink `build/mhguxx-relink` 存在，但启动游戏需要游戏数据/桌面会话；仅验证了 detached 启动/日志/安装复制逻辑）。
 - 未实现：外部编辑器/代码编辑器、API 插入代码片段、Ports 构建按钮（仅只读列表/加载）、Pack 签名密钥管理、实时日志 tail/错误高亮、快捷键/主题细节。
+
+## 跨平台 CI（M2 后续 3 提交 `025cb66`）
+
+- 临时个人镜像 `MEKCCK/rm-tools-ci`：`RM Workbench build` run **`52530071611`**：**ubuntu-latest + windows-latest 均 success**（构建 + `--self-test`，含假游戏根 install 与 Python detached launch/日志捕获 `install=ok launch=ok`）；`RM tools tests` run **`52530071513`**：6/6 jobs success（31 tests）。临时仓库已删除。
+- 本地 Linux：`--self-test`（`install=ok launch=ok api_matches=12`；带 `--ports` 时 `ports=6`）通过；`.work/` 清理；`/tmp` 无我方文件。
