@@ -1,0 +1,72 @@
+# MHGUXX-RM-Tools 路线图（RM API 模组开发工具）
+
+> 范围：只做 **MHGUXX-Relink Runtime Mods（RM API）** 模组开发链。
+> 明确不做：Forge/NRO/MHguSDK 开发与打包、ARC/纹理/模型/音频/资产编辑器、游戏数据与运行时实现。
+> 复用原则：**先复用现成工具，不重复造**——Relink SDK 的 `rmod_*` 和 `MHGUXX-Monster-Ports` 的 `registry/build_menu/build_port` 等继续留在原仓库；本仓库通过 `rmtool` 发现并调用它们。
+
+## M0 — 仓库、CLI 内核与现成工具复用（已完成，2026-12-29）
+
+- 私有仓库 `MHRelink/MHGUXX-RM-Tools` 建立；范围/架构/贡献指南。
+- `rmtool` CLI（Python 3 标准库）：
+  - `doctor`：Python、Relink 检出、核心 `rmod_*.py`、RM API 文档、可选工具链（git/Rust/wasm32/clang/wamrc）、可选 Monster-Ports 检出/工具。
+  - `info`：Relink / Monster-Ports 版本、工具状态、文档/源码统计。
+  - `new` / `list` / `check` / `audit` / `pack`：严格代理上游 SDK 工具，保持行为一致。
+  - `api`：跨 `docs/RUNTIME-MODS-*.md`、`sdk/runtime-mod/` 头文件/Lua 库/示例的只读检索。
+  - `ports`：复用 Monster-Ports 现成工具（`info`、`list`、`check`、`render`、`reserve`、`build`、`menu`、`map-port`、`run TOOL`）；运行 cwd 为 Monster-Ports 根；不搬代码、不改 Monster-Ports。
+- `make test`：假 Relink + 假 Monster-Ports 单元测试（19 tests），不依赖游戏数据/网络；`TMPDIR=.work/tmp`（不写 `/tmp`）。
+- 真仓库联调：当前 Relink + Monster-Ports `doctor/info/api/ports list/check/render/new/check/audit/pack/verify` 通过；见 `docs/evidence/2026-12-29-m0.md`。
+
+## M1 — RM API 目录、模板与诊断增强
+
+目标：让作者在开始写代码前/写代码时就能查清「有哪些 API、怎么写、哪里错了」。
+
+- **API 目录（机器可读）**：从 Relink 文档/SDK 提取 `hooks`、`events`、`monster ops`、`content` 字段、`manifest` 键、错误码/常量、示例引用；`rmtool api --json` 可查结构；`rmtool api <symbol>` 给出用法/所在文档/示例。
+- **模板库**：`rmtool new --template` 覆盖：
+  - `lua-hello` / `lua-hook` / `lua-content` / `lua-ui` / `lua-monster-controller`
+  - `wasm-c` / `wasm-rust`（对应 `examples/wasm-hello`、`examples/wasm-rust`）
+  - `native-c`（`mod_native.h`）
+  - 内容批次（weapon/armor/item/quest/map/monster/style）与 `content.json`/`mhgu.lua` 起步
+  - 模板与上游 SDK 版本/ABI 对齐；生成后自动跑 `rmod_check`。
+- **诊断增强**：`rmtool check/audit` 的结构化输出（`--json` 包装/汇总），常见错误解释与修复建议；对 WASM/Native 产物的静态检查（导入/导出、ABI 版本、依赖声明）。
+- **Monster-Ports 工具桥接增强**：`rmtool ports` 增加环境检查（工具链/ABI 头/NDK）、`ports list --json` 包装（解析 registry 输出）等；仍以 Monster-Ports 为权威。
+- **兼容性**：记录/校验目标 Relink 版本与 ABI v17 / 导出 59；不满足时给出明确提示（不静默降级）。
+- **非目标**：不生成 Forge NRO；不复制上游 SDK 实现；不做游戏资产。
+
+## M2 — RM Workbench 桌面工作台（C++/ImGui + Vulkan，参考 Relink/内部 Viewer 的完成度）
+
+目标：给 RM 模组作者一个本地桌面工作台（不是资产/模型查看器）。
+
+- 技术栈：C++ / Dear ImGui / SDL3 + Vulkan（与 Relink 一致；UI 可独立于游戏运行；不引入游戏代码/资产）。
+- 首期界面：
+  - 项目树：打开本地整合工作区（RM mod 目录 + 可选的 Monster-Ports 配方/构建输出）；显示 `mod.ini`、Lua/WASM/Native 源文件、`content.json`、资源/示例。
+  - 清单检查器：`[mod]` 元数据/依赖/版本/kind/api/game 字段可视化编辑，保存前校验。
+  - API 面板：M1 目录的搜索/筛选/详情/一键插入片段。
+  - 代码/片段区：打开/编辑源文件（优先调用外部编辑器或内置轻量编辑器；不重造 IDE）。
+  - 诊断面板：运行 `rmod_check`/`rmod_audit`，按文件/行聚合错误与警告，点击跳转。
+  - 构建/打包/运行：调用 `rmod_pack.py` 与 Monster-Ports 的 `build_menu.py`/`build_port.py`；可选启动本地 Relink + 该 mod，抓取 `log.txt`/RM 错误并回显（需要用户自备游戏与 Relink）。
+- 与 `rmtool` 的关系：Workbench 通过 `rmtool` 的 JSON/CLI 或共享 Python 侧逻辑复用同一套定位/检查/检索/`ports` 调用；不重复实现 SDK/移植构建器规则。
+- 非目标：不做 3D 资产预览/编辑、不做 Forge 插件开发。
+
+## M3 — 创作加速与本地测试回路
+
+- **内容/参数构建器**：武器/防具/道具/护石/任务/地图/怪物/风格/控制器/UI 的表单化或批量 JSON/Lua 生成（底层仍输出 RM API 原生清单/批次，便于审查和 diff）。
+- **本地测试辅助**：`rmtool test`/Workbench 一键把 mod 放到运行时目录、启动 Relink（需用户配置游戏路径）、采集日志/错误/`rmod_list` 状态；不修改存档；提供最小无头/模拟检查。
+- **多语言/本地化**：7 语言文案的校验与批量填充（上游 8 语言列表、RM 文案键）。
+- **依赖/预设**：依赖图/版本范围/冲突预检；预设/示例库；`rmod_new` 模板画廊。
+- **调试**：常见失败（bad-game/bad-api/bad-version/bad-range/bad-lua/bad-wasm/缺失导出/内容拒绝）的定位提示；冲突/审计摘要；与 Monster-Ports 的 `registry check` 联动。
+
+## M4 — 分发、审核与文档
+
+- `rmod_pack` 的 `keygen/pack/verify/index/install` 流程整合进 `rmtool`/Workbench（已有上游能力，做批处理/引导/报告）。
+- 发布/审核清单、CI 模板（author repo 的 check/audit/pack）、`--json` 报告与可复现产物。
+- 教程/示例站/模板库维护；与 Relink `RUNTIME-MODS-GUIDE.md`/`RUNTIME-MODS-API.md` 单源同步。
+- **可选共存检查（非核心）**：如确有必要，仅检测宿主机是否存在 Forge 插件/NRO、提示可能的行为冲突；不做 Forge 开发/打包，不把它混进 RM API 主线。
+
+## 跨里程碑原则
+
+1. **上游单源**：RM API/规范/SDK 以 `MHGUXX-Relink` 为准；Monster-Ports 的垂直构建/登记以 `MHGUXX-Monster-Ports` 为准；工具只编排/索引/呈现，不另立规则。
+2. **先复用**：现成工具留在原仓库，不复制/不 fork；只通过 `rmtool` 发现与调用；需要改动垂直工具时到对应仓库提 PR。
+3. **无游戏数据**：仓库与 CI 不包含、不下载、不生成游戏原始资产/存档；测试用假数据/合成数据。
+4. **RM-only**：不引入 Forge/NRO/MHguSDK 依赖；不复制 SDK 内部资产工具。
+5. **可测试、可脚本化**：CLI 输出支持 `--json`；任务尽量可用脚本/CI 重复验证。
+6. **临时文件在仓库 `.work/`**：本地测试/构建把 `TMPDIR` 指向 `.work/tmp`（`Makefile` 已设置），不占用用户 `/tmp`；`.work/` 已 gitignore。

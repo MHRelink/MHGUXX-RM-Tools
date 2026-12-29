@@ -1,0 +1,82 @@
+# 架构说明（M0）
+
+## 1. 定位
+
+`MHGUXX-RM-Tools` 是 **Runtime Mods（RM API）** 模组作者的开发工具层，不是游戏运行时、不是 SDK 的 fork、不是资产编辑器。
+
+权威来源：
+- **`MHGUXX-Relink`**：运行时、RM SDK（`sdk/runtime-mod/`：`mod_api.h`、`rmod_wasm.h`、`lib/*.lua`、`examples/`、`rmod_new.py`/`rmod_list.py`/`rmod_check.py`/`rmod_audit.py`/`rmod_pack.py`）与文档（`docs/RUNTIME-MODS-*.md`）。
+- **`MHGUXX-Monster-Ports`**：现成的垂直构建/登记工具（`tools/registry.py`、`build_menu.py`、`build_port.py`、`map_port.py`、`quest.py`、`fourth_gen.py`、`pub_quests.py`、`arc_tool.py`、`texwrite.py`、`tower_icons.py`、`source_check.py`）及 `ports/` 配方、`menu/`、`tests/`、CI。
+
+本仓库只做**作者工具/体验层**：定位并严格调用上述两处工具、索引文档、提供统一 CLI/JSON 和未来的桌面 Workbench；不复制、不 fork、不改写它们。
+
+## 2. 边界与不做的事
+
+- **Forge 无关**：不调用 Forge API、不读 Forge 内部状态、不生成 `.nro`/Forge 清单；`mods/nativeNX/plugins` 不在工具写入范围。上游文档/示例里的 `forge-*` 命名是历史/兼容命名，不是本工具的 Forge 集成。
+- **资产工具不在核心范围**：ARC/纹理/模型/动画/音频/任务等资产编辑由 SDK 内部工具或其他仓库负责；`ports run arc-tool/texwrite/tower-icons` 只是透传 Monster-Ports 已有工具，不是本仓库开发资产编辑器。
+- **不改上游仓库**：`rmtool` 不写 `MHGUXX-Relink` 或 `MHGUXX-Monster-Ports` 检出；`api` 只读；Relink 命令调用上游脚本；ports 命令调用 Monster-Ports 脚本。需要改动时到对应仓库提 PR。
+- **不含游戏数据**：不下载/不打包/不生成游戏原始文件、存档；测试只用假目录/合成文本。
+- **不运行不可信 mod**：M0 只做静态/工具链编排；未来的运行/测试功能必须由作者显式触发并提示风险（RM API 信任模型见上游 API 文档）。
+
+## 3. M0 组件
+
+```
+rmtool/
+  cli.py        argparse 子命令；用户交互/输出；错误码；原始参数透传
+  relink.py     discover_relink()：--relink / MHGUXX_RELINK / cwd 向上 / 同级 MHGUXX-Relink
+                RelinkRepo：工具路径/存在性、git 版本、run_tool()（继承调用方 cwd）
+  ports.py      discover_ports()：--ports / MHGUXX_MONSTER_PORTS / cwd 向上 / 同级 MHGUXX-Monster-Ports
+                PortsRepo：工具别名/存在性、run_tool()（cwd=Monster-Ports 根，python -B）
+  apiindex.py   api_files()：docs/RUNTIME-MODS-*.md + sdk/runtime-mod/**（md/h/lua/c/rs）
+                search() / headings() / stats()：只读检索与统计
+```
+
+### 3.1 检出定位
+
+Relink 与 Monster-Ports 采用同一优先级：
+1. 显式 `--relink` / `--ports`；
+2. 环境变量 `MHGUXX_RELINK` / `MHGUXX_MONSTER_PORTS`；
+3. 当前工作目录及其父目录（含标记文件）；
+4. 本仓库同级/上层目录的 `MHGUXX-Relink` / `MHGUXX-Monster-Ports`。
+
+细节：
+- **显式或环境变量指定时是严格的**：路径不是对应检出就直接报错，不再回退；自动搜索（cwd/同级）找不到才报“请指定”。
+- Relink 标记：`sdk/runtime-mod/rmod_check.py`；也接受 `.../sdk/runtime-mod` 路径并规范化为仓库根。
+- Monster-Ports 标记：`tools/registry.py` 且 `tools/build_menu.py`。
+- 不自动 clone/下载任何仓库。
+
+### 3.2 子命令编排
+
+- **Relink SDK**：`new`/`list`/`check`/`audit`/`pack` 把参数转发给 `RelinkRepo.run_tool()`，继承调用方 cwd（因此 `rmtool new --dest mods` 落在你当前目录下），透传 stdout/stderr/退出码；`rmtool` 不重写规则。`pack` 与 `ports <action>` 之后的参数**按原顺序原样透传**（通过 `parse_known_args` 收集 unknown tokens），因此 `--relink`/`--ports` 放在子命令前或使用环境变量。
+- **Monster-Ports**：`rmtool ports <action>` 调用 `PortsRepo.run_tool()`，子进程 **cwd=Monster-Ports 根**（其脚本按根解析 `tools/`、`ports/`、`menu/`），以 `python -B` 运行避免写入 `__pycache__`；参数里的相对路径相对 Monster-Ports 根，推荐传绝对路径。
+  - 映射：`ports list/check/render/reserve` → `tools/registry.py <action>`；`ports build` → `tools/build_port.py`；`ports menu` → `tools/build_menu.py`；`ports map-port` → `tools/map_port.py`；`ports run TOOL` → 任意 `tools/<script>.py`（`registry`、`build-menu`、`build-port`、`map-port`、`quest`、`fourth-gen`、`pub-quests`、`arc-tool`、`texwrite`、`tower-icons`、`source-check`，支持 `build_menu`/`.py` 等别名）。
+- **`api`**：`search()` 按行匹配全部查询词（大小写不敏感），输出 `相对路径:行号: 文本`；`--json` 结构化；无查询列 `docs/RUNTIME-MODS-API.md` 标题。
+- **`doctor`**：固定检查清单（Python/可选工具链/Relink 检出/核心工具/文档/可选 Monster-Ports 检出与工具）；Relink 缺失或核心工具/API 文档缺失为 error；Monster-Ports 仅在显式指定/环境变量指定时缺失算 error，否则为 warn（可选复用）；`ok=false` 退出码 1。
+- **`info`**：Relink/Monster-Ports 路径、git 版本、工具存在性/列表、文档/源码统计。
+
+### 3.3 退出码约定
+
+| 退出码 | 含义 |
+|---|---|
+| 0 | 成功（`api` 无查询列标题、或找到匹配） |
+| 1 | 检查失败/未找到匹配（`doctor` 有 error、`api` 查询无结果、上游脚本返回 1） |
+| 2 | 用法错误 / 检出未找到 / 核心工具缺失 / `new` 不支持 kind / `ports run` 工具不存在 |
+
+## 4. 未来组件（M1/M2）
+
+- **API 目录（M1）**：从 Relink 文档/SDK 生成机器可读 JSON（hooks/events/ops/content 字段/manifest/常量/示例链接），`rmtool api --json` 扩展为查询接口；模板库与诊断增强复用该目录。
+- **Workbench（M2）**：C++ / ImGui / SDL3 / Vulkan 桌面应用（与 Relink 一致的 UI 技术栈；只做 RM 作者工作台）。通过 `rmtool` 的 JSON/CLI 或共享 Python 侧逻辑完成定位/校验/检索/`ports` 调用；不复制上游规则，不在 Workbench 内嵌游戏运行时。首期视图：项目树、清单检查器、API 面板、诊断面板、构建/打包/运行日志。
+- **Monster-Ports 复用边界**：垂直构建器（`build_menu`/`build_port`/`map_port` 等）继续由 Monster-Ports 维护；M1 只增加桥接/检查/JSON 包装。未来若某通用组件稳定且需要多处复用，再评估抽取到本仓库并让 Monster-Ports 依赖（当前不做迁移）。
+- **本地测试回路（M3）**：需要用户显式配置游戏路径；只启动/收集日志，不修改存档、不内置游戏文件；运行前提示 RM mod 的信任/安全边界。
+
+## 5. 测试与临时文件
+
+- `make test` 导出 `TMPDIR=$(CURDIR)/.work/tmp`，使用 `unittest` + 临时假 Relink/假 Monster-Ports 目录；不依赖网络/游戏数据/上游仓库。19 tests 覆盖 doctor（含 strict/optional ports）、info、new/list/check/audit/pack 透传与退出码、api 搜索/标题/JSON、ports info/list/check/render/reserve/build/menu/map-port/run 与未知工具错误。
+- 仓库 `.work/` 为 gitignore 的本地工作目录（临时文件/日志），不提交。
+- 不用 `/tmp` 存构建/测试大文件；本地开发请把 `TMPDIR`/输出目录放在 `.work/` 下（`Makefile` 已设置）。
+
+## 6. 版本/兼容
+
+- `rmtool` 版本见 `rmtool/__init__.py`（M0：0.1.0）。
+- Relink 侧版本通过 `git describe` 探测用于 `info`/后续兼容性提示；工具不强制某个精确版本，但 M1 起模板/目录会显式声明验证过的 Relink 版本 + ABI v17/59 导出基线。
+- Monster-Ports 工具协议：`rmtool ports` 只依赖其脚本路径与 CLI 参数（`registry.py` 子命令、`build_menu.py`/`build_port.py` 等），不导入其内部模块；Monster-Ports 升级时以脚本接口为准，并在联调记录中注明验证版本。

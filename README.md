@@ -1,0 +1,104 @@
+# MHGUXX-RM-Tools
+
+**MHGUXX-Relink Runtime Mods (RM API) 模组开发工具**
+
+面向 [MHGUXX-Relink](https://github.com/MHRelink/MHGUXX-Relink) **Runtime Mods（RM API）** 作者的开发工具仓库：项目脚手架、API 检索、静态校验/审核、打包/签名/安装、以及现成怪物移植工具的统一复用入口（后续还有 RM Workbench 桌面工作台）。
+
+> **范围（RM-only）**
+> - 只服务 **RM API** 模组：`runtime_mods/<id>/`、`mod.ini`、Lua `rm.*`、WASM（`rmod_wasm.h`）、Native（`RmHostApi` v17 / `mod_native*.h`）、内容注册/控制器/怪物/UI/事件/音频等。
+> - **不包含 Forge**：不做 Forge `.nro` 插件/内容 NRO、不依赖 MHguSDK/Forge、不带 Forge 打包。Forge 与 RM 是两套独立加载器（`runtime/runtime_mod.c`：*Forge is untouched and unbridged*）；`forge-bridge`/`rm.forge_content`/`obtain.forge` 分别是历史命名、兼容别名和游戏内工房配方，均不代表 Forge 依赖。未来最多做一个可选的“Forge 共存提示”，不进核心流程。
+> - **不做资产/模型编辑器**：ARC/纹理/模型/音频查看与编辑不属于本仓库核心；本仓库只做 RM 模组开发。
+> - 不包含任何游戏数据或游戏文件；需要自备合法游戏 dump 与 `MHGUXX-Relink` 源码。
+
+## 与其他仓库的关系
+
+- **`MHGUXX-Relink`**（权威来源）：RM 运行时、SDK（`sdk/runtime-mod/`：`rmod_*.py`、`mod_api.h`、`rmod_wasm.h`、`lib/*.lua`、`examples/`）和在线文档（`docs/RUNTIME-MODS-*.md`）。`rmtool` 只定位并调用它，不改写、不复制 SDK 规则。
+- **`MHGUXX-Monster-Ports`**（现成垂直工具，**直接复用，不搬代码**）：怪物移植构建器与登记/目录工具继续留在该仓库维护；`rmtool ports` 作为统一入口，按需发现并调用：
+  - `tools/registry.py`：登记/冲突检查/`hunts.tsv` 渲染/`check --mods`
+  - `tools/build_menu.py`：酒馆菜单 Native RM 模组双平台构建 + ZIP 打包
+  - `tools/build_port.py`：按 `ports/<id>/recipe.py` 生成怪物移植 RM 模组
+  - `tools/map_port.py`、`quest.py`、`fourth_gen.py`、`pub_quests.py`：任务/地图/4G 狩猎资源生成
+  - `tools/arc_tool.py`、`texwrite.py`、`tower_icons.py`：移植用资产辅助（不是 RM API 核心）
+  - `tools/source_check.py`、`tests/`、CI
+- **Forge / MHguSDK**：无关；不要求、不调用、不打包。
+
+## 现状（M0）
+
+- 私有仓库 `MHRelink/MHGUXX-RM-Tools`；`rmtool` CLI（Python 3.9+ 标准库，无第三方依赖）：
+  - `doctor`：检查 Python、Relink 检出/核心 SDK/文档、可选工具链（git/Rust/wasm32/clang/wamrc）、以及可选的 Monster-Ports 检出/工具。
+  - `info`：显示 Relink / Monster-Ports 检出、版本、工具与 RM API 文档统计。
+  - `new` / `list` / `check` / `audit` / `pack`：代理上游 `rmod_new.py` / `rmod_list.py` / `rmod_check.py` / `rmod_audit.py` / `rmod_pack.py`。
+  - `api`：只读检索 Relink 的 RM API 文档、SDK 头文件/Lua 库/示例（`--json` 可用）。
+  - `ports`：复用 Monster-Ports 现成工具——`info`、`list`、`check`、`render`、`reserve`、`build`、`menu`、`map-port`，以及通用 `run TOOL`。
+- 测试：`make test`（19 tests；假 Relink + 假 Monster-Ports，无游戏数据，`TMPDIR=.work/tmp`，不写 `/tmp`）。
+- 真机/真仓库联调：已用当前 `MHGUXX-Relink`（`1.0-preview-8-g3fe0704b`）与 `MHGUXX-Monster-Ports` 跑通 `doctor`/`info`/`api`/`ports info/list/check/render`/`new`/`check`/`audit`/`pack`/`verify`，记录见 [`docs/evidence/2026-12-29-m0.md`](docs/evidence/2026-12-29-m0.md)。
+
+后续计划：RM API 目录/模板/诊断增强（M1）、RM Workbench 桌面工作台（M2，C++/ImGui + Vulkan/Relink 风格）、创作加速与本地测试回路（M3）、分发/审核/文档（M4）。详见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
+
+## 快速开始
+
+要求：Python 3.9+；一个 `MHGUXX-Relink` 检出；可选一个 `MHGUXX-Monster-Ports` 检出（用 `ports` 工具时需要）。
+
+```bash
+# 0. 定位仓库：--relink/--ports、环境变量 MHGUXX_RELINK/MHGUXX_MONSTER_PORTS、
+#    当前目录向上、或本仓库同级的 MHGUXX-Relink / MHGUXX-Monster-Ports。
+python3 -m rmtool doctor --relink /path/to/MHGUXX-Relink --ports /path/to/MHGUXX-Monster-Ports
+python3 -m rmtool info   --relink /path/to/MHGUXX-Relink --ports /path/to/MHGUXX-Monster-Ports
+
+# 1. 新建 RM 模组（委托上游 rmod_new.py；--kind lua|native|wasm）
+python3 -m rmtool new my-mod --kind lua --dest runtime_mods --relink /path/to/MHGUXX-Relink
+
+# 2. 校验 / 审核 / 列表 / 打包（参数原样透传，保持上游行为）
+python3 -m rmtool check runtime_mods/my-mod --relink /path/to/MHGUXX-Relink
+python3 -m rmtool audit runtime_mods/my-mod --relink /path/to/MHGUXX-Relink
+python3 -m rmtool list  --check runtime_mods --relink /path/to/MHGUXX-Relink
+python3 -m rmtool --relink /path/to/MHGUXX-Relink pack pack runtime_mods/my-mod -o my-mod.rmod
+python3 -m rmtool --relink /path/to/MHGUXX-Relink pack verify my-mod.rmod
+
+# 3. 检索 API（rm.* / HOOK_* / 内容字段 / 示例）
+python3 -m rmtool api rm.hook --limit 10 --relink /path/to/MHGUXX-Relink
+python3 -m rmtool api HOOK_DAMAGE --json --relink /path/to/MHGUXX-Relink
+
+# 4. 复用 Monster-Ports 现成工具（从 Monster-Ports 根目录运行其脚本）
+python3 -m rmtool --ports /path/to/MHGUXX-Monster-Ports ports info
+python3 -m rmtool --ports /path/to/MHGUXX-Monster-Ports ports list
+python3 -m rmtool --ports /path/to/MHGUXX-Monster-Ports ports check --mods /abs/out/runtime_mods
+python3 -m rmtool --ports /path/to/MHGUXX-Monster-Ports ports render --out /abs/out/hunts.tsv
+python3 -m rmtool --ports /path/to/MHGUXX-Monster-Ports ports build pink-rathian --root /path/04_assets_parent \
+    --sdk /path/to/MHGUXX-Relink/runtime --cc x86_64-w64-mingw32-gcc --ndk /path/to/ndk --out /abs/out/port
+python3 -m rmtool --ports /path/to/MHGUXX-Monster-Ports ports run build_port --help
+
+# 5. 测试
+make test
+```
+
+说明：
+- `pack` 和 `ports <action>` 后所有参数**原样按顺序透传**给对应上游脚本；因此 `--relink` / `--ports` 放在子命令**前**（或使用环境变量）。
+- `ports` 工具在 Monster-Ports 检出根目录作为 cwd 运行（其脚本按仓库根解析 `tools/`、`ports/`、`menu/`）；参数里的相对路径因此相对 Monster-Ports 根目录，推荐传绝对路径。
+- `rmtool` 不复制 SDK/移植构建器逻辑；`--relink`/`--ports` 显式指定路径时是严格的（路径无效就报错，不回退到其他候选）。
+
+## 仓库结构
+
+```
+README.md                 本文件
+docs/ROADMAP.md           里程碑（RM-only；含 Monster-Ports 复用）
+docs/ARCHITECTURE.md      工具架构/边界/数据来源
+docs/evidence/            验证/联调记录
+CONTRIBUTING.md           协作约定
+rmtool/                   rmtool CLI 包（Python 标准库）
+  cli.py                  子命令实现
+  relink.py               Relink 检出定位与 SDK 工具调用
+  ports.py                Monster-Ports 检出定位与现成工具调用
+  apiindex.py             RM API 文档/SDK 检索
+tests/test_rmtool.py      无游戏数据单元测试（假 Relink + 假 Monster-Ports）
+Makefile                  test / doctor / api / ports-info / clean
+.github/workflows/tests.yml  无游戏数据测试（若组织 Actions 可用）
+```
+
+## 许可
+
+[Mulan PSL v2](LICENSE)（与 MHGUXX-Relink 一致）。
+
+---
+
+**English (short)**: `MHGUXX-RM-Tools` is the **Runtime Mods (RM API) authoring toolchain** for MHGUXX-Relink (Lua/WASM/Native mods only; no Forge/NRO/MHguSDK, no asset/model editors, no game data). M0 ships `rmtool` (doctor/info/new/list/check/audit/pack/api) as a thin, strict, testable orchestration layer over upstream `sdk/runtime-mod/rmod_*.py`, plus `rmtool ports ...` to reuse the existing vertical build/registry tools in `MHGUXX-Monster-Ports` without moving them. Next: RM API catalog/templates (M1) and a C++/ImGui RM Workbench (M2).

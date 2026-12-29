@@ -1,0 +1,48 @@
+# 贡献约定（私有仓库）
+
+本仓库是 MHRelink 组织的私有开发仓库，面向组织成员与受邀贡献者。
+
+## 范围
+
+- 只做 **RM API 模组开发工具**（`runtime_mods/`、Lua/WASM/Native、内容注册/控制器/UI/事件/打包/审核/工作台）。
+- **不要引入 Forge/MHguSDK 依赖**、不要做 Forge NRO/插件打包；`forge-bridge` 等上游示例名不代表 Forge 集成。
+- **不要加入游戏数据、存档、游戏原始资产**或第三方未授权代码；测试用假数据/合成数据。
+- 不改 `MHGUXX-Relink` / `MHGUXX-Monster-Ports` 上游行为；需要改上游能力时到对应仓库提 PR。
+
+## 先复用，不重复造
+
+- Relink SDK 已有 `rmod_new/list/check/audit/pack.py`：继续作为权威 CLI，`rmtool` 只做定位/参数透传/统一入口。
+- Monster-Ports 已有垂直构建/登记工具（`registry.py`、`build_menu.py`、`build_port.py`、`map_port.py`、`quest.py`、`fourth_gen.py`、`pub_quests.py`、`arc_tool.py`、`texwrite.py`、`tower_icons.py`）：**继续留在该仓库**，通过 `rmtool ports ...` 调用；不要复制到本仓库或 fork 后各改各的。
+- 新增通用能力前先确认两处上游是否已有；已有就包装/索引/补 UX，不重写规则。若确实需要抽取共享库，先在 issue/讨论中达成一致，再改 Monster-Ports 依赖方式。
+
+## 开发
+
+```bash
+make test                  # 假 Relink + 假 Monster-Ports 单元测试；TMPDIR=.work/tmp（不写 /tmp）
+make doctor RELINK=../MHGUXX-Relink PORTS=../MHGUXX-Monster-Ports
+python3 -m rmtool api rm.hook --relink ../MHGUXX-Relink
+python3 -m rmtool --ports ../MHGUXX-Monster-Ports ports list
+```
+
+- Python 3.9+，**标准库优先**；新增第三方依赖需先讨论（CLI 核心保持零依赖；Monster-Ports 的 4G 重建依赖在其自身 requirements）。
+- 输出/错误信息清晰、可脚本化；需要机器读取的命令提供 `--json`。
+- 临时文件/日志放 `.work/`（已 gitignore）；不要往 `/tmp` 塞大文件/构建产物。
+- 新增/修改行为必须附测试（`tests/`）；测试不得依赖真实游戏 dump、真实上游仓库或网络。
+- 显式 `--relink`/`--ports` 路径应严格校验；自动发现只作为便利回退。
+- 代码风格：类型标注、`from __future__ import annotations`、无裸 `except`；用法/环境错误用退出码 2；透传上游退出码。
+
+## 提交
+
+- 提交信息用祈使句/短说明，例如：`rmtool: add ports passthrough`、`docs: add M1 API catalog plan`。
+- 一个提交聚焦一件事；同时更新相关 README/ROADMAP/ARCHITECTURE。
+- 合并前本地跑 `make test`；涉及上游工具/文档变更时注明验证所用 Relink / Monster-Ports 提交或版本。
+
+## 文档
+
+- 用户文档：`README.md`；计划：`docs/ROADMAP.md`；设计：`docs/ARCHITECTURE.md`。
+- 里程碑/验证记录放 `docs/evidence/`，注明使用的 Relink / Monster-Ports 版本、命令、结果与未验证项。
+
+## 安全/信任
+
+- RM mod 具有宿主 API 权限（可读写存档、钩子、内容注册等）；工具默认只做静态检查/打包，不执行不可信 WASM/Native 代码。
+- 未来“运行/测试”功能必须由用户显式触发，并提示只使用可信模组；不要自动执行下载来的 mod。

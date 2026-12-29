@@ -1,0 +1,20 @@
+# local work/temp (set TMPDIR here instead of /tmp)
+.work/
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+
+# build/output
+dist/
+build/
+*.rmod
+runtime_mods/
+keys/
+
+# misc
+.DS_Store
+*.swp
