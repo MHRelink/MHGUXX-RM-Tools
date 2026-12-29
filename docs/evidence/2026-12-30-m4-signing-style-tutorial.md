@@ -32,3 +32,12 @@
 ## 跨平台 CI（提交后追加）
 
 - 待追加：临时镜像 `MEKCCK/rm-tools-ci` tests（454 tests，含 cryptography 安装）与 Workbench 构建/自检（`ci=ok`）结果。
+
+## 跨平台 CI（提交 `1ab690b`）
+
+- 临时个人镜像 `MEKCCK/rm-tools-ci`（org Actions 仍禁用）：
+  - `RM tools tests` run **`52593390141`**：**6/6 jobs success**（ubuntu/windows × Python 3.10/3.12/3.13；**454 tests**，CI 新增 `pip install cryptography`，Ed25519 索引签名/验签测试真实运行；7 个真实 SDK/Lua 可选 style 测试在无 checkout 时跳过）。
+  - `RM Workbench build` run **`52593390096`**：**ubuntu-latest + windows-latest 均 success**（FetchContent SDL3；`--self-test-install` / `--self-test-authoring` / `--self-test-locale` / 完整 `--self-test`，输出含 `release=ok ci=ok`；Windows 端覆盖新 Release 分发/CI 区与 Ports Validate helper 断言）。
+  - 临时仓库已删除。
+- 本地 Linux：454 tests OK（`MHGUXX_RELINK` 存在时真实 style 可选测试 33/33）；真实 style/示例/索引签名/验签/篡改/安装验证；Workbench 独立重建 + 全自检 + 截图；`.work/` 清理；`/tmp` 无我方文件。
+- 上游 `MHGUXX-Relink`：`master = origin = ea74d0c8`；`make ci` exit 0；`upstream` ahead 0（同步时点）；backup 分支 `backup/pre-upstream-2026-12-30`。
