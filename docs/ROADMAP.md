@@ -14,12 +14,19 @@
   - `api`：跨 `docs/RUNTIME-MODS-*.md`、`sdk/runtime-mod/` 头文件/Lua 库/示例的只读检索。
   - `ports`：复用 Monster-Ports 现成工具（`info`、`list`、`check`、`render`、`reserve`、`build`、`menu`、`map-port`、`run TOOL`）；运行 cwd 为 Monster-Ports 根；不搬代码、不改 Monster-Ports。
 - **Linux + Windows 跨平台**：`rmtool` 纯 Python 标准库、无 POSIX shell 依赖；路径/编码兼容 Windows（含空格路径、UTF-8 子进程输出）；CI 矩阵 `ubuntu-latest` + `windows-latest`（Python 3.10/3.12/3.13）；`Makefile` 仅作为 Linux/macOS/MSYS2 便利入口，Windows 用 `py -3 -m ...`/`python -m ...`。
-- `make test` / `python -m unittest discover -s tests -v`：假 Relink + 假 Monster-Ports 单元测试（20 tests），不依赖游戏数据/网络；临时目录 `.work/tmp`（或 `RMTOOL_TEST_TMP`），不写系统 `/tmp`。
+- `make test` / `python -m unittest discover -s tests -v`：假 Relink + 假 Monster-Ports 单元测试（25 tests），不依赖游戏数据/网络；临时目录 `.work/tmp`（或 `RMTOOL_TEST_TMP`），不写系统 `/tmp`。
 - 真仓库联调：当前 Relink + Monster-Ports `doctor/info/api/ports list/check/render/new/check/audit/pack/verify` 通过；见 `docs/evidence/2026-12-29-m0.md`。
 
-## M1 — RM API 目录、模板与诊断增强
+## M1 — RM API 目录、模板与诊断增强（首版已完成，2026-12-29）
 
 目标：让作者在开始写代码前/写代码时就能查清「有哪些 API、怎么写、哪里错了」。
+
+**首版已落地**：
+- `rmtool catalog [--json] [SECTION...]`：从 Relink 权威源只读提取 hooks（`rm_host_point_register`，21）、events（host.* + 命名点，23）、exports（`tools/check_host_symbols.py` AST 字面量，59）、wasm_imports（`rmod_wasm.h` 的 `RM_IMPORT`，181）、lua_api（文档 `rm.*`，182）、manifest（`mod.ini.example` 注释/可选键，20）、content_fields（API 文档根字段，15）；不执行上游 Python。
+- `rmtool new --template`：`lua`/`lua-hello`、`native`/`native-c`、`wasm`/`wasm-c` 委托 `rmod_new.py`；`wasm-rust` 从上游示例生成并改写 `Cargo.toml`/`mod.ini`/预构建 wasm，附带跨平台 `build.py`（Linux/Windows 均可 `python build.py`）并自动跑 `rmod_check`。
+- `rmtool check --json`：包装 `rmod_check.py` 文本输出为按目标分组的 `results[].errors/warnings` + `stdout/stderr`，保留退出码；有效/无效 mod 均已实测。
+
+**M1 后续（未完成）**：
 
 - **API 目录（机器可读）**：从 Relink 文档/SDK 提取 `hooks`、`events`、`monster ops`、`content` 字段、`manifest` 键、错误码/常量、示例引用；`rmtool api --json` 可查结构；`rmtool api <symbol>` 给出用法/所在文档/示例。
 - **模板库**：`rmtool new --template` 覆盖：

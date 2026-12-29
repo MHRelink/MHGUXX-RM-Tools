@@ -53,9 +53,85 @@ class RMtoolTest(unittest.TestCase):
         )
         (docs / "RUNTIME-MODS-GUIDE.md").write_text("Tutorial: use rm.hook in main.lua\n", encoding="utf-8")
         (sdk / "README.md").write_text("SDK README\n", encoding="utf-8")
+        (docs / "RUNTIME-MODS-API.md").write_text(
+            "# RM API\n\n## Hooks\n\nrm.hook(address, phase, callback) registers a hook\n"
+            "rm.event(name, prio, callback)\n\n## Events\n\nrm.hook examples\n\n"
+            "根对象只接受 15 个字段：`items`、`armor`、`weapons`、`amulets`、`effect_presets`、"
+            "`trait_presets`、`quests`、`maps`、`monsters`、`monster_overrides`、`rewards`、`icons`、"
+            "`resources`、`styles`、`controllers`。\n",
+            encoding="utf-8",
+        )
         (sdk / "rmod_check.py").write_text(
-            "import os, sys\nprint('STUB_CHECK', *sys.argv[1:])\n"
+            "import os, sys\nargs = sys.argv[1:]\n"
+            "if os.environ.get('STUB_CHECK_STANDARD'):\n"
+            "    target = args[-1] if args else 'mod'\n"
+            "    print(target + ': 1 error(s), 0 warning(s)')\n"
+            "    print('  error: example error')\n"
+            "    print('  warning: example warning')\n"
+            "    print('rmod_check: 1 error(s), 1 warning(s)')\n"
+            "    sys.exit(1)\n"
+            "print('STUB_CHECK', *args)\n"
             "sys.exit(int(os.environ.get('STUB_CHECK_RC', '0')))\n",
+            encoding="utf-8",
+        )
+        # catalog fixtures: exports in the upstream checker shape (literal AST only)
+        (self.relink / "tools").mkdir()
+        (self.relink / "tools" / "check_host_symbols.py").write_text(
+            'EXPORTS = ["runtime_mods_init", "rm_native_call_origin"]\n'
+            'EXPORTS.append("rm_native_monster_op_v1")\n'
+            'EXPORTS.extend(["rm_native_pcm_v1", "rm_native_scene_submit_v1"])\n',
+            encoding="utf-8",
+        )
+        runtime = self.relink / "runtime"
+        runtime.mkdir()
+        (runtime / "runtime_mod_gameplay.c").write_text(
+            'static void init(void) {\n'
+            '    rm_host_point_register("game.update", 1, 1);\n'
+            '    rm_host_point_register("game.hit", 2, 2);\n'
+            '    runtime_mods_events_emit("host.frame", 0);\n'
+            '    runtime_mods_events_emit("host.settings_save", 0);\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        wasm = sdk / "wasm"
+        wasm.mkdir()
+        (wasm / "rmod_wasm.h").write_text(
+            '#define RM_IMPORT(name) __attribute__((import_module("rm"), import_name(name)))\n'
+            'RM_IMPORT("rm_log") extern void rm_log(int level, const char *msg, int len);\n'
+            'RM_IMPORT("rm_hook_add") extern int rm_hook_add(const char *p, int pl, int phase, int prio, int f);\n',
+            encoding="utf-8",
+        )
+        (sdk / "mod.ini.example").write_text(
+            "[mod]\n"
+            "id = my-mod\n"
+            "name = My Mod\n"
+            "version = 1.0.0\n"
+            "author = Your Name\n"
+            "kind = lua\n"
+            "api = 1\n"
+            "game = 1.4.0\n"
+            "lua = main.lua\n"
+            "# memory_max = 0\n"
+            "\n"
+            "[dependencies]\n"
+            "some-lib = >=1.0.0\n"
+            "\n"
+            "[load_order]\n"
+            "after = some-lib\n",
+            encoding="utf-8",
+        )
+        example = sdk / "examples" / "wasm-rust"
+        (example / "src").mkdir(parents=True)
+        (example / "Cargo.toml").write_text(
+            '[package]\nname = "wasm-rust"\nversion = "0.1.0"\nedition = "2021"\n'
+            '[lib]\ncrate-type = ["cdylib"]\n',
+            encoding="utf-8",
+        )
+        (example / "src" / "lib.rs").write_text("#![no_std]\n// fake rust starter\n", encoding="utf-8")
+        (example / "wasm-rust.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00")
+        (example / "mod.ini").write_text(
+            "[mod]\nid = wasm-rust\nname = WASM Rust\nversion = 1.0.0\nkind = wasm\n"
+            "wasm = wasm-rust.wasm\napi = 1\ngame = 1.4.0\n",
             encoding="utf-8",
         )
         (sdk / "rmod_new.py").write_text(
@@ -306,6 +382,91 @@ class RMtoolTest(unittest.TestCase):
         proc = self.run_tool("--ports", str(self.tmp / "no-ports"), "ports", "list")
         self.assertEqual(proc.returncode, 2)
         self.assertIn("Monster-Ports", proc.stderr)
+
+    # ------------------------------------------------------------------ tests: catalog / templates / check --json
+
+    def test_catalog_json(self) -> None:
+        proc = self.run_tool("catalog", "--json", "--relink", str(self.relink))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["hooks"], ["game.hit", "game.update"])
+        self.assertEqual(data["events"], ["game.hit", "game.update", "host.frame", "host.settings_save"])
+        self.assertEqual(
+            data["exports"],
+            ["runtime_mods_init", "rm_native_call_origin", "rm_native_monster_op_v1", "rm_native_pcm_v1", "rm_native_scene_submit_v1"],
+        )
+        self.assertEqual([entry["name"] for entry in data["wasm_imports"]], ["rm_log", "rm_hook_add"])
+        self.assertIn("hook", [entry["name"] for entry in data["lua_api"]])
+        self.assertEqual(len(data["content_fields"]), 15)
+        manifest = {(entry["section"], entry["key"]): entry for entry in data["manifest"]}
+        self.assertTrue(manifest[("mod", "id")]["required"])
+        self.assertTrue(manifest[("mod", "author")]["required"] is False)
+        self.assertEqual(manifest[("mod", "memory_max")]["sample"], "0")
+        self.assertEqual(manifest[("load_order", "after")]["sample"], "some-lib")
+        self.assertNotIn(("dependencies", "some-lib"), manifest)
+
+    def test_catalog_section_filter_and_unknown(self) -> None:
+        proc = self.run_tool("catalog", "hooks", "--json", "--relink", str(self.relink))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["sections"], ["hooks"])
+        self.assertIn("hooks", data)
+        self.assertNotIn("exports", data)
+        proc = self.run_tool("catalog", "nope", "--relink", str(self.relink))
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("available sections", proc.stderr)
+
+    def test_new_template_wasm_rust_cross_platform(self) -> None:
+        dest = self.tmp / "mods"
+        proc = self.run_tool(
+            "new", "demo-rust", "--template", "wasm-rust", "--dest", str(dest), "--name", "Demo Rust",
+            "--author", "A", "--description", "D", "--relink", str(self.relink),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = dest / "demo-rust"
+        self.assertTrue((out / "mod.ini").is_file())
+        self.assertTrue((out / "build.py").is_file())
+        self.assertTrue((out / "demo-rust.wasm").is_file())
+        self.assertTrue((out / "src" / "lib.rs").is_file())
+        self.assertFalse((out / "build.sh").exists())
+        ini = (out / "mod.ini").read_text(encoding="utf-8")
+        self.assertIn("id = demo-rust", ini)
+        self.assertIn("name = Demo Rust", ini)
+        self.assertIn("wasm = demo-rust.wasm", ini)
+        self.assertIn("author = A", ini)
+        self.assertIn("description = D", ini)
+        cargo = (out / "Cargo.toml").read_text(encoding="utf-8")
+        self.assertIn('name = "demo-rust"', cargo)
+        self.assertNotIn("wasm-rust", cargo)
+        self.assertIn("STUB_CHECK", proc.stdout)
+        # build.py must be valid Python on every platform (no shell dependency).
+        compile((out / "build.py").read_text(encoding="utf-8"), str(out / "build.py"), "exec")
+
+    def test_new_template_validation(self) -> None:
+        dest = self.tmp / "mods"
+        proc = self.run_tool("new", "x", "--template", "wasm-rust", "--kind", "lua", "--dest", str(dest), "--relink", str(self.relink))
+        self.assertEqual(proc.returncode, 2)
+        proc = self.run_tool("new", "x", "--dest", str(dest), "--relink", str(self.relink))
+        self.assertEqual(proc.returncode, 2)
+        proc = self.run_tool("new", "ok-mod", "--template", "lua", "--dest", str(dest), "--relink", str(self.relink))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("--kind lua", proc.stdout)
+        self.assertTrue((dest / "ok-mod" / "mod.ini").is_file())
+
+    def test_check_json_wraps_rmod_check_output(self) -> None:
+        env = self.env.copy()
+        env["STUB_CHECK_STANDARD"] = "1"
+        proc = self.run_tool("check", "--json", "mod-a", "--relink", str(self.relink), env=env)
+        self.assertEqual(proc.returncode, 1)
+        data = json.loads(proc.stdout)
+        self.assertFalse(data["ok"])
+        self.assertEqual(data["returncode"], 1)
+        self.assertEqual(data["targets"], ["mod-a"])
+        self.assertEqual(len(data["results"]), 1)
+        self.assertEqual(data["results"][0]["target"], "mod-a")
+        self.assertEqual(data["results"][0]["errors"], ["example error"])
+        self.assertEqual(data["results"][0]["warnings"], ["example warning"])
+        self.assertIn("rmod_check: 1 error(s)", data["stdout"])
 
     def test_paths_with_spaces(self) -> None:
         """Windows paths often contain spaces; keep argv/path handling intact."""

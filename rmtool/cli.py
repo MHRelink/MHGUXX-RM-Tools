@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -11,6 +13,8 @@ from pathlib import Path
 
 from . import __version__
 from . import apiindex
+from . import catalog as catalog_mod
+from . import templates
 from .ports import PORTS_SCRIPTS, PortsError, PortsRepo, discover_ports
 from .relink import CORE_TOOLS, RelinkError, RelinkRepo, discover_relink
 
@@ -225,16 +229,20 @@ def cmd_info(args: argparse.Namespace) -> int:
 
 
 def cmd_new(args: argparse.Namespace) -> int:
-    tool_args = [args.mod_id, "--kind", args.kind]
-    if args.dest:
-        tool_args += ["--dest", args.dest]
-    if args.name:
-        tool_args += ["--name", args.name]
-    if args.author:
-        tool_args += ["--author", args.author]
-    if args.description:
-        tool_args += ["--description", args.description]
-    return _run_tool("new", args, tool_args)
+    try:
+        return templates.create(
+            _relink(args),
+            args.mod_id,
+            template=args.template,
+            kind=args.kind,
+            dest=args.dest,
+            name=args.name,
+            author=args.author,
+            description=args.description,
+        )
+    except templates.TemplateError as exc:
+        _print_error(str(exc))
+        return 2
 
 
 def cmd_list(args: argparse.Namespace) -> int:
@@ -247,9 +255,47 @@ def cmd_list(args: argparse.Namespace) -> int:
     return _run_tool("list", args, tool_args)
 
 
+def _parse_check_json(text: str) -> list[dict[str, object]]:
+    """Parse rmod_check.py's human output into per-target errors/warnings."""
+    results: list[dict[str, object]] = []
+    current: dict[str, object] | None = None
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        if not line:
+            continue
+        match = re.match(r"^(.*?):\s+(\d+) error\(s\),\s+(\d+) warning\(s\)$", line)
+        if match and not raw[:1].isspace() and not line.startswith("rmod_check:"):
+            current = {"target": match.group(1), "errors": [], "warnings": []}
+            results.append(current)
+            continue
+        match = re.match(r"^\s+(error|warning):\s*(.*)$", raw)
+        if match and current is not None:
+            bucket = "errors" if match.group(1) == "error" else "warnings"
+            items = current[bucket]
+            assert isinstance(items, list)
+            items.append(match.group(2))
+    return results
+
+
 def cmd_check(args: argparse.Namespace) -> int:
     tool_args = (["-q"] if args.quiet else []) + list(args.targets)
-    return _run_tool("check", args, tool_args)
+    if not args.json:
+        return _run_tool("check", args, tool_args)
+    repo = _relink(args)
+    proc = repo.run_tool("check", tool_args, capture=True)
+    results = _parse_check_json(proc.stdout or "")
+    payload = {
+        "tool": TOOL_VERSION,
+        "command": "check",
+        "ok": proc.returncode == 0,
+        "returncode": proc.returncode,
+        "targets": list(args.targets),
+        "results": results,
+        "stdout": proc.stdout or "",
+        "stderr": proc.stderr or "",
+    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return int(proc.returncode)
 
 
 def cmd_audit(args: argparse.Namespace) -> int:
@@ -287,6 +333,45 @@ def cmd_api(args: argparse.Namespace) -> int:
     if not matches:
         print(f"rmtool: no matches for {query!r} in RM API docs/SDK/examples", file=sys.stderr)
         return 1
+    return 0
+
+
+# --------------------------------------------------------------------------- RM API catalog
+
+
+def cmd_catalog(args: argparse.Namespace) -> int:
+    repo = _relink(args)
+    try:
+        data = catalog_mod.build_catalog(repo, args.sections or None)
+    except ValueError as exc:
+        _print_error(str(exc))
+        print("available sections: " + ", ".join(catalog_mod.SECTIONS), file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+    print(f"{TOOL_VERSION}  relink {data['relink_version']}")
+    for section in data["sections"]:
+        value = data.get(section)
+        if section == "manifest":
+            assert isinstance(value, list)
+            print(f"manifest keys ({len(value)}):")
+            for item in value:
+                assert isinstance(item, dict)
+                suffix = "  (required)" if item.get("required") else ""
+                print(f"  [{item['section']}] {item['key']} = {item['sample']}{suffix}")
+        elif section == "wasm_imports":
+            assert isinstance(value, list)
+            print(f"wasm_imports ({len(value)}):")
+            print("  " + ", ".join(str(item["name"]) for item in value))
+        elif section == "lua_api":
+            assert isinstance(value, list)
+            print(f"lua_api ({len(value)}):")
+            print("  " + ", ".join(str(item["name"]) for item in value))
+        else:
+            assert isinstance(value, list)
+            print(f"{section} ({len(value)}):")
+            print("  " + ", ".join(str(item) for item in value))
     return 0
 
 
@@ -388,10 +473,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=cmd_info)
 
-    p = sub.add_parser("new", help="scaffold a Runtime Mod (delegates to Relink rmod_new.py)")
+    p = sub.add_parser("new", help="scaffold a Runtime Mod (rmod_new.py kinds or templates)")
     _add_common_relink(p)
     p.add_argument("mod_id", metavar="MOD_ID", help="mod id (directory name / [mod] id)")
-    p.add_argument("--kind", choices=("lua", "native", "wasm"), required=True, help="starter kind")
+    p.add_argument("--kind", choices=("lua", "native", "wasm"), help="starter kind (delegates to upstream rmod_new.py)")
+    p.add_argument("--template", choices=templates.TEMPLATES, help="starter template: " + ", ".join(templates.TEMPLATES))
     p.add_argument("--dest", metavar="DIR", help="destination root (upstream: rmod_new.py --dest)")
     p.add_argument("--name", help="display name")
     p.add_argument("--author", help="author metadata")
@@ -405,9 +491,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("roots", nargs="*", metavar="ROOT", help="mod directories / roots (default: upstream)")
     p.set_defaults(func=cmd_list)
 
-    p = sub.add_parser("check", help="static RM check (delegates to rmod_check.py)")
+    p = sub.add_parser("check", help="static RM check (delegates to rmod_check.py; --json wraps the result)")
     _add_common_relink(p)
     p.add_argument("-q", "--quiet", action="store_true", help="quiet mode (upstream -q)")
+    p.add_argument("--json", action="store_true", help="machine-readable result with parsed errors/warnings")
     p.add_argument("targets", nargs="+", metavar="MOD_DIR", help="mod directory/directories")
     p.set_defaults(func=cmd_check)
 
@@ -427,6 +514,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.add_argument("query", nargs="*", metavar="TERM", help="search terms (all must match; no terms = API headings)")
     p.set_defaults(func=cmd_api)
+
+    p = sub.add_parser("catalog", help="machine-readable RM API catalog extracted from Relink docs/SDK/runtime")
+    _add_common_relink(p)
+    p.add_argument("--json", action="store_true", help="machine-readable catalog (recommended)")
+    p.add_argument(
+        "sections",
+        nargs="*",
+        metavar="SECTION",
+        help="subset: " + ", ".join(catalog_mod.SECTIONS) + " (default: all)",
+    )
+    p.set_defaults(func=cmd_catalog)
 
     # Monster-Ports existing tools (vertical builders stay in MHGUXX-Monster-Ports).
     ports = sub.add_parser("ports", help="reuse existing MHGUXX-Monster-Ports tools (registry/builders)")

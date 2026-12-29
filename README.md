@@ -31,6 +31,7 @@
 - 子进程显式 `PYTHONUTF8=1` 运行上游 Python 工具；捕获输出按 UTF-8 解码，避免 Windows 代码页导致中文/错误信息乱码。
 - Monster-Ports 的 `build_menu.py`/`build_port.py` 本身按 host 平台（`win32`/`linux`/`darwin`）选择 NDK 工具链；Windows/Linux 上都通过 `--cc` 传 MinGW-w64 GCC、`--ndk` 传 Android NDK。
 - CI：`.github/workflows/tests.yml` 在 **ubuntu-latest + windows-latest** × Python 3.10/3.12/3.13 上运行 `python -m unittest discover -s tests -v`（无游戏数据）。
+- `wasm-rust` 模板生成的 `build.py` 只用 Python + `cargo`，Linux/Windows 都能重建，不依赖 `sh`；`catalog`/`check --json` 均为纯 Python，无平台专有逻辑。
 - `Makefile` 是 Linux/macOS/MSYS2 的便利入口；Windows 原生环境直接用上面的 `python -m ...` 命令即可，二者等价。
 
 ### Windows 快速开始（PowerShell / cmd）
@@ -44,18 +45,23 @@ py -3 -m rmtool --ports C:\path\to\MHGUXX-Monster-Ports ports list
 py -3 -m unittest discover -s tests -v
 ```
 
-## 现状（M0）
+## 当前进度（M0 + M1 首版）
 
 - 私有仓库 `MHRelink/MHGUXX-RM-Tools`；`rmtool` CLI（Python 3.9+ 标准库，无第三方依赖；Linux + Windows）：
   - `doctor`：检查 Python、Relink 检出/核心 SDK/文档、可选工具链（git/Rust/wasm32/clang/wamrc）、以及可选的 Monster-Ports 检出/工具。
   - `info`：显示 Relink / Monster-Ports 检出、版本、工具与 RM API 文档统计。
   - `new` / `list` / `check` / `audit` / `pack`：代理上游 `rmod_new.py` / `rmod_list.py` / `rmod_check.py` / `rmod_audit.py` / `rmod_pack.py`。
   - `api`：只读检索 Relink 的 RM API 文档、SDK 头文件/Lua 库/示例（`--json` 可用）。
+  - `catalog`：**机器可读 RM API 目录**（M1）：从 Relink 权威来源提取 `hooks`、`events`、`exports`、`wasm_imports`、`lua_api`、`manifest`、`content_fields`；支持 `--json` 与按 section 过滤。当前真实 Relink 计数：21 hooks / 23 events / 59 exports / 181 WASM imports / 182 `rm.*` / 20 manifest keys / 15 content fields。
+  - `new --template`（M1）：`lua`/`lua-hello`、`native`/`native-c`、`wasm`/`wasm-c` 走 `rmod_new.py`；`wasm-rust` 从上游示例生成并经 `build.py` 跨平台重建（Linux/Windows；无需 POSIX shell）。
+  - `check --json`（M1）：包装 `rmod_check.py` 输出，返回按目标分组的 `errors`/`warnings`/`stdout`（保留原退出码）。
   - `ports`：复用 Monster-Ports 现成工具——`info`、`list`、`check`、`render`、`reserve`、`build`、`menu`、`map-port`，以及通用 `run TOOL`。
-- 测试：`make test` 或 `python -m unittest discover -s tests -v`（20 tests；假 Relink + 假 Monster-Ports，无游戏数据；临时目录走 `.work/tmp` 或 `RMTOOL_TEST_TMP`，不写系统临时目录）。
-- 真机/真仓库联调：已用当前 `MHGUXX-Relink`（`1.0-preview-8-g3fe0704b`）与 `MHGUXX-Monster-Ports` 跑通 `doctor`/`info`/`api`/`ports info/list/check/render`/`new`/`check`/`audit`/`pack`/`verify`，记录见 [`docs/evidence/2026-12-29-m0.md`](docs/evidence/2026-12-29-m0.md)。
+- 测试：`make test` 或 `python -m unittest discover -s tests -v`（25 tests；假 Relink + 假 Monster-Ports，无游戏数据；临时目录走 `.work/tmp` 或 `RMTOOL_TEST_TMP`，不写系统临时目录）。
+- 真机/真仓库联调：
+  - M0：当前 `MHGUXX-Relink`（`1.0-preview-8-g3fe0704b`）与 `MHGUXX-Monster-Ports` 跑通 `doctor/info/api/ports info/list/check/render/new/check/audit/pack/verify`，见 [`docs/evidence/2026-12-29-m0.md`](docs/evidence/2026-12-29-m0.md)。
+  - M1 首版：`catalog` 真实计数（21/23/59/181/182/20/15）；`new --template wasm-rust` 生成后 `rmod_check` 0/0、`python build.py` 用 Rust 实际编出 wasm、再次 `rmod_check` 0/0；`check --json` 对有效/无效 mod 都正确解析，见 [`docs/evidence/2026-12-29-m1.md`](docs/evidence/2026-12-29-m1.md)。
 
-后续计划：RM API 目录/模板/诊断增强（M1）、RM Workbench 桌面工作台（M2，C++/ImGui + SDL3 + Vulkan/Relink 风格，**Linux + Windows 跨平台**）、创作加速与本地测试回路（M3）、分发/审核/文档（M4）。详见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
+后续计划：M1 剩余（更多内容/控制器模板、WASM/Native 产物静态检查、错误解释）、RM Workbench 桌面工作台（M2，C++/ImGui + SDL3 + Vulkan/Relink 风格，**Linux + Windows 跨平台**）、创作加速与本地测试回路（M3）、分发/审核/文档（M4）。详见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
 
 ## 快速开始
 
@@ -70,8 +76,14 @@ python3 -m rmtool info   --relink /path/to/MHGUXX-Relink --ports /path/to/MHGUXX
 # 1. 新建 RM 模组（委托上游 rmod_new.py；--kind lua|native|wasm）
 python3 -m rmtool new my-mod --kind lua --dest runtime_mods --relink /path/to/MHGUXX-Relink
 
+# 1b. M1：新建 wasm-rust 模板（跨平台 build.py）；查机器可读 API 目录
+python3 -m rmtool new my-rust --template wasm-rust --dest runtime_mods --relink /path/to/MHGUXX-Relink
+python3 -m rmtool catalog --json --relink /path/to/MHGUXX-Relink
+python3 -m rmtool catalog hooks exports --relink /path/to/MHGUXX-Relink
+
 # 2. 校验 / 审核 / 列表 / 打包（参数原样透传，保持上游行为）
 python3 -m rmtool check runtime_mods/my-mod --relink /path/to/MHGUXX-Relink
+python3 -m rmtool check --json runtime_mods/my-mod --relink /path/to/MHGUXX-Relink
 python3 -m rmtool audit runtime_mods/my-mod --relink /path/to/MHGUXX-Relink
 python3 -m rmtool list  --check runtime_mods --relink /path/to/MHGUXX-Relink
 python3 -m rmtool --relink /path/to/MHGUXX-Relink pack pack runtime_mods/my-mod -o my-mod.rmod
@@ -112,6 +124,8 @@ rmtool/                   rmtool CLI 包（Python 标准库）
   relink.py               Relink 检出定位与 SDK 工具调用
   ports.py                Monster-Ports 检出定位与现成工具调用
   apiindex.py             RM API 文档/SDK 检索
+  catalog.py              M1：机器可读 API 目录提取（只读；不执行上游 Python）
+  templates.py            M1：模板（委托 rmod_new / wasm-rust 跨平台生成）
 tests/test_rmtool.py      无游戏数据单元测试（假 Relink + 假 Monster-Ports；Windows/Linux 路径兼容）
 pyproject.toml            可选 pip install -e .（提供 rmtool 命令）；无第三方依赖
 Makefile                  Linux/macOS/MSYS2 便利入口（test / doctor / api / ports-info / clean）

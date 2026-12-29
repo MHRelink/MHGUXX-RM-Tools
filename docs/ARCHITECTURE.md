@@ -1,4 +1,4 @@
-# 架构说明（M0）
+# 架构说明（M0 + M1 首版）
 
 ## 1. 定位
 
@@ -29,6 +29,11 @@ rmtool/
                 PortsRepo：工具别名/存在性、run_tool()（cwd=Monster-Ports 根，python -B）
   apiindex.py   api_files()：docs/RUNTIME-MODS-*.md + sdk/runtime-mod/**（md/h/lua/c/rs）
                 search() / headings() / stats()：只读检索与统计
+  catalog.py    build_catalog()：从 runtime/**/*.c、tools/check_host_symbols.py（AST 字面量，不执行）、
+                rmod_wasm.h、RUNTIME-MODS-API.md、mod.ini.example 提取 hooks/events/exports/
+                wasm_imports/lua_api/manifest/content_fields
+  templates.py  create()：简单模板委托 rmod_new.py；wasm-rust 复制上游示例、改写 Cargo/mod.ini、
+                生成跨平台 build.py 与预构建 wasm，并跑 rmod_check
 ```
 
 ### 3.1 检出定位
@@ -51,6 +56,9 @@ Relink 与 Monster-Ports 采用同一优先级：
 - **Monster-Ports**：`rmtool ports <action>` 调用 `PortsRepo.run_tool()`，子进程 **cwd=Monster-Ports 根**（其脚本按根解析 `tools/`、`ports/`、`menu/`），以 `python -B` 运行避免写入 `__pycache__`；参数里的相对路径相对 Monster-Ports 根，推荐传绝对路径。
   - 映射：`ports list/check/render/reserve` → `tools/registry.py <action>`；`ports build` → `tools/build_port.py`；`ports menu` → `tools/build_menu.py`；`ports map-port` → `tools/map_port.py`；`ports run TOOL` → 任意 `tools/<script>.py`（`registry`、`build-menu`、`build-port`、`map-port`、`quest`、`fourth-gen`、`pub-quests`、`arc-tool`、`texwrite`、`tower-icons`、`source-check`，支持 `build_menu`/`.py` 等别名）。
 - **`api`**：`search()` 按行匹配全部查询词（大小写不敏感），输出 `相对路径:行号: 文本`；`--json` 结构化；无查询列 `docs/RUNTIME-MODS-API.md` 标题。
+- **`catalog`**（M1）：`catalog <sections>` 输出机器可读目录；`hooks` 取 `rm_host_point_register("...")`，`events` 取 `runtime_mods_events_emit`/`rm_host_event_emit` + hooks，`exports` 用 `ast` 解析 `EXPORTS` 字面量赋值（不执行上游脚本），`wasm_imports` 解析 `RM_IMPORT("...")`，`lua_api` 统计 API/GUIDE 文档的 `rm.*`，`manifest` 解析 `mod.ini.example`（含注释/可选键；跳过 dependencies 动态键），`content_fields` 解析 API 文档根对象字段。
+- **`new --template`**（M1）：`wasm-rust` 生成 `build.py`（仅 Python + cargo；无 `sh`/POSIX 依赖），`Cargo.toml` 包名与 `mod.ini` id/name/wasm 改写为请求的 mod id；预构建 wasm 复制后自动 `rmod_check`。`--kind` 行为保持不变。
+- **`check --json`**（M1）：捕获 `rmod_check.py` 标准输出并解析每个目标的 `errors`/`warnings`；JSON 保留 `returncode`/`ok`/`stdout`/`stderr`；普通模式仍直接透传。
 - **`doctor`**：固定检查清单（Python/可选工具链/Relink 检出/核心工具/文档/可选 Monster-Ports 检出与工具）；Relink 缺失或核心工具/API 文档缺失为 error；Monster-Ports 仅在显式指定/环境变量指定时缺失算 error，否则为 warn（可选复用）；`ok=false` 退出码 1。
 - **`info`**：Relink/Monster-Ports 路径、git 版本、工具存在性/列表、文档/源码统计。
 
@@ -71,7 +79,7 @@ Relink 与 Monster-Ports 采用同一优先级：
 
 ## 5. 测试与临时文件
 
-- `make test` 导出 `TMPDIR=$(CURDIR)/.work/tmp`，使用 `unittest` + 临时假 Relink/假 Monster-Ports 目录；不依赖网络/游戏数据/上游仓库。19 tests 覆盖 doctor（含 strict/optional ports）、info、new/list/check/audit/pack 透传与退出码、api 搜索/标题/JSON、ports info/list/check/render/reserve/build/menu/map-port/run 与未知工具错误。
+- `make test` 导出 `TMPDIR=$(CURDIR)/.work/tmp`，使用 `unittest` + 临时假 Relink/假 Monster-Ports 目录；不依赖网络/游戏数据/上游仓库。25 tests 覆盖 doctor（含 strict/optional ports）、info、new/list/check/audit/pack 透传与退出码、api 搜索/标题/JSON、ports info/list/check/render/reserve/build/menu/map-port/run 与未知工具错误、catalog 各 section/过滤/未知 section、模板（lua 别名、wasm-rust 跨平台生成、冲突与缺失参数）、`check --json` 解析与退出码、含空格路径。
 - 仓库 `.work/` 为 gitignore 的本地工作目录（临时文件/日志），不提交。
 - 不用 `/tmp` 存构建/测试大文件；本地开发请把 `TMPDIR`/输出目录放在 `.work/` 下（`Makefile` 已设置）。
 
