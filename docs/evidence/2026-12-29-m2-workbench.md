@@ -90,3 +90,15 @@
 
 - 临时个人镜像 `MEKCCK/rm-tools-ci`：`RM Workbench build` run **`52530071611`**：**ubuntu-latest + windows-latest 均 success**（构建 + `--self-test`，含假游戏根 install 与 Python detached launch/日志捕获 `install=ok launch=ok`）；`RM tools tests` run **`52530071513`**：6/6 jobs success（31 tests）。临时仓库已删除。
 - 本地 Linux：`--self-test`（`install=ok launch=ok api_matches=12`；带 `--ports` 时 `ports=6`）通过；`.work/` 清理；`/tmp` 无我方文件。
+
+## M2 后续 4：源码 Files 页/外部编辑器、Pack 签名与 Keygen、Ports check/render（2026-12-29 晚）
+
+- **源码（Files）标签页**：扫描 mod 目录 `.lua/.ini/.json/.md/.c/.h/.rs/.toml/.txt/.jsonc/.xml`（深度≤2；跳过 `.git/target/build/__pycache__/node_modules/data`）；只读预览（≤96KB；二进制提示）；`Open selected in editor`：有 `--editor`/`RM_WORKBENCH_EDITOR` 时 detached 启动编辑器（日志写 `.work/workbench-logs/editor-*.log`），否则 `SDL_OpenURL(file://…)` 用系统默认程序；`Refresh files`/`Open folder`。
+- **Pack 签名**：`pack_key`/`pack_pub` 输入 + 文件选择；Pack 追加 `--ed25519-key`、Verify 追加 `--ed25519-pub`；`Keygen (ed25519)` 调 `rmtool pack keygen --out DIR`（默认 `keys`）并自动填入 `ed25519.key`/`ed25519.pub`，提示备份私钥；输出显示 `signed=ed25519`/`signature: ed25519 signature: ok`。
+- **Ports 操作**：`Check registry`（`ports check [--mods DIR]`）与 `Render hunts.tsv`（`ports render --out FILE`，默认 `rmtool-out/hunts.tsv`，自动建父目录）；输出显示在 Ports 页。
+- **`--self-test` 扩展**：keygen → signed pack → verify（校验输出含 `signed=ed25519`，`pack=signed`）；带 `--ports` 时 ports list → check（`ports_check=ok`）→ render（写 `.work/workbench-selftest/hunts.tsv` 并删除，`ports_render=ok`）。
+- 本地验证（Linux）：
+  - 无 ports：`… audit=medium pack=signed install=ok launch=ok api_matches=12`；
+  - 带 ports：`… pack=signed install=ok launch=ok api_matches=12 ports=6 ports_check=ok ports_render=ok`；
+  - 中文 UI 截图更新为 9 标签（清单/检查/审计/体检/源码/打包/API 目录/移植工具/运行）：`docs/evidence/2026-12-29-m2-workbench-zh.png`。
+- 未实现：内置代码编辑器（只读预览+外部编辑器）、API 一键插入片段、Ports 构建/菜单/换图按钮（仍 CLI）、实时日志 tail/错误高亮、快捷键/主题细节。

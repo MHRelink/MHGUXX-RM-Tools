@@ -104,6 +104,15 @@ struct AppState {
     std::string run_log;
     std::string run_log_path;
     bool run_ran = false;
+    std::string editor;
+    std::vector<std::string> mod_files;
+    std::string selected_file;
+    std::string file_preview;
+    std::string ports_mods;
+    std::string ports_hunts_out;
+    std::string pack_key;
+    std::string pack_pub;
+    std::string pack_keygen_dir = "keys";
     std::string log;
     std::string status = "ready";
     bool scroll_log = false;
@@ -112,8 +121,9 @@ struct AppState {
 const char* kCatalogSections[] = {"All", "hooks", "events", "exports", "wasm_imports", "lua_api", "manifest", "content_fields"};
 
 void append_log(AppState& state, const std::string& text);
+std::string timestamp_now();
 
-enum class DialogTarget { Relink = 0, Workspace = 1, Ports = 2, Executable = 3, GameDir = 4 };
+enum class DialogTarget { Relink = 0, Workspace = 1, Ports = 2, Executable = 3, GameDir = 4, Editor = 5, PackKey = 6, PackPub = 7 };
 AppState* g_dialog_state = nullptr;
 SDL_Window* g_window = nullptr;
 
@@ -130,6 +140,9 @@ void SDLCALL folder_dialog_cb(void* userdata, const char* const* filelist, int) 
     else if (target == DialogTarget::Ports) g_dialog_state->bridge.ports = chosen;
     else if (target == DialogTarget::Executable) g_dialog_state->relink_exe = chosen;
     else if (target == DialogTarget::GameDir) g_dialog_state->game_dir = chosen;
+    else if (target == DialogTarget::Editor) g_dialog_state->editor = chosen;
+    else if (target == DialogTarget::PackKey) g_dialog_state->pack_key = chosen;
+    else if (target == DialogTarget::PackPub) g_dialog_state->pack_pub = chosen;
     g_dialog_state->status = "path selected";
 }
 
@@ -145,11 +158,15 @@ void pick_folder(AppState& state, DialogTarget target) {
                              initial.empty() ? nullptr : initial.c_str(), false);
 }
 
-void pick_executable(AppState& state) {
+void pick_file_target(AppState& state, DialogTarget target, const std::string& initial) {
     if (!g_window) return;
     g_dialog_state = &state;
-    SDL_ShowOpenFileDialog(folder_dialog_cb, reinterpret_cast<void*>(static_cast<intptr_t>(DialogTarget::Executable)), g_window,
-                           nullptr, 0, state.relink_exe.empty() ? nullptr : state.relink_exe.c_str(), false);
+    SDL_ShowOpenFileDialog(folder_dialog_cb, reinterpret_cast<void*>(static_cast<intptr_t>(target)), g_window,
+                           nullptr, 0, initial.empty() ? nullptr : initial.c_str(), false);
+}
+
+void pick_executable(AppState& state) {
+    pick_file_target(state, DialogTarget::Executable, state.relink_exe);
 }
 
 void open_path(AppState& state, const fs::path& path, const std::string& what) {
@@ -179,6 +196,25 @@ void open_path(AppState& state, const fs::path& path, const std::string& what) {
     state.status = "opened " + what;
 }
 
+void open_editor(AppState& state, const fs::path& path) {
+    if (state.editor.empty()) {
+        open_path(state, path, path.filename().string());
+        return;
+    }
+    std::error_code ec;
+    const fs::path log_dir = fs::current_path(ec) / ".work" / "workbench-logs";
+    fs::create_directories(log_dir, ec);
+    const fs::path log_path = log_dir / ("editor-" + timestamp_now() + ".log");
+    std::string error;
+    if (!rmwb::launch_detached(state.editor, {path.string()}, path.parent_path().string(), log_path.string(), error)) {
+        state.status = "editor launch failed";
+        append_log(state, "[editor] " + error);
+        return;
+    }
+    state.status = "editor launched";
+    append_log(state, "[editor] " + state.editor + " " + path.string());
+}
+
 std::string read_text_file(const fs::path& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) return {};
@@ -192,6 +228,26 @@ bool write_text_file(const fs::path& path, const std::string& text) {
     if (!out) return false;
     out << text;
     return static_cast<bool>(out);
+}
+
+std::string timestamp_now() {
+    std::time_t now = std::time(nullptr);
+    std::tm tm_value{};
+#ifdef _WIN32
+    localtime_s(&tm_value, &now);
+#else
+    localtime_r(&now, &tm_value);
+#endif
+    char stamp[32];
+    std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", &tm_value);
+    return stamp;
+}
+
+fs::path abs_from_cwd(const std::string& raw) {
+    std::error_code ec;
+    fs::path p(raw);
+    if (p.is_relative()) p = fs::current_path(ec) / p;
+    return p.lexically_normal();
 }
 
 std::string lower(std::string value) {
@@ -245,6 +301,74 @@ std::string mod_display_name(const std::string& path) {
     return label;
 }
 
+void scan_mod_files(AppState& state);
+
+void load_file_preview(AppState& state) {
+    state.file_preview.clear();
+    if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size()) || state.selected_file.empty()) return;
+    fs::path path = fs::path(state.mods[state.selected]) / state.selected_file;
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        state.file_preview = "(cannot read file)";
+        return;
+    }
+    std::string data;
+    char buffer[4096];
+    while (in && data.size() < 96 * 1024) {
+        in.read(buffer, sizeof buffer);
+        data.append(buffer, static_cast<size_t>(in.gcount()));
+    }
+    if (in) data += "\n... (truncated at 96 KB)";
+    // Avoid dumping obvious binary files into the text view.
+    for (unsigned char c : data) {
+        if (c == 0) {
+            state.file_preview = "(binary file; open with default app or external editor)";
+            return;
+        }
+    }
+    state.file_preview = std::move(data);
+}
+
+void scan_mod_files(AppState& state) {
+    state.mod_files.clear();
+    state.selected_file.clear();
+    state.file_preview.clear();
+    if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) return;
+    const fs::path root(state.mods[state.selected]);
+    static const char* extensions[] = {".lua", ".ini", ".json", ".md", ".c", ".h", ".rs", ".toml", ".txt", ".jsonc", ".xml"};
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end; it != end && !ec; it.increment(ec)) {
+        if (it->is_directory(ec)) {
+            const std::string name = it->path().filename().string();
+            if (name == ".git" || name == "target" || name == "build" || name == "__pycache__" || name == "node_modules" || name == "data") {
+                it.disable_recursion_pending();
+            }
+            continue;
+        }
+        if (!it->is_regular_file(ec)) continue;
+        if (it.depth() > 2) continue;
+        const std::string ext = it->path().extension().string();
+        bool wanted = false;
+        for (const char* candidate : extensions) {
+            if (ext == candidate) {
+                wanted = true;
+                break;
+            }
+        }
+        if (!wanted) continue;
+        state.mod_files.push_back(fs::relative(it->path(), root, ec).generic_string());
+    }
+    std::sort(state.mod_files.begin(), state.mod_files.end());
+    for (const std::string& file : state.mod_files) {
+        if (file == "mod.ini") {
+            state.selected_file = file;
+            break;
+        }
+    }
+    if (state.selected_file.empty() && !state.mod_files.empty()) state.selected_file = state.mod_files.front();
+    load_file_preview(state);
+}
+
 void load_manifest(AppState& state) {
     state.manifest_text.clear();
     state.inspect_ran = false;
@@ -262,6 +386,7 @@ void load_manifest(AppState& state) {
     const fs::path mod_dir(state.mods[state.selected]);
     state.manifest_text = read_text_file(mod_dir / "mod.ini");
     state.pack_out = "rmtool-out/" + mod_dir.filename().string() + ".rmod";
+    scan_mod_files(state);
 }
 
 void scan_mods(AppState& state) {
@@ -435,6 +560,84 @@ void run_api_search(AppState& state, const std::string& query) {
     append_log(state, "[api] \"" + query + "\" -> " + std::to_string(count) + " match(es)");
 }
 
+void run_keygen(AppState& state) {
+    std::string dir = state.pack_keygen_dir.empty() ? "keys" : state.pack_keygen_dir;
+    const fs::path abs_dir = abs_from_cwd(dir);
+    std::error_code ec;
+    fs::create_directories(abs_dir, ec);
+    std::vector<std::string> args;
+    if (!state.bridge.relink.empty()) {
+        args.push_back("--relink");
+        args.push_back(state.bridge.relink);
+    }
+    args.push_back("pack");
+    args.push_back("keygen");
+    args.push_back("--out");
+    args.push_back(abs_dir.string());
+    std::string output;
+    int code = -1;
+    std::string error;
+    if (!rmwb::run_rmtool(state.bridge, args, output, code, error)) {
+        state.status = "keygen failed to start";
+        state.pack_output = error;
+        state.pack_ran = true;
+        append_log(state, "[keygen] " + error);
+        return;
+    }
+    state.pack_output = output;
+    state.pack_ran = true;
+    if (code == 0) {
+        state.pack_key = (abs_dir / "ed25519.key").string();
+        state.pack_pub = (abs_dir / "ed25519.pub").string();
+        state.status = "keygen OK";
+        append_log(state, "[keygen] " + output + "\n[keygen] private key: " + state.pack_key + " (back it up; do not share)");
+    } else {
+        state.status = "keygen failed";
+        append_log(state, "[keygen] rc=" + std::to_string(code) + "\n" + clip_output(output, 800));
+    }
+}
+
+void run_ports_action(AppState& state, const std::string& action) {
+    if (state.bridge.ports.empty()) {
+        state.status = "ports path not set";
+        append_log(state, "[ports] set the MHGUXX-Monster-Ports path first");
+        return;
+    }
+    std::vector<std::string> args = {"--ports", state.bridge.ports};
+    if (!state.bridge.relink.empty()) {
+        args.push_back("--relink");
+        args.push_back(state.bridge.relink);
+    }
+    args.push_back("ports");
+    args.push_back(action);
+    if (action == "check") {
+        if (!state.ports_mods.empty()) {
+            args.push_back("--mods");
+            args.push_back(abs_from_cwd(state.ports_mods).string());
+        }
+    } else if (action == "render") {
+        std::string out = state.ports_hunts_out.empty() ? "rmtool-out/hunts.tsv" : state.ports_hunts_out;
+        const fs::path abs_out = abs_from_cwd(out);
+        std::error_code ec;
+        fs::create_directories(abs_out.parent_path(), ec);
+        args.push_back("--out");
+        args.push_back(abs_out.string());
+        state.ports_hunts_out = abs_out.string();
+    }
+    std::string output;
+    int code = -1;
+    std::string error;
+    if (!rmwb::run_rmtool(state.bridge, args, output, code, error)) {
+        state.status = "ports " + action + " failed to start";
+        state.ports_output = error;
+        append_log(state, "[ports " + action + "] " + error);
+        return;
+    }
+    state.ports_output = output;
+    state.status = code == 0 ? ("ports " + action + " OK") : ("ports " + action + " failed");
+    append_log(state, "[ports " + action + "] rc=" + std::to_string(code) + "\n" + clip_output(output, 1200));
+}
+
 void run_pack(AppState& state, bool verify_only) {
     if (state.selected < 0) {
         state.status = "no mod selected";
@@ -458,11 +661,19 @@ void run_pack(AppState& state, bool verify_only) {
     if (verify_only) {
         args.push_back("verify");
         args.push_back(out.string());
+        if (!state.pack_pub.empty()) {
+            args.push_back("--ed25519-pub");
+            args.push_back(abs_from_cwd(state.pack_pub).string());
+        }
     } else {
         args.push_back("pack");
         args.push_back(state.mods[state.selected]);
         args.push_back("-o");
         args.push_back(out.string());
+        if (!state.pack_key.empty()) {
+            args.push_back("--ed25519-key");
+            args.push_back(abs_from_cwd(state.pack_key).string());
+        }
     }
     std::string output;
     int code = -1;
@@ -676,29 +887,37 @@ int self_test(AppState& state) {
     }
     const std::string id = state.audit_result[0].value("id", fs::path(state.mods[chosen]).filename().string());
     const std::string risk = state.audit_result[0].value("risk", "?");
-    // Pack/verify through the Workbench bridge into the workspace-local .work dir (never /tmp).
+    // Keygen + signed pack/verify through the Workbench bridge into .work (never /tmp).
     std::error_code ec;
-    const fs::path out = fs::current_path(ec) / ".work" / "workbench-selftest" / (id + ".rmod");
+    const fs::path selftest_dir = fs::current_path(ec) / ".work" / "workbench-selftest";
     if (ec) {
         std::fprintf(stderr, "self-test: cannot resolve cwd for pack output\n");
         return 1;
     }
-    fs::create_directories(out.parent_path(), ec);
+    fs::create_directories(selftest_dir, ec);
+    state.pack_keygen_dir = (selftest_dir / "keys").string();
+    run_keygen(state);
+    if (state.status != "keygen OK" || !fs::is_regular_file(selftest_dir / "keys" / "ed25519.key", ec) ||
+        !fs::is_regular_file(selftest_dir / "keys" / "ed25519.pub", ec)) {
+        std::fprintf(stderr, "self-test: keygen failed: %s\n", state.status.c_str());
+        return 1;
+    }
+    const fs::path out = selftest_dir / (id + ".rmod");
     state.pack_out = out.string();
     run_pack(state, false);
-    if (state.status != "pack OK" || !fs::is_regular_file(out, ec)) {
-        std::fprintf(stderr, "self-test: pack failed: %s\n", state.status.c_str());
+    if (state.status != "pack OK" || !fs::is_regular_file(out, ec) || state.pack_output.find("signed=ed25519") == std::string::npos) {
+        std::fprintf(stderr, "self-test: signed pack failed: %s\n", state.status.c_str());
         return 1;
     }
     run_pack(state, true);
     if (state.status != "verify OK") {
-        std::fprintf(stderr, "self-test: pack verify failed: %s\n", state.status.c_str());
+        std::fprintf(stderr, "self-test: signed verify failed: %s\n", state.status.c_str());
         return 1;
     }
     fs::remove(out, ec);
-    fs::remove(out.parent_path(), ec);
+    fs::remove_all(selftest_dir / "keys", ec);
     // Install check into a fake game root under .work (cleaned up below).
-    const fs::path fake_game = fs::current_path(ec) / ".work" / "workbench-selftest" / "game";
+    const fs::path fake_game = selftest_dir / "game";
     fs::create_directories(fake_game, ec);
     state.game_dir = fake_game.string();
     state.overwrite_installed = true;
@@ -711,7 +930,7 @@ int self_test(AppState& state) {
     fs::remove_all(fake_game, ec);
     state.game_dir.clear();
     // Detached launch + stdout/stderr redirect check using the current Python interpreter.
-    const fs::path launch_log = fs::current_path(ec) / ".work" / "workbench-selftest" / "launch.log";
+    const fs::path launch_log = selftest_dir / "launch.log";
     fs::create_directories(launch_log.parent_path(), ec);
     std::string launch_error;
     if (!rmwb::launch_detached(rmwb::default_python(), {"-c", "print('workbench-launch-ok')"},
@@ -743,10 +962,25 @@ int self_test(AppState& state) {
             return 1;
         }
         ports_count = state.ports_result["modules"].size();
+        run_ports_action(state, "check");
+        if (state.status != "ports check OK") {
+            std::fprintf(stderr, "self-test: ports check failed: %s\n", state.status.c_str());
+            return 1;
+        }
+        state.ports_hunts_out = (selftest_dir / "hunts.tsv").string();
+        run_ports_action(state, "render");
+        if (state.status != "ports render OK" || !fs::is_regular_file(state.ports_hunts_out, ec)) {
+            std::fprintf(stderr, "self-test: ports render failed: %s\n", state.status.c_str());
+            return 1;
+        }
+        fs::remove(state.ports_hunts_out, ec);
     }
-    const std::string ports_suffix = state.bridge.ports.empty() ? std::string() : (" ports=" + std::to_string(ports_count));
+    fs::remove_all(selftest_dir, ec);
+    const std::string ports_suffix = state.bridge.ports.empty()
+        ? std::string()
+        : (" ports=" + std::to_string(ports_count) + " ports_check=ok ports_render=ok");
     std::printf(
-        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=ok install=ok launch=ok api_matches=%zu%s\n",
+        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok api_matches=%zu%s\n",
         state.mods.size(),
         relative_label(state, state.mods[chosen]).c_str(),
         state.catalog["hooks"].size(),
@@ -868,14 +1102,29 @@ void draw_catalog_items(AppState& state) {
 }
 
 void draw_ports_tab(AppState& state) {
-    ImGui::SetNextItemWidth(520);
+    ImGui::SetNextItemWidth(400);
     ImGui::InputTextWithHint("##ports-path", tr("MHGUXX-Monster-Ports checkout", "MHGUXX-Monster-Ports 检出路径"), &state.bridge.ports);
     ImGui::SameLine();
-    if (ImGui::SmallButton("...")) pick_folder(state, DialogTarget::Ports);
+    if (ImGui::SmallButton("##pick-ports")) pick_folder(state, DialogTarget::Ports);
     ImGui::SameLine();
     if (ImGui::Button(tr("Load ports (registry list --json)", "加载移植列表 (registry list --json)"))) run_ports_list(state);
     ImGui::SameLine();
     ImGui::TextDisabled("%s", tr("read-only reuse via rmtool --ports; vertical tools stay in Monster-Ports", "通过 rmtool --ports 只读复用；垂直构建器仍留在 Monster-Ports"));
+
+    ImGui::SetNextItemWidth(300);
+    ImGui::InputTextWithHint("##ports-mods", tr("runtime_mods for check --mods (optional)", "check --mods 的 runtime_mods（可选）"), &state.ports_mods);
+    ImGui::SameLine();
+    if (ImGui::Button(tr("Check registry", "检查 registry"))) run_ports_action(state, "check");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(260);
+    ImGui::InputTextWithHint("##ports-out", tr("hunts.tsv output path", "hunts.tsv 输出路径"), &state.ports_hunts_out);
+    ImGui::SameLine();
+    if (ImGui::Button(tr("Render hunts.tsv", "生成 hunts.tsv"))) run_ports_action(state, "render");
+    if (!state.ports_output.empty()) {
+        ImGui::BeginChild("ports-output", ImVec2(0, 96), true);
+        ImGui::TextUnformatted(state.ports_output.c_str());
+        ImGui::EndChild();
+    }
     ImGui::Separator();
     if (!state.ports_loaded) {
         ImGui::TextDisabled("%s", tr("Set the MHGUXX-Monster-Ports checkout path and press Load. Shows registry modules (not building).",
@@ -919,8 +1168,51 @@ void draw_ports_tab(AppState& state) {
         }
         ImGui::EndTable();
     }
-    ImGui::TextDisabled("%s", tr("read-only module list; build/menu/map-port are available via rmtool ports build/menu/map-port",
-                                 "只读模块列表；构建/菜单/换图通过 rmtool ports build/menu/map-port 调用"));
+    ImGui::TextDisabled("%s", tr("Build port/menu/map-port remain CLI commands (rmtool ports build/menu/map-port); this page runs read-only registry check/render.",
+                                 "构建/菜单/换图仍用 CLI（rmtool ports build/menu/map-port）；本页只做只读 registry 检查与 hunts.tsv 生成。"));
+}
+
+
+
+void draw_files_tab(AppState& state) {
+    if (state.selected < 0) {
+        ImGui::TextWrapped("%s", tr("Select a mod first.", "请先在左侧选择一个模组。"));
+        return;
+    }
+    ImGui::SetNextItemWidth(400);
+    ImGui::InputTextWithHint("##editor-exe", tr("External editor executable (empty = OS default app)", "外部编辑器可执行文件（留空=系统默认程序）"), &state.editor);
+    ImGui::SameLine();
+    if (ImGui::SmallButton("##pick-editor")) pick_file_target(state, DialogTarget::Editor, state.editor);
+    ImGui::SameLine();
+    if (ImGui::Button(tr("Open selected in editor", "用编辑器打开所选文件"))) {
+        if (!state.selected_file.empty()) open_editor(state, fs::path(state.mods[state.selected]) / state.selected_file);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button(tr("Refresh files", "刷新文件"))) scan_mod_files(state);
+    ImGui::SameLine();
+    if (ImGui::Button(tr("Open folder", "打开目录"))) open_path(state, state.mods[state.selected], "mod folder");
+    ImGui::TextDisabled("%s", tr("read-only preview; edit mod.ini on the Manifest tab; external editor optional (--editor / RM_WORKBENCH_EDITOR)",
+                                 "只读预览；改 mod.ini 用“清单”页；外部编辑器可选（--editor / RM_WORKBENCH_EDITOR）"));
+    ImGui::Separator();
+    ImGui::BeginChild("files-list", ImVec2(240, 0), true);
+    if (state.mod_files.empty()) ImGui::TextDisabled("%s", tr("no source/data files", "未找到源码/数据文件"));
+    for (const std::string& file : state.mod_files) {
+        if (ImGui::Selectable(file.c_str(), state.selected_file == file)) {
+            state.selected_file = file;
+            load_file_preview(state);
+        }
+    }
+    ImGui::EndChild();
+    ImGui::SameLine();
+    ImGui::BeginChild("files-preview", ImVec2(0, 0), true);
+    if (state.selected_file.empty()) {
+        ImGui::TextDisabled("%s", tr("Select a file on the left.", "请在左侧选择文件。"));
+    } else {
+        ImGui::TextDisabled("%s", (fs::path(state.mods[state.selected]) / state.selected_file).string().c_str());
+        ImGui::Separator();
+        ImGui::TextUnformatted(state.file_preview.c_str());
+    }
+    ImGui::EndChild();
 }
 
 void draw_manifest_tab(AppState& state) {
@@ -1116,25 +1408,45 @@ void draw_pack_tab(AppState& state) {
         ImGui::TextWrapped("%s", tr("Select a mod first.", "请先在左侧选择一个模组。"));
         return;
     }
-    ImGui::SetNextItemWidth(520);
+    ImGui::SetNextItemWidth(460);
     ImGui::InputText(tr("Output .rmod", "输出 .rmod 路径"), &state.pack_out);
     ImGui::SameLine();
     if (ImGui::Button(tr("Pack (.rmod)", "打包 (.rmod)"))) run_pack(state, false);
     ImGui::SameLine();
     if (ImGui::Button(tr("Verify", "校验"))) run_pack(state, true);
     ImGui::SameLine();
-    ImGui::TextDisabled("%s", tr("unsigned archive; use rmtool pack keygen/pack --ed25519-key to sign", "未签名归档；签名/密钥用 rmtool pack keygen/pack --ed25519-key"));
+    ImGui::TextDisabled("%s", tr("signed when a signing key is set", "设置签名私钥时为签名归档"));
+    ImGui::Separator();
+
+    ImGui::SetNextItemWidth(400);
+    ImGui::InputTextWithHint("##pack-key", tr("Signing key (ed25519.key PEM; optional)", "签名私钥 (ed25519.key PEM；可选)"), &state.pack_key);
+    ImGui::SameLine();
+    if (ImGui::SmallButton("##pick-key")) pick_file_target(state, DialogTarget::PackKey, state.pack_key);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(280);
+    ImGui::InputTextWithHint("##pack-pub", tr("Public key for verify (optional)", "验签公钥（可选）"), &state.pack_pub);
+    ImGui::SameLine();
+    if (ImGui::SmallButton("##pick-pub")) pick_file_target(state, DialogTarget::PackPub, state.pack_pub);
+
+    ImGui::SetNextItemWidth(280);
+    ImGui::InputTextWithHint("##keygen-dir", tr("Keygen output directory", "密钥生成输出目录"), &state.pack_keygen_dir);
+    ImGui::SameLine();
+    if (ImGui::Button(tr("Keygen (ed25519)", "生成密钥 (ed25519)"))) run_keygen(state);
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s", tr("writes ed25519.key (private, back up!) + ed25519.pub; key/pub paths are filled on success",
+                                 "生成 ed25519.key（私钥，请备份！）+ ed25519.pub；成功后自动填入路径"));
+    ImGui::Separator();
     if (state.pack_ran) {
-        ImGui::Separator();
         ImGui::BeginChild("pack-scroll", ImVec2(0, 0), true);
         ImGui::TextUnformatted(state.pack_output.c_str());
         ImGui::EndChild();
     } else {
-        ImGui::Separator();
-        ImGui::TextDisabled("%s", tr("Pack creates an .rmod archive (pack + verify through rmtool); nothing is written until you press Pack.",
-                                     "打包会通过 rmtool 生成 .rmod 并校验；只有点击“打包”才会写文件。"));
+        ImGui::TextDisabled("%s", tr("Pack creates an .rmod archive (pack + verify through rmtool); nothing is written until you press Pack/Keygen.",
+                                     "打包会通过 rmtool 生成 .rmod 并校验；只有点击“打包/生成密钥”才会写文件。"));
     }
 }
+
+
 
 void draw_run_tab(AppState& state) {
     ImGui::SetNextItemWidth(520);
@@ -1258,6 +1570,10 @@ void draw_ui(AppState& state) {
             draw_inspect_tab(state);
             ImGui::EndTabItem();
         }
+        if (ImGui::BeginTabItem(tr("Files", "源码"))) {
+            draw_files_tab(state);
+            ImGui::EndTabItem();
+        }
         if (ImGui::BeginTabItem(tr("Pack", "打包"))) {
             draw_pack_tab(state);
             ImGui::EndTabItem();
@@ -1308,6 +1624,7 @@ void print_usage() {
         "  --python PATH        Python executable (default: python3 on Linux, python on Windows, or RMTOOL_PYTHON)\n"
         "  --relink-exe PATH    Relink executable for the Run tab (default: <relink>/build/mhguxx-relink[.exe])\n"
         "  --game-dir PATH      game root containing data/ and runtime_mods/ (default: exe directory)\n"
+        "  --editor PATH        external editor executable for Files tab (or RM_WORKBENCH_EDITOR; empty = OS default app)\n"
         "  --cjk-font PATH      TTF/OTF font for CJK glyphs (default: auto-detect Noto CJK / MS YaHei)\n"
         "  --no-cjk-font        keep the default ASCII font (English UI labels)\n"
         "  --self-test          headless check of catalog + inspect + check (no window; for CI)\n"
@@ -1324,6 +1641,7 @@ int main(int argc, char** argv) {
     state.bridge.python = rmwb::default_python();
     if (const char* env = std::getenv("MHGUXX_RELINK")) state.bridge.relink = env;
     if (const char* env = std::getenv("MHGUXX_MONSTER_PORTS")) state.bridge.ports = env;
+    if (const char* env = std::getenv("RM_WORKBENCH_EDITOR")) state.editor = env;
     if (state.bridge.relink.empty() && !state.bridge.rmtool_root.empty()) {
         fs::path sibling = fs::path(state.bridge.rmtool_root).parent_path() / "MHGUXX-Relink";
         std::error_code ec;
@@ -1367,6 +1685,8 @@ int main(int argc, char** argv) {
             if (!next(state.relink_exe)) return 2;
         } else if (arg == "--game-dir") {
             if (!next(state.game_dir)) return 2;
+        } else if (arg == "--editor") {
+            if (!next(state.editor)) return 2;
         } else if (arg == "--frames") {
             std::string value;
             if (!next(value)) return 2;
