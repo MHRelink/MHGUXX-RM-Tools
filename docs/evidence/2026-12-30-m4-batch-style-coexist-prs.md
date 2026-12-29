@@ -57,6 +57,8 @@
 - 真实：`content batch examples/workshop-kit-style.json` → `ok=true`、2 entries、`check.rc=0`；`coexist .work/ex-style` → 1 RM/0 Forge；Workbench `.work/build-wb4` 重建（含 `create_panel` hint 文案“items, armor, weapons and styles”）→ `--self-test` 无/带 ports：`… release=ok ci=ok sign=ok`（带 ports 另 `ports=6 ports_check=ok ports_render=ok ports_cmd=ok`）；`--self-test-install/authoring/locale` 通过；截图（Lead）`.work/lead-release3.png` → `docs/evidence/2026-12-30-workbench-release-signing.png`。
 - 文档：README（coexist/批量 style/Workbench 签名字段/514 tests/第四批/剩余/截图）、AUTHORING（batch style 表/键/字段/示例、coexist 节、示例链接）、TUTORIAL（批量 style、Workbench 签名字段/JSON 批量 style）、examples/README（新增 `workshop-kit-style.json`）、ROADMAP/ARCHITECTURE/CONTRIBUTING（计数与交付/限制）；`rmtool/content.py` 注释更新；`workbench/src/create_panel.cpp` hint 更新。
 
-## 4. 跨平台 CI（提交后追加）
+## 4. 跨平台 CI（临时镜像 `MEKCCK/rm-tools-ci`）
 
-- 待追加：临时镜像 `MEKCCK/rm-tools-ci` tests（514 tests，含 coexist/batch_style/签名字段）+ Workbench 构建/自检（`sign=ok`）。
+- 首次（`3d4cc40`）：`RM Workbench build` run **`52607609119`** ubuntu+windows 均 success（自检 `sign=ok`）；`RM tools tests` run **`52607609113`** 仅 Windows 失败 1 项：`test_batch_style::test_style_only_batch_minimal_output` 用 `str(relative_to)` 在 Windows 得到反斜杠路径 → 改为 `.as_posix()`（仅测试）。
+- 修复后（`b6a10fc`）：`RM tools tests` run **`52608322020`** **6/6 success**（ubuntu/windows × Python 3.10/3.12/3.13；**514 tests**；Windows skipped=24 为符号链接/权限/真实检出可选测试）；`RM Workbench build` run **`52608321798`** **ubuntu + windows 均 success**（完整自检含 `ci=ok sign=ok`；Windows 编译含新增签名字段）。
+- 本地：默认 514 tests OK（skipped=15）；设置 `MHGUXX_RELINK` 后 514 tests OK（0 skipped）；真实 `examples/workshop-kit-style.json` batch `rmod_check 0/0`；Workbench `.work/build-wb4` 重建 + 自检/截图。
