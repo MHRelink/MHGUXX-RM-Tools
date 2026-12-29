@@ -809,7 +809,7 @@ def _analyze_build(
             _issue(
                 "error",
                 "build-port-missing",
-                f"missing build script: {runner}; this does not look like a complete Monster-Ports checkout",
+                f"missing build script: tools/build_port.py (looked for {runner}); this does not look like a complete Monster-Ports checkout",
             )
         )
     if module is not None:

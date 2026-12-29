@@ -84,7 +84,15 @@ if [ "$MOD_PATH" = "." ]; then
   STAGED_MOD=".rm-ci/$mod_id"
   rm -rf .rm-ci
   mkdir -p "$STAGED_MOD"
-  git archive HEAD | tar -x -C "$STAGED_MOD"
+  if ! git archive HEAD | tar -x -C "$STAGED_MOD" 2>/dev/null; then
+    # Fallback for Git Bash on Windows where the system tar may not accept a pipe/relative -C.
+    rm -rf "$STAGED_MOD"
+    mkdir -p "$STAGED_MOD"
+    git ls-files -z | while IFS= read -r -d '' f; do
+      mkdir -p "$STAGED_MOD/$(dirname "$f")"
+      cp "$f" "$STAGED_MOD/$f"
+    done
+  fi
   printf '%s' "$STAGED_MOD" > .rm-ci/mod-path
 else
   printf '%s' "$MOD_PATH" > .rm-ci/mod-path

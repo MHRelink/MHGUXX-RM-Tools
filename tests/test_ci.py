@@ -591,7 +591,7 @@ class CiInitTest(unittest.TestCase):
         # Root mod: tracked files are staged under .rm-ci/<id>; .git/dist are not copied.
         (repo / "README.md").write_text("untracked after commit\n", encoding="utf-8")
         proc = run_prepare(".")
-        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout!r} stderr={proc.stderr!r}")
         self.assertEqual((repo / ".rm-ci" / "mod-path").read_text(encoding="utf-8"), ".rm-ci/ci-root")
         staged = repo / ".rm-ci" / "ci-root"
         self.assertTrue((staged / "mod.ini").is_file())
