@@ -289,5 +289,11 @@ def explain_messages(messages: list[str], *, limit: int = 3) -> list[dict]:
         all_matches = explain(message)
         strong = [t for t in all_matches if t["score"] >= 30]
         matches = (strong or all_matches)[:limit]
-        out.append({"message": message, "topics": [{"id": t["id"], "title": t["title"], "score": t["score"]} for t in matches]})
+        out.append({
+            "message": message,
+            "topics": [
+                {"id": t["id"], "title": t["title"], "score": t["score"], "cause": t["cause"], "fix": t["fix"], "see": t["see"]}
+                for t in matches
+            ],
+        })
     return out
