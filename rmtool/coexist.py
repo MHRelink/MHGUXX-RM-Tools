@@ -126,6 +126,17 @@ trees:
 * **``launcher-metadata``**: a regular file named ``recomplauncher.json``
   (case-insensitive).  Launcher metadata is not a Forge plugin/mod by itself;
   it is only noted as informational metadata.
+* **Legacy ``mhgu-sdk`` content plugins (``mhgu-sdk.nro`` /
+  ``mhgu_sdk_runtime.nro``)**: files with those exact names (case-insensitive)
+  remain ``nro`` artifacts (the JSON artifact schema stays ``{path, type}``)
+  and additionally emit a dedicated warning.  Legacy mhgu-sdk content and RM
+  registrations share the same GU tables, and a later conflicting ID in the
+  same table is rejected: use distinct content IDs and back up the entire save
+  directory before switching or mixing modes (upstream
+  ``docs/FORGE-COEXISTENCE.md`` §2 and ``docs/RUNTIME-MODS-API.md`` §5.3.8).
+  ``super-wzk/mhgu-mods`` ships this legacy SDK content; the warning is
+  advisory only (no ``.nro`` is parsed) and does not change ``both_present``
+  (the file already counts as an ``nro`` artifact).
 
 Safety and bounds
 -----------------
@@ -195,6 +206,12 @@ KINDS = ("lua", "native", "wasm")
 
 #: Forge artifact types, in report/human sort order.
 ARTIFACT_TYPES = ("nro", "mods-dir", "plugins-dir", "forge-dir", "launcher-metadata")
+
+#: Known legacy ``mhgu-sdk`` content plugin NRO names (case-insensitive).
+#: They are still reported as ``nro`` artifacts and also trigger the legacy
+#: mhgu-sdk coexistence warning (shared GU tables / same-table ID conflicts /
+#: back up the save directory; see docs/FORGE-COEXISTENCE.md §2).
+LEGACY_SDK_NRO_NAMES = frozenset({"mhgu-sdk.nro", "mhgu_sdk_runtime.nro"})
 
 #: Subdirectory names skipped during traversal (lower-case comparison).  These
 #: are tool/VCS/build/game-noise directories; an explicitly passed root is
@@ -636,6 +653,18 @@ def _format_path_list(paths: Sequence[str], limit: int = 5) -> str:
     return shown
 
 
+def _legacy_sdk_warning(paths: Sequence[str]) -> str:
+    """Advisory warning for known legacy ``mhgu-sdk`` content plugin NROs."""
+    return (
+        f"{len(paths)} legacy mhgu-sdk content plugin(s) detected: {_format_path_list(sorted(paths))} "
+        "(mhgu-sdk.nro / mhgu_sdk_runtime.nro, shipped by super-wzk/mhgu-mods and older content packs): "
+        "legacy mhgu-sdk content and RM registrations share the same GU tables, and a later conflicting ID "
+        "in the same table is rejected — use distinct content IDs and back up the entire save directory "
+        "before switching or mixing modes; see upstream docs/FORGE-COEXISTENCE.md §2 and "
+        "docs/RUNTIME-MODS-API.md §5.3.8"
+    )
+
+
 def scan(
     roots: Any,
     *,
@@ -697,6 +726,14 @@ def scan(
     # --- RM mods
     mods, manifest_warnings = _discover_rm_mods(state.mod_dirs, state.mod_ini_files)
     warnings.extend(manifest_warnings)
+
+    # --- known legacy mhgu-sdk content plugins (exact NRO names; advisory only).
+    legacy_sdk_paths = sorted(
+        nro for nro in state.nro_files if os.path.basename(nro).lower() in LEGACY_SDK_NRO_NAMES
+    )
+    if legacy_sdk_paths:
+        warnings.append(_legacy_sdk_warning(legacy_sdk_paths))
+
     root_strings = [str(root) for root in resolved_roots]
     rm_dirs: set[str] = set(state.runtime_mods_dirs)
     for mod in mods:

@@ -1142,7 +1142,9 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Read-only, informational scan of directories for Runtime Mods (mod.ini) and legacy Forge artifacts: "
             ".nro files, Forge mods/ layouts (.nro or romfs), Forge plugins/ dirs, forge/forge-* layout dirs and "
-            "recomplauncher.json launcher metadata. Reports whether both are present and prints coexistence hints. "
+            "recomplauncher.json launcher metadata. Known legacy mhgu-sdk content plugins (mhgu-sdk.nro / "
+            "mhgu_sdk_runtime.nro) are flagged with shared-GU-table, same-table ID-conflict and back-up-save "
+            "advice. Reports whether both are present and prints coexistence hints. "
             "It never writes, loads, executes or validates Forge plugins/NROs and includes no Forge code; both "
             "loaders run independently, so review conflicts manually. Exit 0 when the scan completes (even with "
             "both present; warnings do not fail), exit 2 for missing/invalid/unreadable roots. RM checks: "

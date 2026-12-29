@@ -350,7 +350,8 @@ class CoexistScannerTest(unittest.TestCase):
     def test_forge_nro_only(self) -> None:
         game = self.root / "game"
         first = _write_bytes(game, "ForgeBench.nro", b"\x7fNRO0 fake")
-        second = _write_bytes(game, "nested/deeper/mhgu-sdk.nro", b"\x7fNRO0 fake")
+        # Plain NRO-only fixture: avoid the known legacy mhgu-sdk names so this test stays warning-free.
+        second = _write_bytes(game, "nested/deeper/ForgeBench-extra.nro", b"\x7fNRO0 fake")
         # A normal file that merely mentions nro / Forge must not be flagged.
         _write(game, "README-nro.txt", "not an artifact\n")
         _write(game, "ForgeBench.nro.bak", "backup\n")
@@ -703,6 +704,126 @@ class CoexistScannerTest(unittest.TestCase):
         self.assertIn("both Runtime Mods (1) and Forge artifacts (1) detected", warnings[1])
         self.assertIn("read-only coexistence check only", warnings[3])
         self.assertIn("inside RM mod directories", coexist.format_text(report))
+
+    # ------------------------------------------------------------------ legacy mhgu-sdk content plugins
+
+    def test_legacy_mhgu_sdk_content_plugin_warning(self) -> None:
+        game = self.root / "game"
+        nested = _write_bytes(
+            game, "mods/ForgeBench/romfs/nativeNX/plugins/mhgu-sdk.nro", b"\x7fNRO0 legacy sdk"
+        )
+        loose = _write_bytes(game, "MHGU_SDK_RUNTIME.NRO", b"\x7fNRO0 legacy runtime")
+        # Similar names are ordinary .nro/non-nro files: no legacy warning for them.
+        other = _write_bytes(game, "mhgu-sdk-extra.nro", b"\x7fNRO0 not the legacy name")
+        _write(game, "mhgu-sdk.nro.bak", "backup\n")
+        _write(game, "README-mhgu-sdk.txt", "notes\n")
+
+        self.assertEqual(coexist.LEGACY_SDK_NRO_NAMES, {"mhgu-sdk.nro", "mhgu_sdk_runtime.nro"})
+        report = self.scan(game)
+        self.assert_report_keys(report)
+        self.assert_artifact_types(report)
+        self.assertEqual(report["rm"], {"count": 0, "mods": [], "dirs": []})
+
+        nro_paths = [artifact["path"] for artifact in report["forge"]["artifacts"] if artifact["type"] == "nro"]
+        self.assertEqual(nro_paths, sorted([str(nested.resolve()), str(loose.resolve()), str(other.resolve())]))
+        self.assertEqual(report["forge"]["count"], 5)  # 3 nro + mods-dir + plugins-dir
+        self.assertEqual(
+            report["forge"]["artifacts"][3:],
+            [
+                {"path": str((game / "mods").resolve()), "type": "mods-dir"},
+                {
+                    "path": str((game / "mods" / "ForgeBench" / "romfs" / "nativeNX" / "plugins").resolve()),
+                    "type": "plugins-dir",
+                },
+            ],
+        )
+        self.assertIs(report["both_present"], False)
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(len(report["warnings"]), 1)
+        warning = report["warnings"][0]
+        self.assertTrue(warning.startswith("2 legacy mhgu-sdk content plugin(s) detected: "), warning)
+        self.assertIn(str(nested.resolve()), warning)
+        self.assertIn(str(loose.resolve()), warning)
+        self.assertNotIn("mhgu-sdk-extra", warning)
+        self.assertNotIn(".bak", warning)
+        self.assertIn("mhgu-sdk.nro / mhgu_sdk_runtime.nro", warning)
+        self.assertIn("shipped by super-wzk/mhgu-mods and older content packs", warning)
+        self.assertIn("legacy mhgu-sdk content and RM registrations share the same GU tables", warning)
+        self.assertIn("later conflicting ID in the same table is rejected", warning)
+        self.assertIn("use distinct content IDs", warning)
+        self.assertIn("back up the entire save directory before switching or mixing modes", warning)
+        self.assertIn("docs/FORGE-COEXISTENCE.md §2", warning)
+        self.assertIn("docs/RUNTIME-MODS-API.md §5.3.8", warning)
+        self.assertNotIn("both Runtime Mods", warning)
+        self.assertEqual(json.loads(json.dumps(report)), report)
+
+        text = coexist.format_text(report)
+        self.assertIn("warnings:", text)
+        self.assertIn(warning, text)
+        self.assertIn("  - 2 legacy mhgu-sdk content plugin(s) detected", text)
+        self.assertIn("share the same GU tables", text)
+        self.assertIn("back up the entire save directory", text)
+        self.assertIn("both_present: no", text)
+        self.assertIn("coexist: OK", text)
+
+    def test_legacy_sdk_with_rm_and_launcher_warning_order(self) -> None:
+        game = self.root / "game"
+        _write_mod(game, "runtime_mods/hello-f1", kind="lua")
+        legacy = _write_bytes(game, "mods/Legacy/romfs/nativeNX/plugins/mhgu-sdk.nro", b"\x7fNRO0")
+        _write(game, "recomplauncher.json", "{}\n")
+
+        report = self.scan(game)
+        self.assertEqual(report["rm"]["count"], 1)
+        self.assertEqual(report["forge"]["count"], 4)  # nro + mods-dir + plugins-dir + launcher
+        self.assertEqual(
+            [artifact["type"] for artifact in report["forge"]["artifacts"]],
+            ["nro", "mods-dir", "plugins-dir", "launcher-metadata"],
+        )
+        self.assertIs(report["both_present"], True)
+        warnings = report["warnings"]
+        self.assertEqual(len(warnings), 5)
+        # Order: legacy SDK -> launcher metadata -> both-present advisories.
+        self.assertIn("1 legacy mhgu-sdk content plugin(s) detected", warnings[0])
+        self.assertIn(str(legacy.resolve()), warnings[0])
+        self.assertIn("launcher metadata detected", warnings[1])
+        self.assertIn("both Runtime Mods (1) and Forge artifacts (3) detected", warnings[2])
+        self.assertIn("rm.OVERRIDE", warnings[3])
+        self.assertIn("read-only coexistence check only", warnings[4])
+        self.assertEqual(report["errors"], [])
+
+        text = coexist.format_text(report)
+        self.assertIn("legacy mhgu-sdk content plugin(s) detected", text)
+        self.assertIn("launcher metadata detected", text)
+        self.assertIn("both_present: yes", text)
+        self.assertIn("  - Both present: review conflicts manually", text)
+        self.assertIn("coexist: OK", text)
+
+    def test_legacy_sdk_inside_rm_mod_warning_order(self) -> None:
+        game = self.root / "game"
+        mod = _write_mod(game, "runtime_mods/native-comp", kind="native")
+        legacy = _write_bytes(mod / "mhgu-sdk.nro", b"\x7fNRO0 legacy inside rm mod")
+
+        report = self.scan(game)
+        self.assertEqual(report["rm"]["count"], 1)
+        self.assertEqual(
+            report["forge"]["artifacts"],
+            [{"path": str(legacy.resolve()), "type": "nro"}],
+        )
+        self.assertIs(report["both_present"], True)
+        warnings = report["warnings"]
+        self.assertEqual(len(warnings), 5)
+        # Order: legacy SDK -> RM-scoped .nro note -> both-present advisories.
+        self.assertIn("1 legacy mhgu-sdk content plugin(s) detected", warnings[0])
+        self.assertIn(str(legacy.resolve()), warnings[0])
+        self.assertIn("1 .nro artifact(s) are inside RM mod directories", warnings[1])
+        self.assertIn("both Runtime Mods (1) and Forge artifacts (1) detected", warnings[2])
+        self.assertIn("rm.OVERRIDE", warnings[3])
+        self.assertIn("read-only coexistence check only", warnings[4])
+        text = coexist.format_text(report)
+        self.assertIn("legacy mhgu-sdk content plugin(s) detected", text)
+        self.assertIn("inside RM mod directories", text)
+        self.assertIn("both_present: yes", text)
+        self.assertEqual(report["errors"], [])
 
     def test_multi_root_overlap_dedupe_and_order(self) -> None:
         game = self.root / "game"
@@ -1087,6 +1208,8 @@ class CoexistCliInProcessTest(unittest.TestCase):
             "mod.ini",
             ".nro",
             "recomplauncher.json",
+            "mhgu-sdk.nro",
+            "mhgu_sdk_runtime.nro",
             "never writes",
             "validates Forge",
             "rmtool check",
@@ -1098,6 +1221,16 @@ class CoexistCliInProcessTest(unittest.TestCase):
             "for missing/invalid/unreadable roots",
         ):
             self.assertIn(needle, help_text, needle)
+        # The new legacy mhgu-sdk help sentence wraps across lines: check normalized whitespace.
+        flat_help = " ".join(help_text.split())
+        for needle in (
+            "legacy mhgu-sdk content plugins",
+            "mhgu-sdk.nro / mhgu_sdk_runtime.nro",
+            "shared-GU-table",
+            "same-table ID-conflict",
+            "back-up-save advice",
+        ):
+            self.assertIn(needle, flat_help, needle)
 
         out = io.StringIO()
         with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as ctx:
@@ -1180,6 +1313,53 @@ class CoexistCliInProcessTest(unittest.TestCase):
         self.assertIn("warnings:", out)
         self.assertIn(NO_ARTIFACTS_WARNING, out)
         self.assertIn("coexist: OK", out)
+
+    def test_legacy_sdk_cli_json_and_human(self) -> None:
+        game = self.root / "game"
+        _write_mod(game, "runtime_mods/hello-f1", kind="lua")
+        legacy = _write_bytes(
+            game, "mods/ForgeBench/romfs/nativeNX/plugins/mhgu-sdk.nro", b"\x7fNRO0 legacy sdk"
+        )
+
+        code, out, err = self.run_main("coexist", str(game), "--json")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        payload = json.loads(out)
+        self.assertEqual(payload, coexist.scan(str(game)))
+        self.assertIs(payload["ok"], True)
+        self.assertIs(payload["both_present"], True)
+        self.assertEqual(payload["rm"]["count"], 1)
+        # nro + mods-dir + plugins-dir; legacy mhgu-sdk is still a plain "nro" artifact.
+        self.assertEqual(
+            [artifact["type"] for artifact in payload["forge"]["artifacts"]],
+            ["nro", "mods-dir", "plugins-dir"],
+        )
+        self.assertIn(str(legacy.resolve()), [a["path"] for a in payload["forge"]["artifacts"]])
+        warnings = payload["warnings"]
+        self.assertEqual(len(warnings), 4)
+        self.assertIn("1 legacy mhgu-sdk content plugin(s) detected", warnings[0])
+        self.assertIn("share the same GU tables", warnings[0])
+        self.assertIn("back up the entire save directory", warnings[0])
+        self.assertIn("both Runtime Mods (1) and Forge artifacts (3) detected", warnings[1])
+        self.assertIn("read-only coexistence check only", warnings[3])
+        self.assertEqual(payload["errors"], [])
+
+        code, out, err = self.run_main("coexist", str(game))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        for needle in (
+            "legacy mhgu-sdk content plugin(s) detected",
+            "mhgu-sdk.nro / mhgu_sdk_runtime.nro",
+            "share the same GU tables",
+            "later conflicting ID in the same table is rejected",
+            "use distinct content IDs",
+            "back up the entire save directory before switching or mixing modes",
+            "docs/FORGE-COEXISTENCE.md §2",
+            "docs/RUNTIME-MODS-API.md §5.3.8",
+            "both_present: yes",
+            "coexist: OK",
+        ):
+            self.assertIn(needle, out, needle)
 
     def test_fatal_missing_file_and_multi_root(self) -> None:
         missing = self.root / "missing"
