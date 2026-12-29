@@ -18,6 +18,7 @@ from . import ci as ci_mod
 from . import content as content_mod
 from . import load_plan
 from . import deps as deps_mod
+from . import distribution as distribution_mod
 from . import explain as explain_mod
 from . import inspect as inspect_mod
 from . import locale as locale_mod
@@ -324,6 +325,14 @@ def cmd_pack(args: argparse.Namespace) -> int:
 
 def cmd_release(args: argparse.Namespace) -> int:
     return release_mod.run(args, _relink)
+
+
+def cmd_index(args: argparse.Namespace) -> int:
+    return distribution_mod.run_index(args, _relink)
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    return distribution_mod.run_install(args, _relink)
 
 
 # --------------------------------------------------------------------------- author CI workflow (M4)
@@ -850,6 +859,26 @@ def cmd_ports_build(args: argparse.Namespace) -> int:
     return _run_ports_tool("build-port", args, tool_args)
 
 
+def cmd_ports_menu(args: argparse.Namespace) -> int:
+    tool_args = list(getattr(args, "args", None) or [])
+    if getattr(args, "dry_run", False):
+        explicit = getattr(args, "ports", None)
+        issues = ports_mod.preflight_menu(explicit, tool_args)
+        print(ports_mod.format_menu_plan(explicit, tool_args, issues))
+        return ports_mod.preflight_exit_code(issues)
+    return _run_ports_tool("build-menu", args, tool_args)
+
+
+def cmd_ports_map_port(args: argparse.Namespace) -> int:
+    tool_args = list(getattr(args, "args", None) or [])
+    if getattr(args, "dry_run", False):
+        explicit = getattr(args, "ports", None)
+        issues = ports_mod.preflight_map_port(explicit, tool_args)
+        print(ports_mod.format_map_port_plan(explicit, tool_args, issues))
+        return ports_mod.preflight_exit_code(issues)
+    return _run_ports_tool("map-port", args, tool_args)
+
+
 # --------------------------------------------------------------------------- parser
 
 
@@ -942,6 +971,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Run check, audit, inspect, locale and deps; by default pack + verify "
             "<out>/<mod-id>-<version>.rmod and write release.json + RELEASE.md. "
+            "With --with-index also generate <out>/index.json via upstream pack index. "
             "With --report-only nothing is written. Exit 0 ok, 1 validation/verification "
             "failure, 2 fatal."
         ),
@@ -953,9 +983,55 @@ def build_parser() -> argparse.ArgumentParser:
     rel.add_argument("--pub", metavar="PUBLIC.pem", help="Ed25519 public key PEM to verify the signature (requires --key)")
     rel.add_argument("--report-only", action="store_true", help="run validations and print the checklist; write nothing")
     rel.add_argument("--force", action="store_true", help="overwrite existing archive/release.json/RELEASE.md in --out")
+    rel.add_argument(
+        "--with-index",
+        action="store_true",
+        help="also generate <out>/index.json via upstream pack index (pack mode only; cannot be combined with --report-only)",
+    )
     rel.add_argument("--siblings", metavar="DIR", help="sibling mods root for dependency analysis (default: parent of MOD_DIR)")
     rel.add_argument("--json", action="store_true", help="machine-readable report")
     rel.set_defaults(func=cmd_release)
+
+    p = sub.add_parser(
+        "index",
+        help="M4: build an index.json for a directory of .rmod archives (safe wrapper around rmod_pack.py index)",
+        description=(
+            "Verify every *.rmod in DIR with the upstream index tool and write an index.json "
+            "(default: DIR/index.json; pass --pub or --key to verify archive signatures). "
+            "Refuses to overwrite an existing index unless --force. Exit 0 ok, 1 skipped/invalid "
+            "archives or invalid index output, 2 fatal."
+        ),
+    )
+    _add_common_relink(p)
+    p.add_argument("dir", metavar="DIR", help="directory containing .rmod archives")
+    p.add_argument("--out", metavar="FILE", help="index path (default: DIR/index.json; cwd-relative)")
+    p.add_argument("--key", metavar="HMAC_KEY_FILE", help="HMAC key file to verify HMAC-signed archives (exclusive with --pub)")
+    p.add_argument("--pub", metavar="PUBLIC.pem", help="Ed25519 public key PEM to verify signed archives (exclusive with --key)")
+    p.add_argument("--force", action="store_true", help="overwrite an existing index file")
+    p.add_argument("--json", action="store_true", help="machine-readable report")
+    p.set_defaults(func=cmd_index)
+
+    p = sub.add_parser(
+        "install",
+        help="M4: install a mod from an index.json into runtime_mods (safe wrapper around rmod_pack.py install)",
+        description=(
+            "Validate INDEX + ID, verify the archive sha256 and signature (--pub/--key), then "
+            "install <id> from the index into --dest (default: runtime_mods, cwd-relative) and "
+            "run rmod_check on the installed target. --dry-run verifies only and writes nothing. "
+            "Refuses to overwrite an existing target unless --force. Exit 0 ok, 1 "
+            "missing/unsafe/verification/install/check failure, 2 fatal."
+        ),
+    )
+    _add_common_relink(p)
+    p.add_argument("index", metavar="INDEX", help="path to index.json produced by rmtool index / release --with-index")
+    p.add_argument("mod_id", metavar="ID", help="mod id to install ([A-Za-z0-9._-]{1,48}, no path separators or '..')")
+    p.add_argument("--dest", metavar="DIR", default=None, help="destination mods directory, cwd-relative (default: runtime_mods)")
+    p.add_argument("--key", metavar="HMAC_KEY_FILE", help="HMAC key file to verify HMAC-signed archives (exclusive with --pub)")
+    p.add_argument("--pub", metavar="PUBLIC.pem", help="Ed25519 public key PEM to verify signed archives (exclusive with --key)")
+    p.add_argument("--force", action="store_true", help="overwrite an existing target directory")
+    p.add_argument("--dry-run", action="store_true", help="verify the archive and report the planned target; write nothing")
+    p.add_argument("--json", action="store_true", help="machine-readable report")
+    p.set_defaults(func=cmd_install)
 
     ci_p = sub.add_parser(
         "ci",
@@ -1145,13 +1221,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true", help="validate arguments and print the build command without running build_port.py")
     p.set_defaults(func=cmd_ports_build)
 
-    p = psub.add_parser("menu", help="build the Pub menu RM mod (build_menu.py ...)")
+    p = psub.add_parser("menu", help="build the Pub menu RM mod (build_menu.py ...; --dry-run validates only)")
     _add_common_ports(p)
-    p.set_defaults(func=cmd_ports_tool("build-menu"))
+    p.add_argument("--dry-run", action="store_true", help="validate arguments and print the command without running build_menu.py")
+    p.set_defaults(func=cmd_ports_menu)
 
-    p = psub.add_parser("map-port", help="convert a Hub quest to another map (map_port.py ...)")
+    p = psub.add_parser("map-port", help="convert a Hub quest to another map (map_port.py ...; --dry-run validates only)")
     _add_common_ports(p)
-    p.set_defaults(func=cmd_ports_tool("map-port"))
+    p.add_argument("--dry-run", action="store_true", help="validate arguments and print the command without running map_port.py")
+    p.set_defaults(func=cmd_ports_map_port)
 
     p = psub.add_parser("run", help="run any Monster-Ports tool (registry/build_menu/build_port/map_port/...)")
     _add_common_ports(p)

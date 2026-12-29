@@ -41,3 +41,5 @@
   - 首次运行（`59ffb74`）Workbench 双平台通过，tests 仅 Windows 失败 2 项：① `test_ci::test_root_mod_staging_step` 在 Windows 子进程 `bash` 命中 WSL 桩（UTF-16 输出）→ 测试改为显式定位 Git Bash，并给 prepare 脚本加 `tar` 失败时的 `git ls-files`/`cp` 回退；② `test_ports_extra::test_preflight_missing_build_runner_is_error` 期望 `tools/build_port.py` 而 Windows 下消息用反斜杠 → 消息改为跨平台正斜杠（`tools/build_port.py (looked for <path>)`）。修复后（`a3bb284`）全绿。
   - 临时仓库已删除。
 - 本地 Linux：`make test` 327 OK；release/ci/ports/Workbench 独立验收（见上）；`.work/` 清理；`/tmp` 无我方文件。
+
+> **后续更新（2026-12-30 第二批）**：作者 CI 工作流已通过真实 GitHub Actions 验证（root/子目录/空格+Unicode 路径/SHA ref/workflow_dispatch/`git ls-files` 回退，ubuntu+windows 全通过）；`index`/`install`/`release --with-index`、`ports menu/map-port --dry-run`、Workbench `Insert snippet` 与 Menu/Map-port 表单已完成。见 `docs/evidence/2026-12-30-m4-distribution-ci.md`。

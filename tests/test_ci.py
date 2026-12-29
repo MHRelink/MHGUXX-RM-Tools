@@ -123,6 +123,16 @@ class CiInitTest(unittest.TestCase):
             self.write_mod(target)
         return repo
 
+    def commit_all(self, repo: Path, message: str = "init") -> None:
+        for args in (
+            ["add", "-A"],
+            ["-c", "user.email=ci@example.invalid", "-c", "user.name=CI", "commit", "-qm", message],
+        ):
+            proc = subprocess.run(
+                ["git", "-C", str(repo), *args], capture_output=True, encoding="utf-8", errors="replace"
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
     # ------------------------------------------------------------------ happy paths
 
     def test_git_repo_root_writes_workflow_human(self) -> None:
@@ -518,6 +528,9 @@ class CiInitTest(unittest.TestCase):
         self.assertIn("secret", comments.lower())
         self.assertIn("secrets.RM_SIGNING_KEY", comments)
         self.assertIn("--ed25519-pub", comments)
+        # Signing needs the `cryptography` package on the runner; the commented
+        # pip step keeps the optional signing recipe actually usable.
+        self.assertIn("python -m pip install --disable-pip-version-check cryptography", comments)
 
         # YAML validity (PyYAML is optional; the repository itself is stdlib-only).
         try:
@@ -536,12 +549,38 @@ class CiInitTest(unittest.TestCase):
             self.assertEqual(job["env"]["MOD_PATH"], "mods/demo")
             self.assertEqual(job["env"]["RELINK_REF"], "master")
             self.assertEqual(job["env"]["PYTHONUTF8"], "1")
+            # runner.* is not a valid job-level env context (it made the whole
+            # workflow invalid on GitHub); RELINK_DIR belongs to the steps.
+            self.assertNotIn("RELINK_DIR", job["env"])
+            self.assertEqual(
+                job["env"],
+                {
+                    "PYTHONUTF8": "1",
+                    "RELINK_URL": ci.RELINK_URL,
+                    "RELINK_REF": "master",
+                    "MOD_PATH": "mods/demo",
+                    "ARTIFACT_DIR": "dist",
+                },
+            )
             steps = job["steps"]
             uses = [step["uses"] for step in steps if "uses" in step]
             self.assertEqual(
                 uses,
                 ["actions/checkout@v4", "actions/setup-python@v5", "actions/upload-artifact@v4"],
             )
+            relink_steps = {
+                "Clone public MHGUXX-Relink SDK",
+                "Check mod (rmod_check)",
+                "Audit mod (rmod_audit)",
+                "Pack mod (rmod_pack)",
+                "Verify archive (rmod_pack)",
+            }
+            step_envs = {step["name"]: step.get("env", {}) for step in steps}
+            self.assertEqual({name for name, env in step_envs.items() if env}, relink_steps)
+            for name in relink_steps:
+                self.assertEqual(
+                    step_envs[name], {"RELINK_DIR": "${{ runner.temp }}/MHGUXX-Relink"}, name
+                )
             for step in steps:
                 if "run" in step:
                     self.assertEqual(step.get("shell"), "bash", step.get("name"))
@@ -552,6 +591,59 @@ class CiInitTest(unittest.TestCase):
             self.assertIn('"$MOD_PATH"', run_text)
             self.assertNotIn("--ed25519-key", run_text)
             self.assertNotIn("secrets.", run_text)
+
+    def test_relink_dir_is_step_level_env_only(self) -> None:
+        """runner.* expressions are only valid in step env, never in job env.
+
+        The first real GitHub Actions run failed with "Unrecognized named-value:
+        'runner'" because RELINK_DIR used runner.temp in the job-level env block.
+        """
+        workflow = ci.render_workflow(".", "master")
+        job_env_block = workflow.split("    env:\n", 1)[1].split("    steps:\n", 1)[0]
+        self.assertNotIn("${{", job_env_block)
+        self.assertNotIn("runner.", job_env_block)
+        self.assertNotIn("RELINK_DIR", job_env_block)
+        self.assertEqual(
+            [line.strip() for line in job_env_block.splitlines() if line.strip()],
+            [
+                'PYTHONUTF8: "1"',
+                f'RELINK_URL: "{ci.RELINK_URL}"',
+                'RELINK_REF: "master"',
+                'MOD_PATH: "."',
+                'ARTIFACT_DIR: "dist"',
+            ],
+        )
+
+        # Every active runner.* reference is the step-level RELINK_DIR env line.
+        active_runner = [
+            line.strip()
+            for line in workflow.splitlines()
+            if "runner." in line and not line.lstrip().startswith("#")
+        ]
+        expected = 'RELINK_DIR: "${{ runner.temp }}/MHGUXX-Relink"'
+        self.assertEqual(active_runner, [expected] * 5)
+
+        sections = workflow.split("    steps:\n", 1)[1].split("      - name: ")[1:]
+        steps = {section.split("\n", 1)[0]: section for section in sections}
+        needs_relink = (
+            "Clone public MHGUXX-Relink SDK",
+            "Check mod (rmod_check)",
+            "Audit mod (rmod_audit)",
+            "Pack mod (rmod_pack)",
+            "Verify archive (rmod_pack)",
+        )
+        for name in needs_relink:
+            self.assertIn(
+                f'        env:\n          RELINK_DIR: "${{{{ runner.temp }}}}/MHGUXX-Relink"\n',
+                steps[name],
+                name,
+            )
+        self.assertNotIn("RELINK_DIR", steps["Prepare mod for the SDK tools"])
+
+        # The commented optional signing step carries the same step-level env so
+        # uncommenting it works without re-introducing the job-env bug.
+        comments = "\n".join(line for line in workflow.splitlines() if line.lstrip().startswith("#"))
+        self.assertIn(f"#     {expected}", comments)
 
     def test_workflow_with_spaces_and_unicode_mod_path(self) -> None:
         repo = self.git_repo(subdir="mods/my mod 演示")
@@ -586,26 +678,34 @@ class CiInitTest(unittest.TestCase):
             encoding="utf-8",
         )
         (repo / "main.lua").write_text("-- root mod\n", encoding="utf-8")
-        for args in (
-            ["add", "-A"],
-            ["-c", "user.email=ci@example.invalid", "-c", "user.name=CI", "commit", "-qm", "init"],
-        ):
-            proc = subprocess.run(
-                ["git", "-C", str(repo), *args], capture_output=True, encoding="utf-8", errors="replace"
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
+        # Tracked repository/CI plumbing that must never reach the packed archive.
+        (repo / ".github" / "workflows").mkdir(parents=True)
+        (repo / ".github" / "workflows" / "rm-mod.yml").write_text("name: RM mod checks\n", encoding="utf-8")
+        (repo / ".gitignore").write_text("dist/\n.rm-ci/\n", encoding="utf-8")
+        (repo / ".gitattributes").write_text("*.lua text eol=lf\n", encoding="utf-8")
+        (repo / "dist").mkdir()
+        (repo / "dist" / "old.rmod").write_bytes(b"old archive")
+        (repo / "README.md").write_text("tracked readme\n", encoding="utf-8")
+        (repo / "locales").mkdir()
+        (repo / "locales" / "en.ini").write_text("[mod]\nname = CI Root\n", encoding="utf-8")
+        self.commit_all(repo)
 
-        code, out, err = self.run_ci(mod=str(repo), json=True)
+        # Write the preview to a scratch file so the tracked .github/workflows/rm-mod.yml
+        # fixture stays in place for the staging assertions.
+        code, out, err = self.run_ci(mod=str(repo), out="ci-generated.yml", json=True)
         self.assertEqual(code, 0, err)
         workflow = json.loads(out)["workflow"]
         self.assertIn("name: Prepare mod for the SDK tools", workflow)
         self.assertIn("git archive HEAD | tar -x -C \"$STAGED_MOD\"", workflow)
+        self.assertIn('rm -rf "$STAGED_MOD/.git" "$STAGED_MOD/.github"', workflow)
 
-        def run_prepare(mod_path: str) -> subprocess.CompletedProcess[str]:
+        def run_prepare(
+            mod_path: str, script: str = ci.PREPARE_MOD_SCRIPT
+        ) -> subprocess.CompletedProcess[str]:
             env = os.environ.copy()
             env.update({"MOD_PATH": mod_path, "PYTHONUTF8": "1"})
             return subprocess.run(
-                [BASH, "-c", ci.PREPARE_MOD_SCRIPT],
+                [BASH, "-c", script],
                 cwd=str(repo),
                 env=env,
                 capture_output=True,
@@ -613,17 +713,62 @@ class CiInitTest(unittest.TestCase):
                 errors="replace",
             )
 
-        # Root mod: tracked files are staged under .rm-ci/<id>; .git/dist are not copied.
-        (repo / "README.md").write_text("untracked after commit\n", encoding="utf-8")
+        def assert_clean_staging() -> None:
+            self.assertEqual((repo / ".rm-ci" / "mod-path").read_text(encoding="utf-8"), ".rm-ci/ci-root")
+            staged = repo / ".rm-ci" / "ci-root"
+            for keep in ("mod.ini", "main.lua", "locales/en.ini", "README.md"):
+                self.assertTrue((staged / keep).is_file(), keep)
+            # Git/CI plumbing and build output must not reach rmod_pack.
+            for gone in (".git", ".github", ".gitignore", ".gitattributes", "dist", "README-untracked.md"):
+                self.assertFalse((staged / gone).exists(), gone)
+
+        # Root mod: tracked files are staged under .rm-ci/<id>; untracked files
+        # (and .git/dist/.github plumbing) are not copied.
+        (repo / "README-untracked.md").write_text("untracked after commit\n", encoding="utf-8")
         proc = run_prepare(".")
         self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout!r} stderr={proc.stderr!r}")
-        self.assertEqual((repo / ".rm-ci" / "mod-path").read_text(encoding="utf-8"), ".rm-ci/ci-root")
-        staged = repo / ".rm-ci" / "ci-root"
-        self.assertTrue((staged / "mod.ini").is_file())
-        self.assertTrue((staged / "main.lua").is_file())
-        self.assertFalse((staged / ".git").exists())
-        self.assertFalse((staged / "README.md").exists(), "only tracked files are staged")
+        self.assertTrue(
+            "staged root mod with git archive + tar: .rm-ci/ci-root" in proc.stdout
+            or "staged root mod with git ls-files fallback: .rm-ci/ci-root" in proc.stdout,
+            proc.stdout,
+        )
+        assert_clean_staging()
         self.assertFalse((repo / ".rm-ci" / ".." / "escaped").exists())
+
+        # Force the git ls-files fallback branch (used where Git Bash tar cannot
+        # extract the pipe) and verify it stages + prunes identically.
+        fallback_script = ci.PREPARE_MOD_SCRIPT.replace(
+            'if git archive HEAD | tar -x -C "$STAGED_MOD" 2>/dev/null; then',
+            "if false; then",
+        )
+        self.assertNotEqual(fallback_script, ci.PREPARE_MOD_SCRIPT)
+        proc = run_prepare(".", fallback_script)
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout!r} stderr={proc.stderr!r}")
+        self.assertIn("staged root mod with git ls-files fallback: .rm-ci/ci-root", proc.stdout)
+        assert_clean_staging()
+
+    @unittest.skipUnless(BASH, "Git Bash is required to execute the staging step")
+    def test_staging_subdir_path_and_invalid_mod_id(self) -> None:
+        repo = self.git_repo()
+        (repo / "mod.ini").write_text(
+            "[mod]\nid = ci-root\nname = CI Root\nversion = 1.0.0\n"
+            "kind = lua\napi = 1\ngame = 1.4.0\nlua = main.lua\n",
+            encoding="utf-8",
+        )
+        (repo / "main.lua").write_text("-- root mod\n", encoding="utf-8")
+        self.commit_all(repo)
+
+        def run_prepare(mod_path: str, cwd: Path = repo) -> subprocess.CompletedProcess[str]:
+            env = os.environ.copy()
+            env.update({"MOD_PATH": mod_path, "PYTHONUTF8": "1"})
+            return subprocess.run(
+                [BASH, "-c", ci.PREPARE_MOD_SCRIPT],
+                cwd=str(cwd),
+                env=env,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+            )
 
         # Subdirectory mod: the repository-relative path is used directly, no copy.
         proc = run_prepare("mods/sub")
@@ -640,11 +785,7 @@ class CiInitTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         (bad / "mod.ini").write_text("[mod]\nid = ..\nname = Bad\nversion = 1.0.0\nkind = lua\napi = 1\ngame = 1.4.0\nlua = main.lua\n", encoding="utf-8")
         (bad / "main.lua").write_text("-- bad\n", encoding="utf-8")
-        env = os.environ.copy()
-        env.update({"MOD_PATH": ".", "PYTHONUTF8": "1"})
-        proc = subprocess.run(
-            [BASH, "-c", ci.PREPARE_MOD_SCRIPT], cwd=str(bad), env=env, capture_output=True, encoding="utf-8", errors="replace"
-        )
+        proc = run_prepare(".", cwd=bad)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("invalid mod id", proc.stderr)
         self.assertFalse((bad / "mod.ini").is_dir())

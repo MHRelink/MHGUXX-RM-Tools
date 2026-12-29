@@ -179,7 +179,8 @@ def read_meta(mod):
 
 
 def parse(argv):
-    opts = {"-o": None, "--ed25519-key": None, "--ed25519-pub": None, "--out": None}
+    opts = {"-o": None, "--ed25519-key": None, "--ed25519-pub": None, "--out": None, "--key": None, "--dest": None}
+    flags = {"--force": False}
     pos = []
     i = 0
     while i < len(argv):
@@ -187,12 +188,68 @@ def parse(argv):
         if token in opts and i + 1 < len(argv):
             opts[token] = argv[i + 1]
             i += 2
+        elif token in flags:
+            flags[token] = True
+            i += 1
         elif token.startswith("-"):
             die("unknown option " + token, 2)
         else:
             pos.append(token)
             i += 1
-    return pos, opts
+    return pos, opts, flags
+
+
+def sig_parts(sig):
+    if isinstance(sig, str) and sig.startswith("FAKE-SIG:"):
+        return "ed25519", sig.split(":", 1)[1]
+    if isinstance(sig, str) and sig.startswith("FAKE-HMAC:"):
+        return "hmac-sha256", sig.split(":", 1)[1]
+    return None, None
+
+
+def verify_archive(archive_path, keyfile=None, edpub=None):
+    """Fake counterpart of rmod_pack._verify_archive -> (errors, archive, note, alg)."""
+    try:
+        archive = json.loads(Path(archive_path).read_text(encoding="utf-8"))
+    except Exception as exc:
+        return ["invalid archive: %s" % exc], None, "", "none"
+    if not isinstance(archive, dict) or archive.get("format") != 1:
+        return ["unsupported archive format"], None, "", "none"
+    errors = []
+    alg, token = sig_parts(archive.get("sig"))
+    note = ""
+    if alg == "ed25519":
+        if keyfile:
+            errors.append("archive is signed with ed25519; verify with --ed25519-pub, not --key")
+        elif edpub:
+            pub_path = Path(edpub)
+            if not pub_path.is_file():
+                errors.append("public key not found: " + str(edpub))
+            elif pub_path.read_text(encoding="utf-8").strip() != "FAKE-PUBLIC:" + token:
+                errors.append("ed25519 signature mismatch")
+            else:
+                note = "ed25519 signature: ok"
+        else:
+            note = "ed25519 signature: present (give --ed25519-pub to verify)"
+    elif alg == "hmac-sha256":
+        if edpub:
+            errors.append("archive is signed with HMAC; verify with --key, not --ed25519-pub")
+        elif keyfile:
+            key_path = Path(keyfile)
+            if not key_path.is_file():
+                errors.append("key file not found: " + str(keyfile))
+            elif key_path.read_text(encoding="utf-8").strip() != "FAKE-HMAC-KEY:" + token:
+                errors.append("HMAC signature mismatch")
+            else:
+                note = "HMAC signature: ok"
+        else:
+            note = "HMAC signature: present (give --key to verify)"
+    elif keyfile or edpub:
+        errors.append("archive is not signed")
+    files = archive.get("files")
+    if not isinstance(files, dict):
+        errors.append("archive has no files mapping")
+    return errors, archive, note, (alg or "none")
 
 
 def main(argv):
@@ -201,7 +258,7 @@ def main(argv):
     cmd, rest = argv[0], argv[1:]
     log(argv)
     if cmd == "keygen":
-        pos, opts = parse(rest)
+        pos, opts, _flags = parse(rest)
         out = Path(opts["--out"] or (pos[0] if pos else "."))
         if os.environ.get("STUB_KEYGEN_RC"):
             die("simulated keygen failure", int(os.environ["STUB_KEYGEN_RC"]))
@@ -212,7 +269,7 @@ def main(argv):
         print("wrote keys to " + str(out))
         return 0
     if cmd == "pack":
-        pos, opts = parse(rest)
+        pos, opts, _flags = parse(rest)
         if not pos or not Path(pos[0]).is_dir():
             die("pack: MOD_DIR required", 2)
         mod = Path(pos[0])
@@ -227,13 +284,27 @@ def main(argv):
             if not key_text.startswith("FAKE-PRIVATE:"):
                 die("invalid private key", 1)
             sig = "FAKE-SIG:" + key_text.split(":", 1)[1]
+        elif opts["--key"]:
+            key_path = Path(opts["--key"])
+            if not key_path.is_file():
+                die("key file not found: " + str(key_path), 1)
+            key_text = key_path.read_text(encoding="utf-8").strip()
+            if not key_text.startswith("FAKE-HMAC-KEY:"):
+                die("invalid HMAC key", 1)
+            sig = "FAKE-HMAC:" + key_text.split(":", 1)[1]
+        files = {}
+        for path in sorted(mod.rglob("*")):
+            if path.is_file():
+                files[path.relative_to(mod).as_posix()] = path.read_text(encoding="utf-8", errors="replace")
         archive = {
             "format": 1,
             "id": meta.get("id", mod.name),
             "version": meta.get("version", "0.0.0"),
             "kind": meta.get("kind", "?"),
+            "api": meta.get("api", "1"),
+            "game": meta.get("game", "1.4.0"),
             "sig": sig,
-            "files": sorted(p.name for p in mod.iterdir() if p.is_file()),
+            "files": files,
         }
         if os.environ.get("STUB_PACK_FAIL"):
             if os.environ.get("STUB_PACK_PARTIAL"):
@@ -247,44 +318,129 @@ def main(argv):
         print("packed %s %s -> %s%s" % (archive["id"], archive["version"], out, " [signed=ed25519]" if sig else ""))
         return 0
     if cmd == "verify":
-        pos, opts = parse(rest)
+        pos, opts, _flags = parse(rest)
         if not pos or not Path(pos[0]).is_file():
             die("verify: ARCHIVE required", 2)
         archive_path = Path(pos[0])
         if os.environ.get("STUB_VERIFY_RC"):
             die("simulated verify failure", int(os.environ["STUB_VERIFY_RC"]))
-        try:
-            archive = json.loads(archive_path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            print("rmod_pack: %s: 1 error(s)" % archive_path)
-            print("  error: invalid archive: %s" % exc)
-            return 1
-        errors = []
-        sig = archive.get("sig")
-        pub = opts["--ed25519-pub"]
-        if sig:
-            if pub:
-                pub_path = Path(pub)
-                if not pub_path.is_file():
-                    print("rmod_pack: %s: 1 error(s)" % archive_path)
-                    print("  error: public key not found: " + str(pub))
-                    return 1
-                pub_text = pub_path.read_text(encoding="utf-8").strip()
-                expected = ""
-                if pub_text.startswith("FAKE-PUBLIC:"):
-                    expected = "FAKE-SIG:" + pub_text.split(":", 1)[1]
-                if expected != sig:
-                    errors.append("ed25519 signature mismatch")
-            else:
-                print("signature: ed25519 signature: present (give --ed25519-pub to verify)")
-        elif pub:
-            errors.append("archive is not signed")
+        errors, archive, note, _alg = verify_archive(
+            archive_path, keyfile=opts["--key"], edpub=opts["--ed25519-pub"]
+        )
+        if note:
+            print("signature: " + note)
         if errors:
             print("rmod_pack: %s: %d error(s)" % (archive_path, len(errors)))
             for error in errors:
                 print("  error: " + error)
             return 1
         print("ok: %s (%s %s, %s)" % (archive_path, archive.get("id"), archive.get("version"), archive.get("kind")))
+        return 0
+    if cmd == "index":
+        pos, opts, _flags = parse(rest)
+        if not pos or not Path(pos[0]).is_dir():
+            die("index: DIR required", 2)
+        src = Path(pos[0])
+        out = Path(opts["-o"]) if opts["-o"] else src / "index.json"
+        if os.environ.get("STUB_INDEX_RC"):
+            die("simulated index failure", int(os.environ["STUB_INDEX_RC"]))
+        entries = []
+        bad = 0
+        for arc in sorted(src.glob("*.rmod")):
+            errs, archive, note, alg = verify_archive(
+                arc, keyfile=opts["--key"], edpub=opts["--ed25519-pub"]
+            )
+            if errs:
+                bad += 1
+                print("index: %s: %d error(s): %s" % (arc.name, len(errs), errs[0]), file=sys.stderr)
+                continue
+            entries.append({
+                "id": archive.get("id", ""),
+                "version": archive.get("version", ""),
+                "kind": archive.get("kind", ""),
+                "api": archive.get("api", ""),
+                "game": archive.get("game", ""),
+                "file": arc.name,
+                "size": arc.stat().st_size,
+                "sha256": hashlib.sha256(arc.read_bytes()).hexdigest(),
+                "signed": bool(note),
+                "signature": alg if note else "none",
+            })
+        entries.sort(key=lambda e: (e["id"], e["version"]))
+        if os.environ.get("STUB_INDEX_DROP"):
+            entries = []
+        idx = {"format": 1, "generator": "fake_pack", "mods": entries}
+        raw = json.dumps(idx, sort_keys=True, indent=2, ensure_ascii=False) + chr(10)
+        if os.environ.get("STUB_INDEX_INVALID"):
+            raw = "this is not json" + chr(10)
+        if not os.environ.get("STUB_INDEX_NO_OUTPUT"):
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(raw, encoding="utf-8")
+        print(
+            "index: %d mod(s) -> %s%s"
+            % (len(entries), out, (" (%d archive(s) skipped)" % bad) if bad else "")
+        )
+        return 1 if bad else 0
+    if cmd == "install":
+        pos, opts, flags = parse(rest)
+        if len(pos) < 2:
+            die("install: INDEX and ID required", 2)
+        index_path = Path(pos[0])
+        mod_id = pos[1]
+        dest = Path(opts["--dest"] or "runtime_mods")
+        force = bool(flags["--force"])
+        try:
+            idx = json.loads(index_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            die("cannot read index: " + str(exc), 2)
+        ent = None
+        for m in idx.get("mods", []):
+            if m.get("id") == mod_id:
+                ent = m
+                break
+        if not ent:
+            die("%s is not in %s" % (mod_id, index_path), 1)
+        arc = index_path.parent / ent.get("file", "")
+        if not arc.is_file():
+            die("archive missing: " + str(arc), 1)
+        if ent.get("sha256") and hashlib.sha256(arc.read_bytes()).hexdigest() != ent["sha256"]:
+            die("archive sha256 does not match index", 1)
+        errs, archive, note, _alg = verify_archive(
+            arc, keyfile=opts["--key"], edpub=opts["--ed25519-pub"]
+        )
+        if errs:
+            print("rmod_pack: %s: %d error(s)" % (arc, len(errs)))
+            for error in errs:
+                print("  error: " + error)
+            return 1
+        if os.environ.get("STUB_INSTALL_RC"):
+            die("simulated install failure", int(os.environ["STUB_INSTALL_RC"]))
+        target = dest / mod_id
+        if target.exists() and not force:
+            die("%s already exists (use --force)" % target, 1)
+        dest.mkdir(parents=True, exist_ok=True)
+        try:
+            import shutil
+            if target.exists():
+                if target.is_dir():
+                    shutil.rmtree(target)
+                else:
+                    target.unlink()
+            target.mkdir(parents=True, exist_ok=True)
+            for name, data in archive.get("files", {}).items():
+                p = target / name
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(data, encoding="utf-8")
+        except Exception as exc:
+            die("install failed: " + str(exc), 1)
+        if os.environ.get("STUB_INSTALL_NO_TARGET"):
+            import shutil
+            shutil.rmtree(target, ignore_errors=True)
+            print("installed %s %s -> %s" % (mod_id, ent.get("version", "?"), target))
+            return 0
+        if note:
+            print("signature: " + note)
+        print("installed %s %s -> %s (add '%s' to enabled.txt and restart)" % (mod_id, ent.get("version", "?"), target, mod_id))
         return 0
     die("unknown command " + cmd, 2)
 
@@ -358,6 +514,7 @@ class ReleaseTest(unittest.TestCase):
             "key": None,
             "pub": None,
             "report_only": False,
+            "with_index": False,
             "force": False,
             "siblings": None,
             "json": True,
@@ -382,10 +539,34 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return target / "ed25519.key", target / "ed25519.pub"
 
+    def pack_external(self, mod: Path, out: Path) -> Path:
+        """Pack a mod with the fake upstream tool without touching the command log."""
+        env = {key: value for key, value in os.environ.items() if not key.startswith("STUB_")}
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(self.relink / "sdk" / "runtime-mod" / "rmod_pack.py"),
+                "pack",
+                str(mod),
+                "-o",
+                str(out),
+            ],
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return out
+
     def log_entries(self) -> list[list[str]]:
         if not self.cmd_log.is_file():
             return []
         return [json.loads(line) for line in self.cmd_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def clear_log(self) -> None:
+        if self.cmd_log.exists():
+            self.cmd_log.unlink()
 
     def find_stage_dirs(self) -> list[Path]:
         return sorted(self.tmp.glob(".*.rmtool-release-*"))
@@ -1155,6 +1336,395 @@ class ReleaseTest(unittest.TestCase):
         payload = json.loads(stdout)
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["mod"]["dir"], str(mod.resolve()))
+
+    # ------------------------------------------------------------------ --with-index
+
+    def test_pack_with_index_unsigned(self) -> None:
+        mod = self.write_mod("indexed-mod")
+        out_dir = self.tmp / "dist"
+        env = {"STUB_CMD_LOG": str(self.cmd_log)}
+        with mock.patch.dict(os.environ, env):
+            code, stdout, stderr = self.run_release(mod, with_index=True)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(stderr, "")
+        payload = json.loads(stdout)
+        self.assertEqual(
+            list(payload),
+            [
+                "tool", "command", "tool_version", "ok", "mode", "mod", "checks",
+                "archive", "errors", "warnings", "manual_checklist", "index",
+            ],
+        )
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["mode"], "pack")
+        self.assertEqual(payload["errors"], [])
+        self.assertEqual(payload["warnings"], [])
+        self.assertFalse(payload["archive"]["signed"])
+        self.assertFalse(payload["archive"]["verified"])
+
+        index = payload["index"]
+        self.assertEqual(list(index), ["path", "count", "entries", "returncode", "stdout", "stderr"])
+        index_path = out_dir / "index.json"
+        self.assertEqual(index["path"], str(index_path.resolve()))
+        self.assertEqual(index["count"], 1)
+        self.assertEqual(index["returncode"], 0)
+        self.assertIn(f"index: 1 mod(s) -> {index_path.resolve()}", index["stdout"])
+        self.assertEqual(index["stderr"], "")
+        self.assertEqual(
+            sorted(path.name for path in out_dir.iterdir()),
+            ["RELEASE.md", "index.json", "indexed-mod-1.0.0.rmod", "release.json"],
+        )
+        doc = json.loads(index_path.read_text(encoding="utf-8"))
+        self.assertEqual(doc["format"], 1)
+        self.assertEqual(doc["mods"], index["entries"])
+        entry = index["entries"][0]
+        self.assertEqual(
+            list(entry),
+            ["id", "version", "kind", "api", "game", "file", "sha256", "size", "signed", "signature"],
+        )
+        self.assertEqual(entry["id"], "indexed-mod")
+        self.assertEqual(entry["version"], "1.0.0")
+        self.assertEqual(entry["kind"], "lua")
+        self.assertEqual(entry["api"], "1")
+        self.assertEqual(entry["game"], "1.4.0")
+        self.assertEqual(entry["file"], "indexed-mod-1.0.0.rmod")
+        self.assertEqual(entry["sha256"], payload["archive"]["sha256"])
+        self.assertEqual(entry["size"], payload["archive"]["size"])
+        self.assertFalse(entry["signed"])
+        self.assertEqual(entry["signature"], "none")
+        self.assertEqual(json.loads((out_dir / "release.json").read_text(encoding="utf-8")), payload)
+
+        markdown = (out_dir / "RELEASE.md").read_text(encoding="utf-8")
+        self.assertIn("## Index", markdown)
+        self.assertIn(f"- path: `{index_path.resolve()}`", markdown)
+        self.assertIn("- count: 1", markdown)
+        self.assertIn("- upstream returncode: `0`", markdown)
+        self.assertIn("- status: OK", markdown)
+        self.assertIn(f"`indexed-mod` 1.0.0 (`indexed-mod-1.0.0.rmod`, sha256 `{entry['sha256']}`, signed: none)", markdown)
+        self.assertIn("rmtool install", markdown)
+
+        entries = self.log_entries()
+        self.assertEqual([item[0] for item in entries], ["pack", "verify", "index"])
+        self.assertEqual(entries[2], ["index", str(out_dir.resolve()), "-o", str(index_path.resolve())])
+        self.assertNotIn("--ed25519-pub", entries[2])
+        self.assertEqual(self.find_stage_dirs(), [])
+
+        # Human output includes the index summary.
+        with mock.patch.dict(os.environ, env):
+            code, human, stderr = self.run_release(mod, with_index=True, force=True, json=False)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(stderr, "")
+        self.assertIn(f"index: {index_path.resolve()}", human)
+        self.assertIn("mods: 1", human)
+        self.assertIn("- indexed-mod 1.0.0 (indexed-mod-1.0.0.rmod, signed: none)", human)
+        self.assertIn("upstream returncode: 0", human)
+        self.assertIn("release: OK (packed)", human)
+
+        # Without --with-index the old contract is untouched: no index.json, no
+        # "index" key, no index call, RELEASE.md has no Index section.
+        self.clear_log()
+        out_plain = self.tmp / "plain-dist"
+        with mock.patch.dict(os.environ, env):
+            code, stdout, stderr = self.run_release(mod, out=str(out_plain))
+        self.assertEqual(code, 0, stderr)
+        plain = json.loads(stdout)
+        self.assertNotIn("index", plain)
+        self.assertEqual(
+            sorted(path.name for path in out_plain.iterdir()),
+            ["RELEASE.md", "indexed-mod-1.0.0.rmod", "release.json"],
+        )
+        self.assertNotIn("## Index", (out_plain / "RELEASE.md").read_text(encoding="utf-8"))
+        self.assertEqual([item[0] for item in self.log_entries()], ["pack", "verify"])
+
+    def test_pack_with_index_signed_passes_pub(self) -> None:
+        mod = self.write_mod("signed-index-mod")
+        key, pub = self.keygen()
+        out_dir = self.tmp / "dist"
+        env = {"STUB_CMD_LOG": str(self.cmd_log)}
+        with mock.patch.dict(os.environ, env):
+            code, stdout, stderr = self.run_release(mod, key=str(key), pub=str(pub), with_index=True)
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(stderr, "")
+        payload = json.loads(stdout)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["archive"]["signed"])
+        self.assertTrue(payload["archive"]["verified"])
+        self.assertEqual(payload["warnings"], [])
+        self.assertEqual(payload["errors"], [])
+        index = payload["index"]
+        self.assertEqual(index["returncode"], 0)
+        self.assertEqual(index["count"], 1)
+        entry = index["entries"][0]
+        self.assertEqual(entry["id"], "signed-index-mod")
+        self.assertTrue(entry["signed"])
+        self.assertEqual(entry["signature"], "ed25519")
+        self.assertEqual(entry["sha256"], payload["archive"]["sha256"])
+        entries = self.log_entries()
+        self.assertEqual([item[0] for item in entries], ["pack", "verify", "index"])
+        self.assertEqual(
+            entries[2],
+            [
+                "index", str(out_dir.resolve()), "-o", str((out_dir / "index.json").resolve()),
+                "--ed25519-pub", str(pub.resolve()),
+            ],
+        )
+        markdown = (out_dir / "RELEASE.md").read_text(encoding="utf-8")
+        self.assertIn("## Index", markdown)
+        self.assertIn("- status: OK", markdown)
+        self.assertIn("signed: ed25519", markdown)
+        self.assertEqual(json.loads((out_dir / "index.json").read_text(encoding="utf-8"))["mods"], index["entries"])
+
+    def test_pack_with_index_signed_without_pub_warns_and_indexes(self) -> None:
+        mod = self.write_mod("key-only-index-mod")
+        key, _pub = self.keygen()
+        out_dir = self.tmp / "dist"
+        env = {"STUB_CMD_LOG": str(self.cmd_log)}
+        with mock.patch.dict(os.environ, env):
+            code, stdout, stderr = self.run_release(mod, key=str(key), with_index=True)
+        self.assertEqual(code, 0, stderr)
+        payload = json.loads(stdout)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["archive"]["signed"])
+        self.assertFalse(payload["archive"]["verified"])
+        self.assertTrue(any("signature not independently verified" in message for message in payload["warnings"]), payload["warnings"])
+        self.assertEqual(payload["index"]["returncode"], 0)
+        entry = payload["index"]["entries"][0]
+        self.assertTrue(entry["signed"])
+        self.assertEqual(entry["signature"], "ed25519")
+        entries = self.log_entries()
+        self.assertEqual([item[0] for item in entries], ["pack", "verify", "index"])
+        self.assertNotIn("--ed25519-pub", entries[2])
+        markdown = (out_dir / "RELEASE.md").read_text(encoding="utf-8")
+        self.assertIn("## Index", markdown)
+        self.assertIn("- status: OK", markdown)
+
+    def test_with_index_report_only_is_fatal(self) -> None:
+        mod = self.write_mod("report-index-mod")
+        out_dir = self.tmp / "dist"
+        code, stdout, stderr = self.run_release(mod, report_only=True, with_index=True)
+        self.assertEqual(code, 2)
+        self.assertEqual(stdout, "")
+        self.assertIn("--with-index", stderr)
+        self.assertIn("--report-only", stderr)
+        self.assertFalse(out_dir.exists())
+        self.assertEqual(self.log_entries(), [])
+        self.assertEqual(self.find_stage_dirs(), [])
+
+    def test_pack_with_index_refuses_existing_index_unless_force(self) -> None:
+        mod = self.write_mod("existing-index-mod")
+        out_dir = self.tmp / "dist"
+        out_dir.mkdir(parents=True)
+        (out_dir / "index.json").write_text("sentinel", encoding="utf-8")
+        env = {"STUB_CMD_LOG": str(self.cmd_log)}
+
+        # Existing index.json alone triggers the overwrite refusal (fatal 2, stderr only).
+        with mock.patch.dict(os.environ, env):
+            code, stdout, stderr = self.run_release(mod, with_index=True)
+        self.assertEqual(code, 2)
+        self.assertEqual(stdout, "")
+        self.assertIn("output already exists", stderr)
+        self.assertIn("index.json", stderr)
+        self.assertIn("--force", stderr)
+        self.assertEqual((out_dir / "index.json").read_text(encoding="utf-8"), "sentinel")
+        self.assertEqual(self.log_entries(), [], "refusal must happen before pack/index")
+        self.assertEqual(self.find_stage_dirs(), [])
+
+        # --force re-packs, overwrites the index and publishes all four artifacts.
+        with mock.patch.dict(os.environ, env):
+            code, stdout, stderr = self.run_release(mod, with_index=True, force=True)
+        self.assertEqual(code, 0, stderr)
+        payload = json.loads(stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(
+            sorted(path.name for path in out_dir.iterdir()),
+            ["RELEASE.md", "existing-index-mod-1.0.0.rmod", "index.json", "release.json"],
+        )
+        self.assertEqual(json.loads((out_dir / "index.json").read_text(encoding="utf-8"))["mods"], payload["index"]["entries"])
+        self.assertEqual([item[0] for item in self.log_entries()], ["pack", "verify", "index"])
+        self.assertEqual(self.find_stage_dirs(), [])
+
+    def test_pack_with_index_failure_keeps_archive_and_records_error(self) -> None:
+        mod = self.write_mod("index-fail-mod")
+        out_dir = self.tmp / "dist"
+        out_dir.mkdir(parents=True)
+        # A stale invalid archive in the same dist dir makes upstream index skip
+        # it and return 1 after writing an index that still lists our release.
+        (out_dir / "bad-old.rmod").write_text("not an archive", encoding="utf-8")
+
+        with mock.patch.dict(os.environ, {"STUB_CMD_LOG": str(self.cmd_log)}):
+            code, stdout, stderr = self.run_release(mod, with_index=True)
+        self.assertEqual(code, 1, stderr)
+        self.assertEqual(stderr, "")
+        payload = json.loads(stdout)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["mode"], "pack")
+        archive = payload["archive"]
+        self.assertIsNotNone(archive, "the archive was published before indexing failed")
+        archive_path = out_dir / "index-fail-mod-1.0.0.rmod"
+        self.assertEqual(archive["path"], str(archive_path.resolve()))
+        self.assertTrue(archive_path.is_file())
+        index = payload["index"]
+        self.assertEqual(index["path"], str((out_dir / "index.json").resolve()))
+        self.assertEqual(index["returncode"], 1)
+        self.assertEqual(index["count"], 1)
+        self.assertEqual(index["entries"][0]["id"], "index-fail-mod")
+        self.assertIn("1 archive(s) skipped", index["stdout"])
+        self.assertIn("bad-old.rmod", index["stderr"])
+        self.assertTrue(any("upstream skipped 1 invalid archive(s)" in message for message in payload["errors"]), payload["errors"])
+        self.assertTrue(any("bad-old.rmod" in message for message in payload["errors"]), payload["errors"])
+        self.assertTrue(any(message.startswith("index: ") for message in payload["errors"]))
+
+        # The archive, the upstream index and the failure reports are all published.
+        self.assertTrue((out_dir / "index.json").is_file())
+        doc = json.loads((out_dir / "index.json").read_text(encoding="utf-8"))
+        self.assertEqual([entry["id"] for entry in doc["mods"]], ["index-fail-mod"])
+        self.assertEqual(json.loads((out_dir / "release.json").read_text(encoding="utf-8")), payload)
+        markdown = (out_dir / "RELEASE.md").read_text(encoding="utf-8")
+        self.assertIn("## Index", markdown)
+        self.assertIn("- status: FAILED (see Errors)", markdown)
+        self.assertIn("## Errors", markdown)
+        self.assertIn("upstream skipped 1 invalid archive(s)", markdown)
+        self.assertIn("release: FAILED", release.format_text(payload))
+        entries = self.log_entries()
+        self.assertEqual([item[0] for item in entries], ["pack", "verify", "index"])
+        self.assertEqual(self.find_stage_dirs(), [])
+
+        # A failed index run still left the archive/reports: a retry without --force is refused.
+        with mock.patch.dict(os.environ, {"STUB_CMD_LOG": str(self.cmd_log)}):
+            code, stdout, stderr = self.run_release(mod, with_index=True)
+        self.assertEqual(code, 2)
+        self.assertEqual(stdout, "")
+        self.assertIn("output already exists", stderr)
+        self.assertIn("--force", stderr)
+
+    def test_pack_with_index_invalid_output_or_rc2_or_missing_archive_entry(self) -> None:
+        mod = self.write_mod("index-broken-mod")
+        env = {"STUB_CMD_LOG": str(self.cmd_log)}
+
+        # Upstream rc 0 but invalid index JSON: exit 1, garbage index preserved, reports written.
+        out_invalid = self.tmp / "dist-invalid"
+        with mock.patch.dict(os.environ, {**env, "STUB_INDEX_INVALID": "1"}):
+            code, stdout, stderr = self.run_release(mod, out=str(out_invalid), with_index=True)
+        self.assertEqual(code, 1, stderr)
+        self.assertEqual(stderr, "")
+        payload = json.loads(stdout)
+        self.assertFalse(payload["ok"])
+        self.assertIsNotNone(payload["archive"])
+        self.assertEqual(payload["index"]["returncode"], 0)
+        self.assertEqual(payload["index"]["count"], 0)
+        self.assertEqual(payload["index"]["entries"], [])
+        self.assertTrue(any("invalid index output" in message for message in payload["errors"]), payload["errors"])
+        self.assertEqual((out_invalid / "index.json").read_text(encoding="utf-8"), "this is not json\n")
+        self.assertTrue((out_invalid / "release.json").is_file())
+        self.assertIn("- status: FAILED (see Errors)", (out_invalid / "RELEASE.md").read_text(encoding="utf-8"))
+        self.assertEqual([item[0] for item in self.log_entries()], ["pack", "verify", "index"])
+
+        # Upstream rc 2: release exits 1 (index failure), index record carries rc 2.
+        self.clear_log()
+        out_rc2 = self.tmp / "dist-rc2"
+        with mock.patch.dict(os.environ, {**env, "STUB_INDEX_RC": "2"}):
+            code, stdout, stderr = self.run_release(mod, out=str(out_rc2), with_index=True)
+        self.assertEqual(code, 1, stderr)
+        self.assertEqual(stderr, "")
+        payload = json.loads(stdout)
+        self.assertFalse(payload["ok"])
+        self.assertIsNotNone(payload["archive"])
+        self.assertEqual(payload["index"]["returncode"], 2)
+        self.assertEqual(payload["index"]["count"], 0)
+        self.assertTrue(any("index failed (exit 2)" in message for message in payload["errors"]), payload["errors"])
+        self.assertFalse((out_rc2 / "index.json").exists(), "no stale/partial index on upstream failure")
+        self.assertTrue((out_rc2 / "release.json").is_file())
+        self.assertIn("- status: FAILED (see Errors)", (out_rc2 / "RELEASE.md").read_text(encoding="utf-8"))
+        self.assertEqual([item[0] for item in self.log_entries()], ["pack", "verify", "index"])
+
+        # Upstream rc 0 but index omits the released archive: detected, exit 1.
+        self.clear_log()
+        out_drop = self.tmp / "dist-drop"
+        with mock.patch.dict(os.environ, {**env, "STUB_INDEX_DROP": "1"}):
+            code, stdout, stderr = self.run_release(mod, out=str(out_drop), with_index=True)
+        self.assertEqual(code, 1, stderr)
+        payload = json.loads(stdout)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["index"]["returncode"], 0)
+        self.assertEqual(payload["index"]["count"], 0)
+        self.assertTrue(any("does not list the released archive" in message for message in payload["errors"]), payload["errors"])
+        self.assertTrue((out_drop / "index.json").is_file())
+        self.assertTrue((out_drop / "release.json").is_file())
+        self.assertIn("- status: FAILED (see Errors)", (out_drop / "RELEASE.md").read_text(encoding="utf-8"))
+
+    def test_pack_with_index_indexes_the_whole_out_directory(self) -> None:
+        mod = self.write_mod("ours-mod")
+        other = self.write_mod("other-mod")
+        out_dir = self.tmp / "dist"
+        out_dir.mkdir(parents=True)
+        self.pack_external(other, out_dir / "other-mod-1.0.0.rmod")
+
+        with mock.patch.dict(os.environ, {"STUB_CMD_LOG": str(self.cmd_log)}):
+            code, stdout, stderr = self.run_release(mod, with_index=True)
+        self.assertEqual(code, 0, stderr)
+        payload = json.loads(stdout)
+        self.assertTrue(payload["ok"])
+        index = payload["index"]
+        self.assertEqual(index["returncode"], 0)
+        self.assertEqual(index["count"], 2)
+        self.assertEqual([entry["id"] for entry in index["entries"]], ["other-mod", "ours-mod"])
+        self.assertEqual(
+            [entry["file"] for entry in index["entries"]],
+            ["other-mod-1.0.0.rmod", "ours-mod-1.0.0.rmod"],
+        )
+        self.assertIn("index: 2 mod(s)", index["stdout"])
+        self.assertEqual(
+            [entry["id"] for entry in json.loads((out_dir / "index.json").read_text(encoding="utf-8"))["mods"]],
+            ["other-mod", "ours-mod"],
+        )
+        self.assertEqual(payload["errors"], [])
+
+        # Signed + --pub indexing an out dir that also holds an unsigned archive:
+        # upstream skips the unsigned archive and returns 1 -> release exits 1.
+        key, pub = self.keygen()
+        out_signed = self.tmp / "dist-signed-mixed"
+        out_signed.mkdir(parents=True)
+        self.pack_external(other, out_signed / "other-mod-1.0.0.rmod")
+        code, stdout, stderr = self.run_release(mod, out=str(out_signed), key=str(key), pub=str(pub), with_index=True)
+        self.assertEqual(code, 1, stderr)
+        payload = json.loads(stdout)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["index"]["returncode"], 1)
+        self.assertEqual(payload["index"]["count"], 1)
+        self.assertEqual([entry["id"] for entry in payload["index"]["entries"]], ["ours-mod"])
+        self.assertTrue(any("upstream skipped 1 invalid archive(s)" in message for message in payload["errors"]), payload["errors"])
+        self.assertTrue(any("archive is not signed" in message for message in payload["errors"]), payload["errors"])
+        self.assertTrue((out_signed / "index.json").is_file())
+
+    def test_pack_with_index_not_run_when_validation_or_verify_fails(self) -> None:
+        # Validation failure: index key is null, nothing is published or indexed.
+        bad = self.write_mod("bad-index-mod", game="1.3.0")
+        out_dir = self.tmp / "dist"
+        code, stdout, stderr = self.run_release(bad, with_index=True)
+        self.assertEqual(code, 1, stderr)
+        payload = json.loads(stdout)
+        self.assertFalse(payload["ok"])
+        self.assertIsNone(payload["archive"])
+        self.assertIn("index", payload)
+        self.assertIsNone(payload["index"])
+        self.assertFalse(out_dir.exists())
+        self.assertEqual(self.log_entries(), [])
+
+        # Verify failure: index key stays null and upstream index never runs.
+        mod = self.write_mod("verify-index-mod")
+        key, _pub = self.keygen()
+        _other_key, wrong_pub = self.keygen("keys-b")
+        with mock.patch.dict(os.environ, {"STUB_CMD_LOG": str(self.cmd_log)}):
+            code, stdout, stderr = self.run_release(mod, key=str(key), pub=str(wrong_pub), with_index=True)
+        self.assertEqual(code, 1, stderr)
+        payload = json.loads(stdout)
+        self.assertFalse(payload["ok"])
+        self.assertIsNone(payload["archive"])
+        self.assertIn("index", payload)
+        self.assertIsNone(payload["index"])
+        self.assertFalse(out_dir.exists())
+        self.assertEqual([item[0] for item in self.log_entries()], ["pack", "verify"])
+        self.assertEqual(self.find_stage_dirs(), [])
 
 
 if __name__ == "__main__":

@@ -467,6 +467,54 @@ class RMtoolTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn("module", proc.stdout.lower())
 
+    def test_ports_menu_map_port_dry_run_cli(self) -> None:
+        sdk = self.tmp / "sdk"
+        sdk.mkdir()
+        (sdk / "mod_native.h").write_text("// ABI header\n", encoding="utf-8")
+        ndk = self.tmp / "ndk"
+        ndk.mkdir()
+        out = self.tmp / "menu-out"
+        proc = self.run_tool(
+            "ports", "menu", "--ports", str(self.ports), "--dry-run",
+            "--sdk", str(sdk), "--cc", "definitely-no-such-compiler-xyz", "--ndk", str(ndk), "--out", str(out),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("dry-run: ports menu", proc.stdout)
+        self.assertIn("validation: OK", proc.stdout)
+        self.assertIn("build_menu.py", proc.stdout)
+        self.assertFalse(out.exists())
+
+        proc = self.run_tool(
+            "ports", "menu", "--ports", str(self.ports), "--dry-run",
+            "--sdk", str(sdk), "--cc", "gcc", "--ndk", str(ndk), "--out", str(out),
+            "--zip", str(self.tmp / "menu.zip"),
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("missing-notes", proc.stdout)
+        self.assertFalse((self.tmp / "menu.zip").exists())
+
+        proc = self.run_tool(
+            "ports", "menu", "--ports", str(self.ports), "--dry-run",
+            "--sdk", str(sdk), "--cc", "gcc", "--ndk", str(ndk),
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--out", proc.stdout)
+
+        map_out = self.tmp / "map-out"
+        proc = self.run_tool(
+            "ports", "map-port", "--ports", str(self.ports), "--dry-run",
+            "--source", str(self.tmp / "no-such-mod"), "--template", str(self.tmp / "q0011210.arc"),
+            "--quest", "12000257", "--species", "257", "--map", "23", "--out", str(map_out),
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("dry-run: ports map-port", proc.stdout)
+        self.assertIn("source-not-found", proc.stdout)
+        self.assertFalse(map_out.exists())
+
+        proc = self.run_tool("ports", "map-port", "--ports", str(self.ports), "--dry-run", "--source", str(self.tmp))
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("validation: FAILED", proc.stdout)
+
     def test_ports_missing_explicit_is_error(self) -> None:
         proc = self.run_tool("--ports", str(self.tmp / "no-ports"), "ports", "list")
         self.assertEqual(proc.returncode, 2)
@@ -1234,7 +1282,15 @@ class ReleaseCiCliTest(unittest.TestCase):
     def test_release_and_ci_help(self) -> None:
         proc = self.run_cli("release", "--help")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        for needle in ("MOD_DIR", "--report-only", "--out", "--key", "--pub", "--force", "--siblings", "--json"):
+        for needle in ("MOD_DIR", "--report-only", "--out", "--key", "--pub", "--force", "--with-index", "--siblings", "--json"):
+            self.assertIn(needle, proc.stdout, needle)
+        proc = self.run_cli("index", "--help")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for needle in ("DIR", "--out", "--key", "--pub", "--force", "--json", "exclusive"):
+            self.assertIn(needle, proc.stdout, needle)
+        proc = self.run_cli("install", "--help")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for needle in ("INDEX", "ID", "--dest", "--key", "--pub", "--force", "--dry-run", "--json", "exclusive"):
             self.assertIn(needle, proc.stdout, needle)
         proc = self.run_cli("ci", "init", "--help")
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -1246,6 +1302,8 @@ class ReleaseCiCliTest(unittest.TestCase):
         proc = self.run_cli("--help")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("release", proc.stdout)
+        self.assertIn("index", proc.stdout)
+        self.assertIn("install", proc.stdout)
         self.assertIn("ci", proc.stdout)
 
     # ------------------------------------------------------------------ release CLI
@@ -1382,6 +1440,351 @@ class ReleaseCiCliTest(unittest.TestCase):
         self.assertEqual(proc.stdout, "")
         self.assertIn("MHGUXX-Relink", proc.stderr)
         self.assertNotIn("Traceback", proc.stderr)
+
+    # ------------------------------------------------------------------ release --with-index CLI
+
+    def test_release_with_index_cli(self) -> None:
+        mod = self.write_mod("release-index-cli")
+        keys = self.tmp / "keys"
+        proc = self.run_cli("--relink", str(self.relink), "pack", "keygen", "--out", str(keys))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        key, pub = keys / "ed25519.key", keys / "ed25519.pub"
+        out_dir = self.tmp / "dist"
+        env = {**self.env, "STUB_CMD_LOG": str(self.cmd_log)}
+
+        proc = self.run_cli(
+            "release", str(mod), "--out", str(out_dir), "--key", str(key), "--pub", str(pub),
+            "--with-index", "--json", "--relink", str(self.relink), env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["mode"], "pack")
+        self.assertTrue(payload["archive"]["signed"])
+        self.assertTrue(payload["archive"]["verified"])
+        index = payload["index"]
+        index_path = out_dir / "index.json"
+        self.assertEqual(
+            sorted(path.name for path in out_dir.iterdir()),
+            ["RELEASE.md", "index.json", "release-index-cli-1.0.0.rmod", "release.json"],
+        )
+        self.assertEqual(index["path"], str(index_path.resolve()))
+        self.assertEqual(index["count"], 1)
+        self.assertEqual(index["returncode"], 0)
+        entry = index["entries"][0]
+        self.assertEqual(entry["id"], "release-index-cli")
+        self.assertEqual(entry["file"], "release-index-cli-1.0.0.rmod")
+        self.assertEqual(entry["sha256"], payload["archive"]["sha256"])
+        self.assertTrue(entry["signed"])
+        self.assertEqual(entry["signature"], "ed25519")
+        self.assertEqual(json.loads((out_dir / "release.json").read_text(encoding="utf-8")), payload)
+        self.assertEqual(json.loads(index_path.read_text(encoding="utf-8"))["mods"], index["entries"])
+        markdown = (out_dir / "RELEASE.md").read_text(encoding="utf-8")
+        self.assertIn("## Index", markdown)
+        self.assertIn("- status: OK", markdown)
+        self.assertIn(entry["sha256"], markdown)
+        entries = [json.loads(line) for line in self.cmd_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual([item[0] for item in entries], ["pack", "verify", "index"])
+        self.assertEqual(entries[2][:2], ["index", str(out_dir.resolve())])
+        self.assertIn("--ed25519-pub", entries[2])
+        self.assertIn(str(pub.resolve()), entries[2])
+
+        # Without --force the existing archive/index are refused (fatal 2, stderr only).
+        before = index_path.read_bytes()
+        proc = self.run_cli(
+            "release", str(mod), "--out", str(out_dir), "--with-index", "--json", "--relink", str(self.relink)
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("output already exists", proc.stderr)
+        self.assertIn("--force", proc.stderr)
+        self.assertEqual(index_path.read_bytes(), before)
+
+        # --force re-packs, re-indexes and overwrites all four artifacts.
+        proc = self.run_cli(
+            "release", str(mod), "--out", str(out_dir), "--with-index", "--force", "--json",
+            "--relink", str(self.relink),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["index"]["returncode"], 0)
+        self.assertEqual(list(self.tmp.glob(".*.rmtool-release-*")), [])
+
+        # Human output carries the index lines.
+        proc = self.run_cli(
+            "release", str(mod), "--out", str(out_dir), "--with-index", "--force", "--relink", str(self.relink)
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(f"index: {index_path.resolve()}", proc.stdout)
+        self.assertIn("mods: 1", proc.stdout)
+        self.assertIn("release: OK (packed)", proc.stdout)
+
+        # --with-index cannot be combined with --report-only (fatal 2, stderr only).
+        proc = self.run_cli(
+            "release", str(mod), "--report-only", "--with-index", "--json", "--relink", str(self.relink)
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("--with-index", proc.stderr)
+        self.assertIn("--report-only", proc.stderr)
+
+        # Index failure (stale invalid archive in out) -> exit 1, report on stdout,
+        # archive + reports + index written with ok=false.
+        fail_out = self.tmp / "dist-fail"
+        fail_out.mkdir(parents=True)
+        (fail_out / "stale-bad.rmod").write_text("not an archive", encoding="utf-8")
+        proc = self.run_cli(
+            "release", str(mod), "--out", str(fail_out), "--with-index", "--json", "--relink", str(self.relink)
+        )
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        payload = json.loads(proc.stdout)
+        self.assertFalse(payload["ok"])
+        self.assertIsNotNone(payload["archive"])
+        self.assertEqual(payload["index"]["returncode"], 1)
+        self.assertTrue(any("stale-bad.rmod" in message for message in payload["errors"]), payload["errors"])
+        self.assertTrue((fail_out / "index.json").is_file())
+        self.assertTrue((fail_out / "release.json").is_file())
+        self.assertIn("- status: FAILED (see Errors)", (fail_out / "RELEASE.md").read_text(encoding="utf-8"))
+
+        # Index failure via upstream rc 2 -> exit 1 with recorded returncode 2.
+        rc_out = self.tmp / "dist-rc2"
+        proc = self.run_cli(
+            "release", str(mod), "--out", str(rc_out), "--with-index", "--json", "--relink", str(self.relink),
+            env={**self.env, "STUB_INDEX_RC": "2"},
+        )
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["index"]["returncode"], 2)
+        self.assertTrue(any("index failed (exit 2)" in message for message in payload["errors"]), payload["errors"])
+        self.assertFalse((rc_out / "index.json").exists())
+        self.assertTrue((rc_out / "release.json").is_file())
+
+    # ------------------------------------------------------------------ index / install CLI
+
+    def _pack_cli_archive(self, mod: Path, out: Path) -> Path:
+        proc = self.run_cli("--relink", str(self.relink), "pack", "pack", str(mod), "-o", str(out))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(out.is_file())
+        return out
+
+    def test_index_cli(self) -> None:
+        dist = self.tmp / "dist"
+        dist.mkdir()
+        mod = self.write_mod("index-cli", locales=False)
+        self._pack_cli_archive(mod, dist / "index-cli-1.0.0.rmod")
+
+        # JSON success: default out = DIR/index.json.
+        proc = self.run_cli("index", str(dist), "--json", "--relink", str(self.relink))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["command"], "index")
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["returncode"], 0)
+        self.assertEqual(payload["dir"], str(dist.resolve()))
+        self.assertEqual(payload["out"], str((dist / "index.json").resolve()))
+        self.assertEqual(payload["count"], 1)
+        self.assertEqual(payload["skipped"], 0)
+        self.assertEqual(payload["errors"], [])
+        entry = payload["entries"][0]
+        self.assertEqual(entry["id"], "index-cli")
+        self.assertEqual(entry["file"], "index-cli-1.0.0.rmod")
+        self.assertFalse(entry["signed"])
+        self.assertEqual(entry["signature"], "none")
+        self.assertTrue((dist / "index.json").is_file())
+
+        # Human success (with --force to overwrite the index we just wrote).
+        proc = self.run_cli("index", str(dist), "--force", "--relink", str(self.relink))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("archives: 1", proc.stdout)
+        self.assertIn("- index-cli 1.0.0 (lua, api 1, game 1.4.0) index-cli-1.0.0.rmod [signed: none]", proc.stdout)
+        self.assertIn("index: OK (1 mod(s) -> ", proc.stdout)
+
+        # Refusing to overwrite without --force: fatal 2 with structured JSON error payload.
+        proc = self.run_cli("index", str(dist), "--json", "--relink", str(self.relink))
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("output already exists", proc.stderr)
+        self.assertIn("--force", proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["returncode"], 2)
+        self.assertEqual(payload["entries"], [])
+        self.assertEqual(payload["count"], 0)
+        self.assertTrue(payload["errors"])
+
+        # Human fatal: stderr only, stdout empty.
+        proc = self.run_cli("index", str(dist), "--relink", str(self.relink))
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("output already exists", proc.stderr)
+
+        # --key and --pub are mutually exclusive (fatal 2).
+        proc = self.run_cli(
+            "index", str(dist), "--key", str(self.tmp / "hmac.key"), "--pub", str(self.tmp / "pub.pem"),
+            "--json", "--relink", str(self.relink),
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("mutually exclusive", proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["returncode"], 2)
+
+        # A corrupt archive in DIR: exit 1, index written with the good entry, skipped reported.
+        (dist / "bad-cli.rmod").write_text("junk", encoding="utf-8")
+        proc = self.run_cli("index", str(dist), "--force", "--json", "--relink", str(self.relink))
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        payload = json.loads(proc.stdout)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["returncode"], 1)
+        self.assertEqual(payload["count"], 1)
+        self.assertEqual(payload["skipped"], 1)
+        self.assertTrue(any("bad-cli.rmod" in message for message in payload["errors"]), payload["errors"])
+        self.assertTrue((dist / "index.json").is_file())
+
+        # Missing directory: fatal 2, stderr only without --json.
+        proc = self.run_cli("index", str(self.tmp / "no-such-dir"), "--relink", str(self.relink))
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("directory not found", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+        # Bad Relink checkout: fatal 2, no traceback.
+        env = {**self.env, "MHGUXX_RELINK": str(self.tmp / "missing-relink")}
+        proc = self.run_cli("index", str(dist), "--force", "--json", env=env, cwd=self.tmp)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("MHGUXX-Relink", proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["returncode"], 2)
+        self.assertNotIn("Traceback", proc.stderr)
+
+    def test_install_cli(self) -> None:
+        dist = self.tmp / "dist"
+        dist.mkdir()
+        mod = self.write_mod("install-cli", locales=False)
+        arc = self._pack_cli_archive(mod, dist / "install-cli-1.0.0.rmod")
+        proc = self.run_cli("index", str(dist), "--relink", str(self.relink))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        index = dist / "index.json"
+        dest = self.tmp / "runtime_mods"
+        target = dest / "install-cli"
+
+        # --dry-run: verify only, writes nothing.
+        proc = self.run_cli(
+            "install", str(index), "install-cli", "--dest", str(dest), "--dry-run", "--json",
+            "--relink", str(self.relink),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["command"], "install")
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["mode"], "dry-run")
+        self.assertFalse(payload["installed"])
+        self.assertTrue(payload["verified"])
+        self.assertIsNone(payload["check"])
+        self.assertFalse(payload["already_exists"])
+        self.assertEqual(payload["archive"]["file"], arc.name)
+        self.assertEqual(payload["archive"]["sha256"], hashlib.sha256(arc.read_bytes()).hexdigest())
+        self.assertEqual(payload["dest"], str(dest.resolve()))
+        self.assertEqual(payload["target"], str(target.resolve()))
+        self.assertFalse(dest.exists(), "dry-run must not create the destination")
+
+        # Actual install: files copied + rmod_check reported.
+        proc = self.run_cli(
+            "install", str(index), "install-cli", "--dest", str(dest), "--json", "--relink", str(self.relink)
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["mode"], "install")
+        self.assertTrue(payload["installed"])
+        self.assertTrue(payload["verified"])
+        self.assertTrue(payload["check"]["ok"])
+        self.assertEqual(payload["check"]["returncode"], 0)
+        self.assertEqual(payload["check"]["errors"], [])
+        self.assertTrue((target / "mod.ini").is_file())
+        self.assertTrue((target / "main.lua").is_file())
+        self.assertEqual((target / "main.lua").read_text(encoding="utf-8"), (mod / "main.lua").read_text(encoding="utf-8"))
+
+        # Repeating without --force is refused (exit 1, JSON report on stdout, already_exists).
+        proc = self.run_cli(
+            "install", str(index), "install-cli", "--dest", str(dest), "--json", "--relink", str(self.relink)
+        )
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        payload = json.loads(proc.stdout)
+        self.assertFalse(payload["ok"])
+        self.assertTrue(payload["already_exists"])
+        self.assertFalse(payload["installed"])
+        self.assertIsNone(payload["check"])
+        self.assertTrue(any("target already exists" in message and "--force" in message for message in payload["errors"]), payload["errors"])
+
+        # Human failure summary.
+        proc = self.run_cli("install", str(index), "install-cli", "--dest", str(dest), "--relink", str(self.relink))
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("install: install-cli", proc.stdout)
+        self.assertIn("(already exists)", proc.stdout)
+        self.assertIn("install: FAILED (1 error(s))", proc.stdout)
+        self.assertNotIn("Next steps:", proc.stdout)
+
+        # --force overwrites; human success includes enabled.txt next steps.
+        proc = self.run_cli(
+            "install", str(index), "install-cli", "--dest", str(dest), "--force", "--relink", str(self.relink)
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("installed: yes", proc.stdout)
+        self.assertIn("Next steps:", proc.stdout)
+        self.assertIn("enabled.txt is optional", proc.stdout)
+        self.assertIn("# off: install-cli", proc.stdout)
+        self.assertIn(f"install: OK (installed {target.resolve()})", proc.stdout)
+
+        # Default --dest is cwd-relative runtime_mods.
+        game_dir = self.tmp / "game"
+        game_dir.mkdir()
+        proc = self.run_cli(
+            "install", str(index), "install-cli", "--json", "--relink", str(self.relink), cwd=game_dir
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["dest"], str((game_dir / "runtime_mods").resolve()))
+        self.assertEqual(payload["target"], str((game_dir / "runtime_mods" / "install-cli").resolve()))
+        self.assertTrue((game_dir / "runtime_mods" / "install-cli" / "mod.ini").is_file())
+
+        # Unsafe id: fatal 2, structured JSON error payload + stderr, nothing written.
+        proc = self.run_cli(
+            "install", str(index), "../evil", "--dest", str(dest), "--json", "--relink", str(self.relink)
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("invalid mod id", proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertFalse(payload["ok"])
+        self.assertFalse(payload["installed"])
+        self.assertIsNone(payload["archive"])
+        self.assertTrue(payload["errors"])
+        self.assertFalse((self.tmp / "evil").exists())
+
+        # Missing index: fatal 2.
+        proc = self.run_cli(
+            "install", str(self.tmp / "missing-index.json"), "install-cli", "--dest", str(dest),
+            "--json", "--relink", str(self.relink),
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("index not found", proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["errors"], [f"index not found: {(self.tmp / 'missing-index.json').resolve()}"])
+
+        # Missing positionals: argparse usage error (exit 2).
+        proc = self.run_cli("install", str(index))
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("ID", proc.stderr)
 
     # ------------------------------------------------------------------ ci init CLI
 

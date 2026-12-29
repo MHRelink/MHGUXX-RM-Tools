@@ -14,7 +14,7 @@
   - `api`：跨 `docs/RUNTIME-MODS-*.md`、`sdk/runtime-mod/` 头文件/Lua 库/示例的只读检索。
   - `ports`：复用 Monster-Ports 现成工具（`info`、`list`、`check`、`render`、`reserve`、`build`、`menu`、`map-port`、`run TOOL`）；运行 cwd 为 Monster-Ports 根；不搬代码、不改 Monster-Ports。
 - **Linux + Windows 跨平台**：`rmtool` 纯 Python 标准库、无 POSIX shell 依赖；路径/编码兼容 Windows（含空格路径、UTF-8 子进程输出）；CI 矩阵 `ubuntu-latest` + `windows-latest`（Python 3.10/3.12/3.13）；`Makefile` 仅作为 Linux/macOS/MSYS2 便利入口，Windows 用 `py -3 -m ...`/`python -m ...`。
-- `make test` / `python -m unittest discover -s tests -v`：假 Relink + 假 Monster-Ports 单元测试（**327 tests**：`test_rmtool` 49 + `test_batch` 10 + `test_load_plan` 9 + `test_locale_fill` 9 + `test_release` 24 + `test_ci` 16 + `test_fixes` 26 + `test_ports_extra` 53 + `test_content_extra` 26 + `test_deps` 31 + `test_presets` 74），不依赖游戏数据/网络；临时目录 `.work/tmp`（或 `RMTOOL_TEST_TMP`），不写系统 `/tmp`。
+- `make test` / `python -m unittest discover -s tests -v`：假 Relink + 假 Monster-Ports 单元测试（**405 tests**：`test_rmtool` 53 + `test_batch` 10 + `test_load_plan` 9 + `test_locale_fill` 9 + `test_release` 33 + `test_distribution` 27 + `test_ci` 18 + `test_fixes` 26 + `test_ports_extra` 89 + `test_content_extra` 26 + `test_deps` 31 + `test_presets` 74），不依赖游戏数据/网络；临时目录 `.work/tmp`（或 `RMTOOL_TEST_TMP`），不写系统 `/tmp`。
 - 真仓库联调：当前 Relink + Monster-Ports `doctor/info/api/ports list/check/render/new/check/audit/pack/verify` 通过；见 `docs/evidence/2026-12-29-m0.md`。
 
 ## M1 — RM API 目录、模板与诊断增强（首版已完成，2026-12-29）
@@ -27,7 +27,7 @@
 - `rmtool inspect [--json]`：静态体检（不执行 mod）：`mod.ini`/Lua 入口；WASM 二进制 imports/exports 解析、要求导出 `rmod_init`、与 catalog 的 181 个已知导入交叉核对（未知导入 warning）；Native PE/ELF/Mach-O 识别 + 可选 `llvm-nm`/`nm` 检查 `rmod_init`；AOT 文件缺失 warning。
 - `rmtool check --json`：包装 `rmod_check.py` 文本输出为按目标分组的 `results[].errors/warnings` + `stdout/stderr`，保留退出码；有效/无效 mod 均已实测。
 - `rmtool ports list --json`：包装 Monster-Ports `registry.py list` 为结构化 modules（module/state/maintainer/species/quest_id/era/map/rem）。
-- 测试：**327 tests**（含 8 个模板、inspect WASM/Lua/Native、check JSON、ports list/doctor/check-json/preflight、content 扩展、batch、load-plan、deps、presets、locale、explain、release、ci、PR 评审修复）。
+- 测试：**405 tests**（含 8 个模板、inspect WASM/Lua/Native、check JSON、ports list/doctor/check-json/build+menu+map-port preflight、content 扩展、batch、load-plan、deps、presets、locale、explain、release + --with-index、index/install、ci、PR 评审修复）。
 
 **M1 后续（未完成）**：
 
@@ -107,11 +107,14 @@
 - **发布/审核流水线（已完成首版）**：
   - `rmtool release MOD_DIR [--out DIR] [--key PEM --pub PEM] [--report-only] [--force] [--siblings DIR] [--json]`：check/audit/inspect/locale/deps 汇总；默认生成 `<id>-<version>.rmod`（可选 Ed25519 签名+独立验签）、`release.json`、`RELEASE.md`（安装/人工游戏内清单 6 项/审计 hits/sha256/签名状态/工具版本）；`--report-only` 只读；校验失败不建输出；已存在拒绝覆盖（`--force`）；报告确定性无时间戳；`--pub` 无 `--key` 致命、`--key` 无 `--pub` 警告。
   - Workbench **发布** 标签页（第 14 个）：调用 `release --report-only --json`，显示就绪状态/风险/各检查摘要/审计 hits/locale 缺失/deps 顺序/人工清单；`Copy summary`；只读不写文件。
-- **作者 CI 模板（已完成首版）**：`rmtool ci init [MOD_DIR] [--relink-ref REF] [--out PATH] [--mod-path REL] [--force] [--dry-run] [--json]` 生成 `.github/workflows/rm-mod.yml`（ubuntu+windows 矩阵，克隆公开 Relink，check/audit/pack/verify，上传 `.rmod`；根目录布局用 `.rm-ci/<id>` 暂存；无私有工具/密钥依赖；签名步骤仅注释示例）；真实 git 仓库验证 YAML/步骤；Windows 上实际 GitHub 运行未验证（本仓库 Actions 禁用；仅本地 YAML/步骤模拟）。
-- **Ports 体检/预检（已完成首版）**：`ports doctor`（checkout 必备文件/可选工具链/NDK/Relink header）、`ports check --json`（包装 registry 输出+退出码）、`ports build --dry-run`（模块/recipe/`--out`/提供的目录校验，不执行、不创建输出）；真实本地 Monster-Ports 通过（6 模块/6 hunts；build dry-run 对 `pink-rathian` 通过）。
+- **作者 CI 模板（已完成并真实 GitHub Actions 验证）**：`rmtool ci init [MOD_DIR] [--relink-ref REF] [--out PATH] [--mod-path REL] [--force] [--dry-run] [--json]` 生成 `.github/workflows/rm-mod.yml`（ubuntu+windows 矩阵，克隆公开 Relink，check/audit/pack/verify，上传 `.rmod`；根目录布局用 `.rm-ci/<id>` 暂存并剔除 `.git/.github/.gitignore/...`，tar 失败回退 `git ls-files`；`runner.temp` 仅 step 级 env；无私有工具/密钥依赖；签名步骤仅注释示例）。
+  - 真实运行（临时仓库 `MEKCCK/rm-ci-demo`、`rm-ci-demo-sub`，已删除）：root 布局、`mods/hello-f1` 子目录、含空格/Unicode 路径、commit SHA ref、`workflow_dispatch`、强制 `git ls-files` 回退——ubuntu-latest + windows-latest 全部通过；上传归档仅含 mod 文件；发现并修复：job 级 `runner.temp` 导致工作流无法解析、root 归档夹带 `.github/.gitignore`、注释签名缺 `cryptography` 安装步骤。
+- **分发（已完成首版）**：`rmtool index DIR`（包装 `pack index`；覆盖守卫、互斥 key/pub、格式校验、坏归档 rc1）；`rmtool install INDEX ID`（安全 id/路径/sha256 校验、`--dry-run`、拒绝覆盖、安装后 `rmod_check` 复检、JSON 报告）；`release --with-index`（打包/验签/报告后生成 `out/index.json`，摘要进报告/RELEASE.md；`--report-only --with-index` 非法；索引失败 exit 1 保留产物）；真实 `hello-f1` 签名发布+索引+安装+复检实测通过，重复安装拒绝覆盖。
+- **Ports 体检/预检（已完成）**：`ports doctor`（checkout 必备文件/可选工具链/NDK/Relink header）、`ports check --json`（包装 registry 输出+退出码）、`ports build --dry-run`、`ports menu --dry-run`（sdk/cc/ndk/out 必填、zip/notes 成对与 notes 文件校验、zip 新路径/互异）、`ports map-port --dry-run`（source 内部结构+quest/species 匹配、template 本地 `qNNNNNNN.arc`、数值范围、out 不与 source 重叠）；均不执行脚本/不写输出；真实本地 Monster-Ports 通过（6 模块/6 hunts；build/menu/map-port dry-run 实测）。
 - **PR #1（已合并）**：批量内容 `content batch`、`load-plan`（启用/顺序/冲突/环/JSON/DOT）、`templates` 可用性、locale 预览/确认/`--replace-empty`/回滚、`check --json` 双语修复 hints、Workbench 创建/加载计划/本地化面板与安全安装（暂存/保留旧版/回滚/拒绝同路径·嵌套·链接目标）；独立评审 MERGE（202 tests + 真实 SDK 验证）。见 `docs/evidence/2026-12-29-pr1-review.md`。
+- **Workbench 片段/表单（M2/M3 收尾，已完成）**：API Catalog `Insert snippet`（追加到可编辑 `.lua/.c/.h/.hpp/.rs`，注释头+未保存标记；非代码/未保存冲突保护；回退首个 `.lua`）；Ports `Menu (form)`、`Map-port (form)`（真实脚本参数、必填/配对/整数校验、引号；`Fill`/`Run`）；自检/截图（`2026-12-30-workbench-ports-forms.png`）；未接入 `ports --dry-run` 预检（CLI 已提供）。
 - **PR 评审非阻塞修复（已完成）**：`wasm-rust` 目标位于源示例内守卫；explain 新增 `missing aot module` / `mod.ini: line N` hints；batch JSON 暂存路径改写；content 元数据内联注释/控制字符拒绝、`.``-` 开头 mod id 默认 content key 明确报错；locale POSIX 硬链接回退；Workbench `--tab` 数字=视觉顺序、`--self-test-authoring` 输出、Windows NUL stdin。
-- **仍待做**：`rmod_pack` 的 `index/install` 批处理/引导整合进 `release`/Workbench；作者 CI 工作流在真实 GitHub 上跑通（ubuntu+windows）；审核归档/发布索引；教程/示例站/模板库维护；与 Relink docs 单源同步；可选仅检测 Forge 共存；真实游戏/Android 验证发布产物；`ports menu` 预检与真实构建端到端。
+- **仍待做**：审核归档/发布索引签名策略（当前 index 由上游 `pack index` 生成；Ed25519 索引本身无签名，条目含归档 sha256/签名状态）；Workbench 接入 `index`/`install`/`ci init` 操作；教程/示例站/模板库维护；与 Relink docs 单源同步；可选仅检测 Forge 共存；真实游戏/Android 验证发布产物；`ports` 真实构建端到端（需 assets/NDK/MinGW）。
 
 ## 跨里程碑原则
 

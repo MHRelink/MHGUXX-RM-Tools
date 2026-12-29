@@ -66,7 +66,9 @@ _VERSION_TOKEN = "@@TOOL_VERSION@@"
 #: time.  A root mod (``MOD_PATH="."``) is staged via
 #: ``git archive`` because upstream ``rmod_check``/``rmod_audit`` compare the mod
 #: id with the folder name and ``rmod_pack`` would otherwise pack ``.git/``,
-#: ``dist/`` and the CI scratch directory.
+#: ``dist/`` and the CI scratch directory.  Repository/CI plumbing (``.github/``,
+#: ``.gitignore`` and friends, ``.rm-ci/``, ``dist/``) is pruned from the staged
+#: copy so the ``.rmod`` archive contains only mod content.
 PREPARE_MOD_SCRIPT = """\
 set -euo pipefail
 mkdir -p .rm-ci
@@ -84,7 +86,9 @@ if [ "$MOD_PATH" = "." ]; then
   STAGED_MOD=".rm-ci/$mod_id"
   rm -rf .rm-ci
   mkdir -p "$STAGED_MOD"
-  if ! git archive HEAD | tar -x -C "$STAGED_MOD" 2>/dev/null; then
+  if git archive HEAD | tar -x -C "$STAGED_MOD" 2>/dev/null; then
+    echo "staged root mod with git archive + tar: $STAGED_MOD"
+  else
     # Fallback for Git Bash on Windows where the system tar may not accept a pipe/relative -C.
     rm -rf "$STAGED_MOD"
     mkdir -p "$STAGED_MOD"
@@ -92,7 +96,14 @@ if [ "$MOD_PATH" = "." ]; then
       mkdir -p "$STAGED_MOD/$(dirname "$f")"
       cp "$f" "$STAGED_MOD/$f"
     done
+    echo "staged root mod with git ls-files fallback: $STAGED_MOD"
   fi
+  # Keep repository/CI plumbing out of the packed archive. .git is never
+  # archived, and .rm-ci/dist are normally untracked; removing them here also
+  # covers authors who committed them by accident.
+  rm -rf "$STAGED_MOD/.git" "$STAGED_MOD/.github" "$STAGED_MOD/.gitignore" \\
+    "$STAGED_MOD/.gitattributes" "$STAGED_MOD/.gitmodules" "$STAGED_MOD/.rm-ci" \\
+    "$STAGED_MOD/dist"
   printf '%s' "$STAGED_MOD" > .rm-ci/mod-path
 else
   printf '%s' "$MOD_PATH" > .rm-ci/mod-path
@@ -128,7 +139,6 @@ jobs:
       PYTHONUTF8: "1"
       RELINK_URL: "@@RELINK_URL@@"
       RELINK_REF: @@RELINK_REF@@
-      RELINK_DIR: "${{ runner.temp }}/MHGUXX-Relink"
       MOD_PATH: @@MOD_PATH@@
       ARTIFACT_DIR: "dist"
     steps:
@@ -142,6 +152,11 @@ jobs:
 
       - name: Clone public MHGUXX-Relink SDK
         shell: bash
+        # The runner context (runner.temp) is only available in step-level env,
+        # not in the job-level env block; job env with runner.* makes the whole
+        # workflow invalid.
+        env:
+          RELINK_DIR: "${{ runner.temp }}/MHGUXX-Relink"
         run: |
           set -euo pipefail
           git clone --depth 1 --branch "$RELINK_REF" "$RELINK_URL" "$RELINK_DIR" || {
@@ -161,6 +176,8 @@ jobs:
 
       - name: Check mod (rmod_check)
         shell: bash
+        env:
+          RELINK_DIR: "${{ runner.temp }}/MHGUXX-Relink"
         run: |
           set -euo pipefail
           MOD_PATH="$(cat .rm-ci/mod-path)"
@@ -168,6 +185,8 @@ jobs:
 
       - name: Audit mod (rmod_audit)
         shell: bash
+        env:
+          RELINK_DIR: "${{ runner.temp }}/MHGUXX-Relink"
         run: |
           set -euo pipefail
           MOD_PATH="$(cat .rm-ci/mod-path)"
@@ -175,6 +194,8 @@ jobs:
 
       - name: Pack mod (rmod_pack)
         shell: bash
+        env:
+          RELINK_DIR: "${{ runner.temp }}/MHGUXX-Relink"
         run: |
           set -euo pipefail
           MOD_PATH="$(cat .rm-ci/mod-path)"
@@ -183,17 +204,22 @@ jobs:
 
       # Optional signing (disabled by default: all steps below are comments and
       # no secret is referenced by the active workflow).
-      # 1. Create an Ed25519 key pair locally with:
-      #      python "$RELINK_DIR/sdk/runtime-mod/rmod_pack.py" keygen --out keys
+      # 1. Create an Ed25519 key pair locally (needs the Python `cryptography`
+      #    package: python -m pip install cryptography), from a Relink checkout:
+      #      python sdk/runtime-mod/rmod_pack.py keygen --out keys
       # 2. Commit keys/ed25519.pub (the public key is shareable) and never commit
       #    keys/ed25519.key.
       # 3. Store the private key PEM in the repository secret RM_SIGNING_KEY.
-      # 4. Uncomment the signing step below and add
+      # 4. Uncomment the install + signing steps below and add
       #    --ed25519-pub keys/ed25519.pub to the Verify archive command.
+      # - name: Install signing dependency (optional, Ed25519)
+      #   shell: bash
+      #   run: python -m pip install --disable-pip-version-check cryptography
       # - name: Sign archive (optional, Ed25519)
       #   shell: bash
       #   env:
       #     RM_SIGNING_KEY: ${{ secrets.RM_SIGNING_KEY }}
+      #     RELINK_DIR: "${{ runner.temp }}/MHGUXX-Relink"
       #   run: |
       #     set -euo pipefail
       #     MOD_PATH="$(cat .rm-ci/mod-path)"
@@ -202,6 +228,8 @@ jobs:
 
       - name: Verify archive (rmod_pack)
         shell: bash
+        env:
+          RELINK_DIR: "${{ runner.temp }}/MHGUXX-Relink"
         run: |
           set -euo pipefail
           python "$RELINK_DIR/sdk/runtime-mod/rmod_pack.py" verify "$ARTIFACT_DIR/rm-mod-${{ matrix.os }}.rmod"

@@ -1,12 +1,13 @@
 // RM Workbench - desktop authoring shell for MHGUXX-Relink Runtime Mods (RM API).
 //
-// M2 first slice + M3 + M4: project/mod list, mod.ini editor, Check/Inspect/Audit
-// diagnostics, API catalog browser (with pasteable snippets), content builder,
-// pack/install/run loop, Monster-Ports helper (registry + build-port form), the
-// Diagnostics tab (explain --check, locale report/fill, deps) and the Release
-// tab (release --report-only readiness review: checks, audit hits, locale/deps,
-// manual checklist).  All SDK/catalog logic is delegated to the Python `rmtool`
-// CLI (JSON); the workbench itself never copies game data or executes mod code.
+// M2/M3/M4: project/mod list, mod.ini editor, Check/Inspect/Audit diagnostics,
+// API catalog browser (copy + insert pasteable snippets into editable code
+// files), content builder, pack/install/run loop, Monster-Ports helper (registry
+// + build-port/menu/map-port forms), the Diagnostics tab (explain --check,
+// locale report/fill, deps) and the Release tab (release --report-only readiness
+// review: checks, audit hits, locale/deps, manual checklist).  All SDK/catalog
+// logic is delegated to the Python `rmtool` CLI (JSON); the workbench itself
+// never copies game data or executes mod code.
 
 #include <algorithm>
 #include <cctype>
@@ -185,6 +186,18 @@ struct AppState {
     std::string ports_build_cc;
     std::string ports_build_ndk;
     std::string ports_build_out;
+    std::string ports_menu_sdk;
+    std::string ports_menu_cc;
+    std::string ports_menu_ndk;
+    std::string ports_menu_out;
+    std::string ports_menu_zip;
+    std::string ports_menu_notes;
+    std::string ports_map_source;
+    std::string ports_map_template;
+    std::string ports_map_quest;
+    std::string ports_map_species;
+    std::string ports_map_map;
+    std::string ports_map_out;
     std::string builder_type = "item";
     std::string builder_mod_id = "my-item";
     std::string builder_native_id = "5301";
@@ -218,6 +231,7 @@ const char* kCatalogSections[] = {"All", "hooks", "events", "exports", "wasm_imp
 
 void append_log(AppState& state, const std::string& text);
 std::string timestamp_now();
+std::string trim_copy(const std::string& value);
 void reset_diagnostics(AppState& state);
 void reset_release(AppState& state);
 std::string release_summary(const AppState& state);  // defined with the Release tab UI
@@ -458,6 +472,11 @@ void load_file_preview(AppState& state) {
     std::ifstream in(path, std::ios::binary);
     if (!in) {
         state.file_preview = "(cannot read file)";
+        // Never keep a previous file's editable buffer/flag around: Save would
+        // otherwise write stale content into the unreadable path.
+        state.file_edit.clear();
+        state.file_editable = false;
+        state.file_modified = false;
         return;
     }
     std::string data;
@@ -514,7 +533,7 @@ void scan_mod_files(AppState& state, bool preserve_selection) {
     }
     if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) return;
     const fs::path root = fs::u8path(state.mods[state.selected]);
-    static const char* extensions[] = {".lua", ".ini", ".json", ".md", ".c", ".h", ".rs", ".toml", ".txt", ".jsonc", ".xml"};
+    static const char* extensions[] = {".lua", ".ini", ".json", ".md", ".c", ".h", ".hpp", ".rs", ".toml", ".txt", ".jsonc", ".xml"};
     std::error_code ec;
     for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end; it != end && !ec; it.increment(ec)) {
         if (it->is_directory(ec)) {
@@ -751,6 +770,26 @@ void run_ports_list(AppState& state) {
             state.ports_build_sdk = runtime.lexically_normal().u8string();
         }
     }
+    // Menu form defaults: reuse the resolved Build SDK (or <relink>/runtime when
+    // the Build form has none) and copy the Build form's CC/NDK while the Menu
+    // fields are still empty.  Both forms stay independently editable afterwards.
+    if (trim_copy(state.ports_menu_sdk).empty()) {
+        const std::string build_sdk = trim_copy(state.ports_build_sdk);
+        if (!build_sdk.empty()) {
+            state.ports_menu_sdk = build_sdk;
+        } else if (!state.bridge.relink.empty()) {
+            std::error_code ec;
+            const fs::path runtime = fs::u8path(state.bridge.relink) / "runtime";
+            if (fs::is_regular_file(runtime / "mod_native.h", ec)) state.ports_menu_sdk = runtime.lexically_normal().u8string();
+        }
+    }
+    if (trim_copy(state.ports_menu_cc).empty() && !trim_copy(state.ports_build_cc).empty()) state.ports_menu_cc = trim_copy(state.ports_build_cc);
+    if (trim_copy(state.ports_menu_ndk).empty() && !trim_copy(state.ports_build_ndk).empty()) state.ports_menu_ndk = trim_copy(state.ports_build_ndk);
+    // Map-port default source: the built module directory relative to the
+    // Monster-Ports root (map_port.py runs with cwd = checkout root).
+    if (trim_copy(state.ports_map_source).empty() && !trim_copy(state.ports_build_module).empty()) {
+        state.ports_map_source = "runtime_mods/" + trim_copy(state.ports_build_module);
+    }
     state.status = "ports modules: " + std::to_string(count);
     append_log(state, "[ports] loaded " + std::to_string(count) + " module(s) from " + state.bridge.ports);
 }
@@ -889,6 +928,117 @@ bool build_ports_command(AppState& state) {
     return true;
 }
 
+// First tokens accepted by run_ports_custom(): Monster-Ports actions forwarded
+// through `rmtool --ports <dir> ports <action> ...`.
+bool is_known_ports_action(const std::string& token) {
+    static const char* known[] = {"info", "list", "check", "render", "reserve", "build", "menu", "map-port", "run"};
+    for (const char* name : known) {
+        if (token == name) return true;
+    }
+    return false;
+}
+
+// Join required-field labels for a compact validation status ("SDK/CC/NDK").
+std::string join_field_labels(const std::vector<std::string>& labels) {
+    std::string out;
+    for (const std::string& label : labels) {
+        if (!out.empty()) out += "/";
+        out += label;
+    }
+    return out;
+}
+
+// True for an optionally signed decimal integer literal.  map_port.py declares
+// --quest/--species/--map with argparse type=int, so non-integers are rejected
+// here before Fill/Run; range and semantic checks stay in map_port.py.
+bool is_integer_literal(const std::string& raw) {
+    const std::string value = trim_copy(raw);
+    if (value.empty()) return false;
+    size_t index = 0;
+    if (value[0] == '+' || value[0] == '-') index = 1;
+    if (index >= value.size()) return false;
+    for (; index < value.size(); ++index) {
+        if (!std::isdigit(static_cast<unsigned char>(value[index]))) return false;
+    }
+    return true;
+}
+
+// Build the `menu --sdk ... --cc ... --ndk ... --out ... [--zip ...] [--notes ...]`
+// command from the Menu form fields.  Flags match Monster-Ports tools/build_menu.py:
+// --sdk/--cc/--ndk/--out are required; --zip and --notes are optional but must be
+// supplied together (build_menu.py: "Use --zip and --notes together").  On a
+// validation error the command is left untouched so Fill/Run cannot execute a
+// partial command.
+bool build_menu_command(AppState& state) {
+    const std::string sdk = trim_copy(state.ports_menu_sdk);
+    const std::string cc = trim_copy(state.ports_menu_cc);
+    const std::string ndk = trim_copy(state.ports_menu_ndk);
+    const std::string out = trim_copy(state.ports_menu_out);
+    const std::string zip = trim_copy(state.ports_menu_zip);
+    const std::string notes = trim_copy(state.ports_menu_notes);
+    std::vector<std::string> missing;
+    if (sdk.empty()) missing.push_back("SDK");
+    if (cc.empty()) missing.push_back("CC");
+    if (ndk.empty()) missing.push_back("NDK");
+    if (out.empty()) missing.push_back("Out");
+    if (!missing.empty()) {
+        const std::string labels = join_field_labels(missing);
+        state.status = "menu requires " + labels;
+        append_log(state, "[ports menu] required field(s) missing: " + labels + " (--sdk/--cc/--ndk/--out; flags match tools/build_menu.py)");
+        return false;
+    }
+    if (zip.empty() != notes.empty()) {
+        state.status = "menu --zip and --notes must be used together";
+        append_log(state, "[ports menu] --zip and --notes must be used together (tools/build_menu.py rejects one without the other)");
+        return false;
+    }
+    std::string command = "menu --sdk " + quote_port_arg(sdk) + " --cc " + quote_port_arg(cc) + " --ndk " + quote_port_arg(ndk) +
+                          " --out " + quote_port_arg(out);
+    if (!zip.empty()) command += " --zip " + quote_port_arg(zip) + " --notes " + quote_port_arg(notes);
+    state.ports_command = command;
+    return true;
+}
+
+// Build the `map-port --source ... --template ... --quest ... --species ... --map ... --out ...`
+// command from the Map-port form fields.  Flags match Monster-Ports
+// tools/map_port.py, where all six arguments are required and --quest/--species/
+// --map are integers.  On a validation error the command is left untouched.
+bool build_map_port_command(AppState& state) {
+    const std::string source = trim_copy(state.ports_map_source);
+    const std::string tmpl = trim_copy(state.ports_map_template);
+    const std::string quest = trim_copy(state.ports_map_quest);
+    const std::string species = trim_copy(state.ports_map_species);
+    const std::string map = trim_copy(state.ports_map_map);
+    const std::string out = trim_copy(state.ports_map_out);
+    std::vector<std::string> missing;
+    if (source.empty()) missing.push_back("Source");
+    if (tmpl.empty()) missing.push_back("Template");
+    if (quest.empty()) missing.push_back("Quest");
+    if (species.empty()) missing.push_back("Species");
+    if (map.empty()) missing.push_back("Map");
+    if (out.empty()) missing.push_back("Out");
+    if (!missing.empty()) {
+        const std::string labels = join_field_labels(missing);
+        state.status = "map-port requires " + labels;
+        append_log(state, "[ports map-port] required field(s) missing: " + labels +
+                              " (all of --source/--template/--quest/--species/--map/--out; flags match tools/map_port.py)");
+        return false;
+    }
+    std::vector<std::string> non_integer;
+    if (!is_integer_literal(quest)) non_integer.push_back("Quest");
+    if (!is_integer_literal(species)) non_integer.push_back("Species");
+    if (!is_integer_literal(map)) non_integer.push_back("Map");
+    if (!non_integer.empty()) {
+        const std::string labels = join_field_labels(non_integer);
+        state.status = "map-port " + labels + (non_integer.size() == 1 ? " must be an integer" : " must be integers");
+        append_log(state, "[ports map-port] " + labels + " must be integers (--quest/--species/--map are type=int in tools/map_port.py)");
+        return false;
+    }
+    state.ports_command = "map-port --source " + quote_port_arg(source) + " --template " + quote_port_arg(tmpl) + " --quest " + quest +
+                          " --species " + species + " --map " + map + " --out " + quote_port_arg(out);
+    return true;
+}
+
 // Build the pasteable snippet for the selected API catalog entry.  The section
 // is recorded when the entry is selected in the list; catalog list text that
 // combines fields (wasm declaration, manifest sample) is split back out.
@@ -920,6 +1070,144 @@ std::string catalog_snippet(const std::string& section, const std::string& selec
         return sample;
     }
     return selected;  // exports, content_fields, and unknown/default sections
+}
+
+// --------------------------------------------------------------------------- catalog snippet insertion
+
+// Code files that can receive an inserted snippet: .lua uses `--` comments and
+// .c/.h/.hpp/.rs use `//`.  Data files (.ini/.json/.txt/...) are not snippet
+// targets; an unsaved edit there is never discarded to make room for a snippet.
+bool is_snippet_code_file(const std::string& file) {
+    const std::string ext = lower(fs::u8path(file).extension().u8string());
+    return ext == ".lua" || ext == ".c" || ext == ".h" || ext == ".hpp" || ext == ".rs";
+}
+
+bool is_snippet_lua_file(const std::string& file) {
+    return lower(fs::u8path(file).extension().u8string()) == ".lua";
+}
+
+std::string snippet_comment_prefix(const std::string& file) {
+    const std::string ext = lower(fs::u8path(file).extension().u8string());
+    if (ext == ".lua") return "--";
+    if (ext == ".c" || ext == ".h" || ext == ".hpp" || ext == ".rs") return "//";
+    return {};
+}
+
+// Comment header inserted above each pasted snippet, e.g.
+//   -- rmtool catalog snippet: hooks/game.actor.draw
+//   // rmtool catalog snippet: wasm_imports/rm_log  -  extern void rm_log(...)
+// Newlines/tabs in the selected entry are flattened so the header is one line.
+std::string catalog_snippet_header(const std::string& section, const std::string& selected, const std::string& file) {
+    const std::string prefix = snippet_comment_prefix(file);
+    if (prefix.empty()) return {};
+    std::string entry = selected;
+    for (char& c : entry) {
+        if (c == '\r' || c == '\n' || c == '\t') c = ' ';
+    }
+    entry = trim_copy(entry);
+    return prefix + " rmtool catalog snippet: " + (section.empty() ? "raw" : section) + "/" + entry;
+}
+
+// Append one snippet block to an existing buffer: a single blank line separates
+// existing content from the header (no leading blank line in an empty file) and
+// the result always ends with a newline.  Pure helper (no I/O).
+std::string append_catalog_snippet_text(const std::string& existing, const std::string& snippet, const std::string& header) {
+    std::string out = existing;
+    if (!out.empty()) {
+        if (out.back() != '\n') out += '\n';
+        if (!(out.size() >= 2 && out[out.size() - 2] == '\n')) out += '\n';
+    }
+    if (!header.empty()) {
+        out += header;
+        out += '\n';
+    }
+    out += snippet;
+    if (out.empty() || out.back() != '\n') out += '\n';
+    return out;
+}
+
+struct SnippetInsertPlan {
+    bool ok = false;
+    bool switch_file = false;  // target is not the currently loaded file; load it first
+    std::string file;
+    std::string header;
+    std::string snippet;
+    std::string error;
+};
+
+// Decide where Insert snippet writes (pure: never touches disk or state):
+//  1. the current file when it is editable and has a code extension;
+//  2. otherwise the first .lua in state.mod_files (insert_catalog_snippet loads
+//     it first); refused when the current file has unsaved edits so those edits
+//     are never discarded;
+//  3. otherwise refused with an actionable error.
+SnippetInsertPlan plan_catalog_snippet_insert(const AppState& state) {
+    SnippetInsertPlan plan;
+    if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) {
+        plan.error = "select a mod first";
+        return plan;
+    }
+    if (state.catalog_selected.empty()) {
+        plan.error = "select a catalog entry first";
+        return plan;
+    }
+    const std::string section = state.catalog_selected_section;
+    plan.snippet = catalog_snippet(section, state.catalog_selected);
+    auto assign = [&](const std::string& file, bool switch_file) {
+        plan.ok = true;
+        plan.switch_file = switch_file;
+        plan.file = file;
+        plan.header = catalog_snippet_header(section, state.catalog_selected, file);
+    };
+    if (state.file_editable && is_snippet_code_file(state.selected_file)) {
+        assign(state.selected_file, false);
+        return plan;
+    }
+    if (state.file_modified) {
+        plan.error = "save or open a .lua file in Files tab first";
+        return plan;
+    }
+    for (const std::string& file : state.mod_files) {
+        if (!is_snippet_lua_file(file)) continue;
+        assign(file, file != state.selected_file);
+        return plan;
+    }
+    plan.error = "no .lua file in this mod; open a .lua file in Files tab first";
+    return plan;
+}
+
+// Insert the selected catalog snippet into the target chosen by
+// plan_catalog_snippet_insert().  Never writes to disk: the target buffer is
+// marked modified and must be saved explicitly in the Files tab.
+bool insert_catalog_snippet(AppState& state) {
+    const SnippetInsertPlan plan = plan_catalog_snippet_insert(state);
+    if (!plan.ok) {
+        if (plan.error == "save or open a .lua file in Files tab first" && state.file_modified && !state.selected_file.empty()) {
+            append_log(state, "[catalog] unsaved edits to " + state.selected_file + " would be discarded");
+        }
+        state.status = "insert failed: " + plan.error;
+        append_log(state, "[catalog] insert refused: " + plan.error);
+        return false;
+    }
+    if (plan.switch_file) {
+        state.selected_file = plan.file;
+        load_file_preview(state);
+    }
+    if (!state.file_editable) {
+        const std::string error = plan.file + " is not editable (binary, unreadable or >96KB); open another code file in Files tab first";
+        state.status = "insert failed: " + error;
+        append_log(state, "[catalog] insert refused: " + error);
+        return false;
+    }
+    const std::string updated = append_catalog_snippet_text(state.file_edit, plan.snippet, plan.header);
+    state.file_edit = updated;
+    state.file_preview = updated;
+    state.file_modified = true;
+    const std::string section_label = state.catalog_selected_section.empty() ? "raw" : state.catalog_selected_section;
+    state.status = "inserted into " + plan.file + " (unsaved)";
+    append_log(state, "[catalog] inserted snippet [" + section_label + "] into " + plan.file +
+                          (plan.switch_file ? " (loaded first .lua)" : "") + "; unsaved; Save in Files tab");
+    return true;
 }
 
 void reset_diagnostics(AppState& state) {
@@ -1360,18 +1648,10 @@ void run_ports_custom(AppState& state) {
     }
     if (tokens.empty()) {
         state.status = "ports command empty";
-        append_log(state, "[ports cmd] enter e.g. build pink-rathian --root ... --out ... or run map-port --help");
+        append_log(state, "[ports cmd] enter e.g. build pink-rathian --root ... --out ..., menu --sdk ... --out ..., or map-port --source ... --out ...");
         return;
     }
-    static const char* known[] = {"info", "list", "check", "render", "reserve", "build", "menu", "map-port", "run"};
-    bool ok_action = false;
-    for (const char* name : known) {
-        if (tokens[0] == name) {
-            ok_action = true;
-            break;
-        }
-    }
-    if (!ok_action) {
+    if (!is_known_ports_action(tokens[0])) {
         state.status = "ports command rejected";
         append_log(state, "[ports cmd] unsupported first token '" + tokens[0] + "'; use info/list/check/render/reserve/build/menu/map-port/run");
         return;
@@ -1757,6 +2037,486 @@ int self_test(AppState& state) {
         }
         state.ports_command.clear();
     }
+    // Ports Menu / Map-port forms: command builders, required-field validation,
+    // integer checks and quoting round-trips (pure; no Monster-Ports build runs).
+    {
+        if (!is_known_ports_action("menu") || !is_known_ports_action("map-port") || !is_known_ports_action("build") ||
+            is_known_ports_action("rm") || is_known_ports_action("")) {
+            std::fprintf(stderr, "self-test: ports allowed-action check failed\n");
+            return 1;
+        }
+
+        // ---- Menu (tools/build_menu.py: --sdk/--cc/--ndk/--out required; --zip/--notes paired) ----
+        state.ports_menu_sdk = "/relink/runtime";
+        state.ports_menu_cc = "x86_64-w64-mingw32-gcc";
+        state.ports_menu_ndk = "/ndk";
+        state.ports_menu_out = "/out/menu";
+        state.ports_menu_zip.clear();
+        state.ports_menu_notes.clear();
+        if (!build_menu_command(state) ||
+            state.ports_command != "menu --sdk /relink/runtime --cc x86_64-w64-mingw32-gcc --ndk /ndk --out /out/menu") {
+            std::fprintf(stderr, "self-test: ports menu form command mismatch: %s\n", state.ports_command.c_str());
+            return 1;
+        }
+        state.ports_menu_zip = "/out/menu.zip";
+        state.ports_menu_notes = "/out/notes.md";
+        if (!build_menu_command(state) ||
+            state.ports_command != "menu --sdk /relink/runtime --cc x86_64-w64-mingw32-gcc --ndk /ndk --out /out/menu --zip /out/menu.zip --notes /out/notes.md") {
+            std::fprintf(stderr, "self-test: ports menu form optional flags mismatch: %s\n", state.ports_command.c_str());
+            return 1;
+        }
+        // Quoting: spaces + Windows backslashes -> single-quoted; round-trips through the splitter.
+        state.ports_menu_sdk = "C:\\Program Files\\Relink runtime";
+        state.ports_menu_cc = "C:\\mingw bin\\gcc.exe";
+        state.ports_menu_ndk = "C:\\Android NDK";
+        state.ports_menu_out = "C:\\out dir\\menu";
+        state.ports_menu_zip = "C:\\out dir\\menu.zip";
+        state.ports_menu_notes = "C:\\out dir\\notes.md";
+        {
+            std::vector<std::string> tokens;
+            if (!build_menu_command(state) ||
+                state.ports_command != "menu --sdk 'C:\\Program Files\\Relink runtime' --cc 'C:\\mingw bin\\gcc.exe' --ndk 'C:\\Android NDK' "
+                                       "--out 'C:\\out dir\\menu' --zip 'C:\\out dir\\menu.zip' --notes 'C:\\out dir\\notes.md'") {
+                std::fprintf(stderr, "self-test: ports menu form quoting mismatch: %s\n", state.ports_command.c_str());
+                return 1;
+            }
+            if (!split_command_line(state.ports_command, tokens) || tokens.size() != 13 || tokens[0] != "menu" || tokens[1] != "--sdk" ||
+                tokens[2] != "C:\\Program Files\\Relink runtime" || tokens[4] != "C:\\mingw bin\\gcc.exe" || tokens[6] != "C:\\Android NDK" ||
+                tokens[8] != "C:\\out dir\\menu" || tokens[10] != "C:\\out dir\\menu.zip" || tokens[12] != "C:\\out dir\\notes.md") {
+                std::fprintf(stderr, "self-test: ports menu quoting round-trip failed: %s\n", state.ports_command.c_str());
+                return 1;
+            }
+        }
+        // Value mixing double quotes, a single quote and backslashes.
+        state.ports_menu_sdk = "/relink/runtime";
+        state.ports_menu_cc = "C:\\my \"gcc\" it's";
+        state.ports_menu_ndk = "/ndk";
+        state.ports_menu_out = "/out";
+        state.ports_menu_zip.clear();
+        state.ports_menu_notes.clear();
+        {
+            std::vector<std::string> tokens;
+            if (!build_menu_command(state) || !split_command_line(state.ports_command, tokens) || tokens.size() != 9 ||
+                tokens[0] != "menu" || tokens[4] != "C:\\my \"gcc\" it's" || tokens[8] != "/out") {
+                std::fprintf(stderr, "self-test: ports menu quote/escape round-trip failed: %s\n", state.ports_command.c_str());
+                return 1;
+            }
+        }
+        // Missing required fields refuse and leave the command untouched.
+        state.ports_menu_sdk.clear();
+        state.ports_menu_cc = "gcc";
+        state.ports_menu_ndk = "/ndk";
+        state.ports_menu_out = "/out";
+        state.ports_menu_zip.clear();
+        state.ports_menu_notes.clear();
+        state.ports_command = "sentinel";
+        if (build_menu_command(state) || state.ports_command != "sentinel" || state.status != "menu requires SDK") {
+            std::fprintf(stderr, "self-test: ports menu missing-SDK validation failed (status '%s')\n", state.status.c_str());
+            return 1;
+        }
+        state.ports_menu_cc.clear();
+        state.ports_menu_ndk.clear();
+        state.ports_menu_out.clear();
+        state.ports_command = "sentinel";
+        if (build_menu_command(state) || state.ports_command != "sentinel" || state.status != "menu requires SDK/CC/NDK/Out") {
+            std::fprintf(stderr, "self-test: ports menu missing-fields validation failed (status '%s')\n", state.status.c_str());
+            return 1;
+        }
+        state.ports_menu_sdk = "/relink/runtime";
+        state.ports_menu_cc = "gcc";
+        state.ports_menu_ndk.clear();
+        state.ports_menu_out = "/out";
+        state.ports_command = "sentinel";
+        if (build_menu_command(state) || state.ports_command != "sentinel" || state.status != "menu requires NDK") {
+            std::fprintf(stderr, "self-test: ports menu partial-missing validation failed (status '%s')\n", state.status.c_str());
+            return 1;
+        }
+        // --zip and --notes must be supplied together (build_menu.py rule).
+        state.ports_menu_sdk = "/relink/runtime";
+        state.ports_menu_cc = "x86_64-w64-mingw32-gcc";
+        state.ports_menu_ndk = "/ndk";
+        state.ports_menu_out = "/out/menu";
+        state.ports_menu_zip = "/out/menu.zip";
+        state.ports_menu_notes.clear();
+        state.ports_command = "sentinel";
+        if (build_menu_command(state) || state.ports_command != "sentinel" || state.status != "menu --zip and --notes must be used together") {
+            std::fprintf(stderr, "self-test: ports menu zip-without-notes validation failed (status '%s')\n", state.status.c_str());
+            return 1;
+        }
+        state.ports_menu_zip.clear();
+        state.ports_menu_notes = "/out/notes.md";
+        state.ports_command = "sentinel";
+        if (build_menu_command(state) || state.ports_command != "sentinel" || state.status != "menu --zip and --notes must be used together") {
+            std::fprintf(stderr, "self-test: ports menu notes-without-zip validation failed (status '%s')\n", state.status.c_str());
+            return 1;
+        }
+        state.ports_menu_sdk.clear();
+        state.ports_menu_cc.clear();
+        state.ports_menu_ndk.clear();
+        state.ports_menu_out.clear();
+        state.ports_menu_zip.clear();
+        state.ports_menu_notes.clear();
+
+        // ---- Map-port (tools/map_port.py: all six required; --quest/--species/--map ints) ----
+        auto reset_map_fields = [&]() {
+            state.ports_map_source = "runtime_mods/pink-rathian";
+            state.ports_map_template = "nativeNX/loc/arc/quest/q0011210.arc";
+            state.ports_map_quest = "12000257";
+            state.ports_map_species = "257";
+            state.ports_map_map = "23";
+            state.ports_map_out = "new-build/runtime_mods";
+        };
+        reset_map_fields();
+        if (!build_map_port_command(state) ||
+            state.ports_command != "map-port --source runtime_mods/pink-rathian --template nativeNX/loc/arc/quest/q0011210.arc "
+                                   "--quest 12000257 --species 257 --map 23 --out new-build/runtime_mods") {
+            std::fprintf(stderr, "self-test: ports map-port form command mismatch: %s\n", state.ports_command.c_str());
+            return 1;
+        }
+        const std::pair<const char*, std::string AppState::*> map_required[] = {
+            {"Source", &AppState::ports_map_source},     {"Template", &AppState::ports_map_template}, {"Quest", &AppState::ports_map_quest},
+            {"Species", &AppState::ports_map_species},   {"Map", &AppState::ports_map_map},           {"Out", &AppState::ports_map_out},
+        };
+        for (const auto& item : map_required) {
+            reset_map_fields();
+            (state.*(item.second)).clear();
+            state.ports_command = "sentinel";
+            const std::string expected_status = std::string("map-port requires ") + item.first;
+            if (build_map_port_command(state) || state.ports_command != "sentinel" || state.status != expected_status) {
+                std::fprintf(stderr, "self-test: ports map-port required-field validation failed for %s (status '%s')\n", item.first,
+                             state.status.c_str());
+                return 1;
+            }
+        }
+        state.ports_map_source.clear();
+        state.ports_map_template.clear();
+        state.ports_map_quest.clear();
+        state.ports_map_species.clear();
+        state.ports_map_map.clear();
+        state.ports_map_out.clear();
+        state.ports_command = "sentinel";
+        if (build_map_port_command(state) || state.ports_command != "sentinel" ||
+            state.status != "map-port requires Source/Template/Quest/Species/Map/Out") {
+            std::fprintf(stderr, "self-test: ports map-port all-missing validation failed (status '%s')\n", state.status.c_str());
+            return 1;
+        }
+        // argparse type=int fields: non-integers are refused before running.
+        reset_map_fields();
+        state.ports_map_quest = "abc";
+        state.ports_command = "sentinel";
+        if (build_map_port_command(state) || state.ports_command != "sentinel" || state.status != "map-port Quest must be an integer") {
+            std::fprintf(stderr, "self-test: ports map-port non-integer quest validation failed (status '%s')\n", state.status.c_str());
+            return 1;
+        }
+        reset_map_fields();
+        state.ports_map_species = "2 57";
+        state.ports_command = "sentinel";
+        if (build_map_port_command(state) || state.ports_command != "sentinel" || state.status != "map-port Species must be an integer") {
+            std::fprintf(stderr, "self-test: ports map-port non-integer species validation failed (status '%s')\n", state.status.c_str());
+            return 1;
+        }
+        reset_map_fields();
+        state.ports_map_map = "23.0";
+        state.ports_command = "sentinel";
+        if (build_map_port_command(state) || state.ports_command != "sentinel" || state.status != "map-port Map must be an integer") {
+            std::fprintf(stderr, "self-test: ports map-port non-integer map validation failed (status '%s')\n", state.status.c_str());
+            return 1;
+        }
+        reset_map_fields();
+        state.ports_map_quest = "12x";
+        state.ports_map_map = "twenty-three";
+        state.ports_command = "sentinel";
+        if (build_map_port_command(state) || state.ports_command != "sentinel" || state.status != "map-port Quest/Map must be integers") {
+            std::fprintf(stderr, "self-test: ports map-port multi non-integer validation failed (status '%s')\n", state.status.c_str());
+            return 1;
+        }
+        // Quoting + splitter round-trip for spaces and Windows backslashes.
+        state.ports_map_source = "C:\\My Mods\\pink rathian";
+        state.ports_map_template = "nativeNX/loc/arc/quest/q0011210.arc";
+        state.ports_map_quest = "12000257";
+        state.ports_map_species = "257";
+        state.ports_map_map = "23";
+        state.ports_map_out = "C:\\new build\\out";
+        {
+            std::vector<std::string> tokens;
+            if (!build_map_port_command(state) ||
+                state.ports_command != "map-port --source 'C:\\My Mods\\pink rathian' --template nativeNX/loc/arc/quest/q0011210.arc "
+                                       "--quest 12000257 --species 257 --map 23 --out 'C:\\new build\\out'") {
+                std::fprintf(stderr, "self-test: ports map-port quoting mismatch: %s\n", state.ports_command.c_str());
+                return 1;
+            }
+            if (!split_command_line(state.ports_command, tokens) || tokens.size() != 13 || tokens[0] != "map-port" || tokens[1] != "--source" ||
+                tokens[2] != "C:\\My Mods\\pink rathian" || tokens[4] != "nativeNX/loc/arc/quest/q0011210.arc" || tokens[10] != "23" ||
+                tokens[12] != "C:\\new build\\out") {
+                std::fprintf(stderr, "self-test: ports map-port quoting round-trip failed: %s\n", state.ports_command.c_str());
+                return 1;
+            }
+        }
+        state.ports_map_source = "C:\\mods\\it's pink";
+        state.ports_map_template = "nativeNX/loc/arc/quest/q \"0011210\".arc";
+        state.ports_map_out = "C:\\out dir\\runtime mods";
+        {
+            std::vector<std::string> tokens;
+            if (!build_map_port_command(state) || !split_command_line(state.ports_command, tokens) || tokens.size() != 13 ||
+                tokens[0] != "map-port" || tokens[2] != "C:\\mods\\it's pink" || tokens[4] != "nativeNX/loc/arc/quest/q \"0011210\".arc" ||
+                tokens[12] != "C:\\out dir\\runtime mods") {
+                std::fprintf(stderr, "self-test: ports map-port quote/escape round-trip failed: %s\n", state.ports_command.c_str());
+                return 1;
+            }
+        }
+        // Leave form/command state clean for the --ports block below.
+        state.ports_map_source.clear();
+        state.ports_map_template.clear();
+        state.ports_map_quest.clear();
+        state.ports_map_species.clear();
+        state.ports_map_map.clear();
+        state.ports_map_out.clear();
+        state.ports_command.clear();
+    }
+    // API Catalog Insert snippet: pure header/append/target rules + in-memory
+    // insertion into a scratch mod under .work/workbench-selftest (never saved).
+    {
+        // Comment prefixes: .lua -> --, .c/.h/.hpp/.rs -> //, data files -> none.
+        if (snippet_comment_prefix("main.lua") != "--" || snippet_comment_prefix("lib/mhgu.lua") != "--" ||
+            snippet_comment_prefix("src/plugin.c") != "//" || snippet_comment_prefix("include/a.h") != "//" ||
+            snippet_comment_prefix("include/a.hpp") != "//" || snippet_comment_prefix("src/lib.rs") != "//") {
+            std::fprintf(stderr, "self-test: snippet comment prefix mismatch\n");
+            return 1;
+        }
+        if (!snippet_comment_prefix("mod.ini").empty() || !snippet_comment_prefix("notes.txt").empty() ||
+            !snippet_comment_prefix("data.json").empty() || is_snippet_code_file("mod.ini") || !is_snippet_code_file("src/lib.rs") ||
+            !is_snippet_lua_file("main.lua") || is_snippet_lua_file("main.luau")) {
+            std::fprintf(stderr, "self-test: snippet code-extension classification mismatch\n");
+            return 1;
+        }
+        const std::string hook = catalog_snippet("hooks", "game.actor.draw");
+        const std::string lua_header = "-- rmtool catalog snippet: hooks/game.actor.draw";
+        if (catalog_snippet_header("hooks", "game.actor.draw", "main.lua") != lua_header ||
+            catalog_snippet_header("hooks", "game.actor.draw", "src/lib.rs") != "// rmtool catalog snippet: hooks/game.actor.draw" ||
+            !catalog_snippet_header("hooks", "game.actor.draw", "mod.ini").empty() ||
+            catalog_snippet_header("", "raw entry", "main.lua") != "-- rmtool catalog snippet: raw/raw entry" ||
+            catalog_snippet_header("hooks", "line one\nline\ttwo", "main.lua") != "-- rmtool catalog snippet: hooks/line one line two") {
+            std::fprintf(stderr, "self-test: snippet header formatting mismatch\n");
+            return 1;
+        }
+        const std::string empty_expected = lua_header + "\n" + hook + "\n";
+        const std::string one_expected = "local x = 1\n\n" + empty_expected;
+        if (append_catalog_snippet_text("", hook, lua_header) != empty_expected ||
+            append_catalog_snippet_text("local x = 1", hook, lua_header) != one_expected ||
+            append_catalog_snippet_text("local x = 1\n", hook, lua_header) != one_expected ||
+            append_catalog_snippet_text("local x = 1\n\n", hook, lua_header) != one_expected) {
+            std::fprintf(stderr, "self-test: snippet append newline/header layout mismatch\n");
+            return 1;
+        }
+        // Pure target-selection rules.
+        AppState probe;
+        probe.selected = 0;
+        probe.mods = {"mod"};
+        probe.catalog_selected = "game.actor.draw";
+        probe.catalog_selected_section = "hooks";
+        probe.file_editable = true;
+        probe.file_modified = false;
+        probe.selected_file = "src/plugin.c";
+        probe.mod_files = {"main.lua", "mod.ini", "src/plugin.c"};
+        SnippetInsertPlan plan = plan_catalog_snippet_insert(probe);
+        if (!plan.ok || plan.switch_file || plan.file != "src/plugin.c" || plan.snippet != hook ||
+            plan.header != "// rmtool catalog snippet: hooks/game.actor.draw") {
+            std::fprintf(stderr, "self-test: snippet target (current editable code file) mismatch\n");
+            return 1;
+        }
+        // Unsaved edits in the current code file are kept: append to it in place.
+        probe.file_modified = true;
+        plan = plan_catalog_snippet_insert(probe);
+        if (!plan.ok || plan.switch_file || plan.file != "src/plugin.c") {
+            std::fprintf(stderr, "self-test: snippet target (current modified code file) mismatch\n");
+            return 1;
+        }
+        // Editable non-code file without unsaved edits -> first .lua in mod_files.
+        probe.file_modified = false;
+        probe.selected_file = "mod.ini";
+        probe.mod_files = {"lib/helper.lua", "main.lua", "mod.ini"};
+        plan = plan_catalog_snippet_insert(probe);
+        if (!plan.ok || !plan.switch_file || plan.file != "lib/helper.lua" || plan.header != lua_header || plan.snippet != hook) {
+            std::fprintf(stderr, "self-test: snippet target (first .lua fallback) mismatch\n");
+            return 1;
+        }
+        // Unsaved edits in a non-code file are never discarded.
+        probe.file_modified = true;
+        plan = plan_catalog_snippet_insert(probe);
+        if (plan.ok || plan.switch_file || plan.error != "save or open a .lua file in Files tab first") {
+            std::fprintf(stderr, "self-test: snippet target (unsaved non-code refusal) mismatch\n");
+            return 1;
+        }
+        // Read-only/binary current file without unsaved edits still falls back.
+        probe.file_editable = false;
+        probe.file_modified = false;
+        probe.selected_file = "mod.ini";
+        plan = plan_catalog_snippet_insert(probe);
+        if (!plan.ok || !plan.switch_file || plan.file != "lib/helper.lua") {
+            std::fprintf(stderr, "self-test: snippet target (read-only current file fallback) mismatch\n");
+            return 1;
+        }
+        // No .lua target at all.
+        probe.mod_files = {"mod.ini", "notes.txt"};
+        plan = plan_catalog_snippet_insert(probe);
+        if (plan.ok || plan.switch_file || plan.error != "no .lua file in this mod; open a .lua file in Files tab first") {
+            std::fprintf(stderr, "self-test: snippet target (no .lua refusal) mismatch\n");
+            return 1;
+        }
+        // No selected catalog entry / no selected mod.
+        probe.catalog_selected.clear();
+        plan = plan_catalog_snippet_insert(probe);
+        if (plan.ok || plan.error != "select a catalog entry first") {
+            std::fprintf(stderr, "self-test: snippet target (no catalog entry refusal) mismatch\n");
+            return 1;
+        }
+        probe.catalog_selected = "game.actor.draw";
+        probe.selected = -1;
+        plan = plan_catalog_snippet_insert(probe);
+        if (plan.ok || plan.error != "select a mod first") {
+            std::fprintf(stderr, "self-test: snippet target (no mod refusal) mismatch\n");
+            return 1;
+        }
+
+        // Full insertion path against a scratch mod (in-memory only; disk stays untouched).
+        const fs::path snippet_mod = selftest_dir / "snippet-mod";
+        fs::remove_all(snippet_mod, ec);
+        fs::create_directories(snippet_mod / "lib", ec);
+        fs::create_directories(snippet_mod / "src", ec);
+        const std::string mod_ini = "[mod]\nid = snippet-mod\nname = Snippet Test\nversion = 1.0.0\nkind = lua\napi = 1\ngame = 1.4.0\nlua = main.lua\n";
+        const std::string helper_original = "-- helper\nlocal helper = true\n";
+        const std::string main_original = "-- main\nlocal main = true\n";
+        const std::string rust_original = "fn main() {}\n";
+        write_text_file(snippet_mod / "mod.ini", mod_ini);
+        write_text_file(snippet_mod / "lib" / "helper.lua", helper_original);
+        write_text_file(snippet_mod / "main.lua", main_original);
+        write_text_file(snippet_mod / "src" / "lib.rs", rust_original);
+        if (!fs::is_regular_file(snippet_mod / "main.lua", ec) || !fs::is_regular_file(snippet_mod / "src" / "lib.rs", ec)) {
+            std::fprintf(stderr, "self-test: could not create snippet scratch fixture under .work/workbench-selftest\n");
+            return 1;
+        }
+        const int saved_selected = state.selected;
+        const std::vector<std::string> saved_mods = state.mods;
+        const std::vector<std::string> saved_mod_files = state.mod_files;
+        const std::string saved_selected_file = state.selected_file;
+        const std::string saved_file_edit = state.file_edit;
+        const std::string saved_file_preview = state.file_preview;
+        const bool saved_file_editable = state.file_editable;
+        const bool saved_file_modified = state.file_modified;
+        const std::string saved_catalog_selected = state.catalog_selected;
+        const std::string saved_catalog_section = state.catalog_selected_section;
+        state.mods = {snippet_mod.u8string()};
+        state.selected = 0;
+        scan_mod_files(state);
+        state.catalog_selected = "game.actor.draw";
+        state.catalog_selected_section = "hooks";
+        if (state.selected_file != "mod.ini" || !state.file_editable || state.file_modified) {
+            std::fprintf(stderr, "self-test: snippet fixture did not load mod.ini as editable/unmodified (selected '%s')\n",
+                         state.selected_file.c_str());
+            return 1;
+        }
+        // From non-code mod.ini -> first .lua (lib/helper.lua in sorted mod_files) is loaded and marked unsaved.
+        const std::string expected_helper = append_catalog_snippet_text(helper_original, hook, lua_header);
+        if (!insert_catalog_snippet(state) || state.selected_file != "lib/helper.lua" || !state.file_modified ||
+            state.file_edit != expected_helper || state.file_preview != expected_helper ||
+            state.status != "inserted into lib/helper.lua (unsaved)" || state.log.find("unsaved; Save in Files tab") == std::string::npos) {
+            std::fprintf(stderr, "self-test: snippet insertion into first .lua failed (status '%s', file '%s')\n", state.status.c_str(),
+                         state.selected_file.c_str());
+            return 1;
+        }
+        if (read_text_file(snippet_mod / "lib" / "helper.lua") != helper_original || read_text_file(snippet_mod / "main.lua") != main_original ||
+            read_text_file(snippet_mod / "mod.ini") != mod_ini) {
+            std::fprintf(stderr, "self-test: snippet insertion wrote to disk (must stay unsaved)\n");
+            return 1;
+        }
+        // A second insertion appends to the current .lua even though it is already modified.
+        const std::string before_second = state.file_edit;
+        const std::string event_snippet = catalog_snippet("events", "game.actor.draw");
+        const std::string event_header = "-- rmtool catalog snippet: events/game.actor.draw";
+        state.catalog_selected = "game.actor.draw";
+        state.catalog_selected_section = "events";
+        if (!insert_catalog_snippet(state) || state.selected_file != "lib/helper.lua" || !state.file_modified ||
+            state.file_edit != append_catalog_snippet_text(before_second, event_snippet, event_header) ||
+            state.status != "inserted into lib/helper.lua (unsaved)") {
+            std::fprintf(stderr, "self-test: second snippet insertion into current .lua failed (status '%s')\n", state.status.c_str());
+            return 1;
+        }
+        // Current editable .rs gets the // header in place.
+        state.selected_file = "src/lib.rs";
+        load_file_preview(state);
+        const std::string wasm_selected = "rm_log  -  extern void rm_log(int level, const char *msg, int len)";
+        const std::string wasm_snippet = catalog_snippet("wasm_imports", wasm_selected);
+        const std::string rust_header = "// rmtool catalog snippet: wasm_imports/" + wasm_selected;
+        const std::string expected_rust = append_catalog_snippet_text(rust_original, wasm_snippet, rust_header);
+        state.catalog_selected = wasm_selected;
+        state.catalog_selected_section = "wasm_imports";
+        if (!insert_catalog_snippet(state) || state.selected_file != "src/lib.rs" || !state.file_modified || state.file_edit != expected_rust ||
+            state.status != "inserted into src/lib.rs (unsaved)" ||
+            state.file_edit.find("// rmtool catalog snippet: wasm_imports/rm_log") == std::string::npos ||
+            state.file_edit.find("-- rmtool catalog snippet:") != std::string::npos) {
+            std::fprintf(stderr, "self-test: snippet insertion into current .rs file failed (status '%s')\n", state.status.c_str());
+            return 1;
+        }
+        if (read_text_file(snippet_mod / "src" / "lib.rs") != rust_original) {
+            std::fprintf(stderr, "self-test: snippet insertion wrote to src/lib.rs on disk (must stay unsaved)\n");
+            return 1;
+        }
+        // Unsaved non-code edits are never discarded, and disk is untouched.
+        state.selected_file = "mod.ini";
+        load_file_preview(state);
+        state.file_edit += "# local note\n";
+        state.file_modified = true;
+        const std::string pending_mod_ini = state.file_edit;
+        state.catalog_selected = "game.actor.draw";
+        state.catalog_selected_section = "hooks";
+        if (insert_catalog_snippet(state) || state.selected_file != "mod.ini" || !state.file_modified || state.file_edit != pending_mod_ini ||
+            state.status != "insert failed: save or open a .lua file in Files tab first" ||
+            state.log.find("insert refused: save or open a .lua file in Files tab first") == std::string::npos ||
+            state.log.find("unsaved edits to mod.ini would be discarded") == std::string::npos) {
+            std::fprintf(stderr, "self-test: snippet insertion did not refuse unsaved non-code edits cleanly (status '%s')\n", state.status.c_str());
+            return 1;
+        }
+        if (read_text_file(snippet_mod / "mod.ini") != mod_ini) {
+            std::fprintf(stderr, "self-test: refused snippet insertion modified mod.ini on disk\n");
+            return 1;
+        }
+        // No .lua target at all: clear refusal with status/log, no state loss.
+        load_file_preview(state);
+        state.mod_files = {"mod.ini"};
+        state.catalog_selected = "game.actor.draw";
+        state.catalog_selected_section = "hooks";
+        if (insert_catalog_snippet(state) || state.selected_file != "mod.ini" || state.file_modified ||
+            state.status != "insert failed: no .lua file in this mod; open a .lua file in Files tab first" ||
+            state.log.find("insert refused: no .lua file in this mod") == std::string::npos) {
+            std::fprintf(stderr, "self-test: snippet insertion did not refuse missing .lua target cleanly (status '%s')\n", state.status.c_str());
+            return 1;
+        }
+        // Unreadable/vanished fallback target is refused as non-editable: the old
+        // mod.ini buffer must not be written into it or kept as editable state.
+        state.mod_files = {"missing.lua", "mod.ini"};
+        state.catalog_selected = "game.actor.draw";
+        state.catalog_selected_section = "hooks";
+        if (insert_catalog_snippet(state) || state.selected_file != "missing.lua" || state.file_editable || state.file_modified ||
+            !state.file_edit.empty() || state.file_preview != "(cannot read file)" ||
+            state.status.find("insert failed: missing.lua is not editable") != 0 ||
+            state.log.find("insert refused: missing.lua is not editable") == std::string::npos) {
+            std::fprintf(stderr, "self-test: snippet insertion did not refuse unreadable fallback target cleanly (status '%s')\n",
+                         state.status.c_str());
+            return 1;
+        }
+        // Restore the real selected mod/state and clean the scratch fixture.
+        state.mods = saved_mods;
+        state.selected = saved_selected;
+        state.mod_files = saved_mod_files;
+        state.selected_file = saved_selected_file;
+        state.file_edit = saved_file_edit;
+        state.file_preview = saved_file_preview;
+        state.file_editable = saved_file_editable;
+        state.file_modified = saved_file_modified;
+        state.catalog_selected = saved_catalog_selected;
+        state.catalog_selected_section = saved_catalog_section;
+        fs::remove_all(snippet_mod, ec);
+    }
     // Explain: clean check (hello-f1) + error path with non-zero exit and valid JSON.
     run_explain_check(state);
     if (!state.explain_ran || !state.explain_result.is_object() || !state.explain_result.value("ok", false) ||
@@ -2020,6 +2780,20 @@ int self_test(AppState& state) {
             return 1;
         }
         ports_count = state.ports_result["modules"].size();
+        // Form defaults filled by run_ports_list(): Menu SDK copies the resolved
+        // Build SDK (or <relink>/runtime) and Map-port Source follows the module.
+        if (state.ports_menu_sdk != state.ports_build_sdk) {
+            std::fprintf(stderr, "self-test: ports menu SDK prefill mismatch: menu='%s' build='%s'\n", state.ports_menu_sdk.c_str(),
+                         state.ports_build_sdk.c_str());
+            return 1;
+        }
+        const std::string expected_map_source =
+            trim_copy(state.ports_build_module).empty() ? std::string() : "runtime_mods/" + trim_copy(state.ports_build_module);
+        if (state.ports_map_source != expected_map_source) {
+            std::fprintf(stderr, "self-test: ports map-port Source prefill mismatch: got '%s', expected '%s'\n", state.ports_map_source.c_str(),
+                         expected_map_source.c_str());
+            return 1;
+        }
         run_ports_action(state, "check");
         if (state.status != "ports check OK") {
             std::fprintf(stderr, "self-test: ports check failed: %s\n", state.status.c_str());
@@ -2161,6 +2935,18 @@ void draw_catalog_items(AppState& state) {
                              "wasm_imports 复制声明；manifest 复制样例；exports/content_fields 原样复制"));
     }
     ImGui::SameLine();
+    if (ImGui::SmallButton(tr("Insert snippet", "插入片段"))) {
+        insert_catalog_snippet(state);
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s",
+                          tr("Append the same snippet plus a comment header (-- for .lua, // for .c/.h/.hpp/.rs) to the current editable code file, "
+                             "otherwise to the first .lua in this mod (loaded first); marks it unsaved (Save in Files tab). Unsaved edits to non-code "
+                             "files are never discarded.",
+                             "把与“复制片段”相同的片段加上注释头（.lua 用 --，.c/.h/.hpp/.rs 用 //）追加到当前可编辑代码文件；否则追加到本模组第一个 .lua（先加载）；"
+                             "标记为未保存（到“源码”页保存）。不会丢弃非代码文件的未保存修改。"));
+    }
+    ImGui::SameLine();
     if (ImGui::SmallButton(tr("Search docs", "检索文档"))) {
         // Use the leading identifier/name for documentation lookup (declarations/samples contain extra text).
         std::string query = state.catalog_selected;
@@ -2190,6 +2976,33 @@ void draw_catalog_items(AppState& state) {
     }
 }
 
+// Compact framed section header for a Ports form: collapsible title on the left
+// and Fill/Run buttons right-aligned on the same row, so Build + Menu + Map-port
+// fit at 1360x860 while staying usable when collapsed.  Returns true when the
+// form is expanded (the body is drawn by the caller; NoTreePushOnOpen means no
+// TreePop is needed).  AllowOverlap lets the buttons take clicks over the header.
+bool begin_ports_form(const char* id, const char* title, const char* fill_label, const char* run_label, const char* fill_tip,
+                      const char* run_tip, bool& fill_pressed, bool& run_pressed) {
+    ImGui::PushID(id);
+    const ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_Framed | ImGuiTreeNodeFlags_AllowOverlap |
+                                     ImGuiTreeNodeFlags_NoAutoOpenOnLog | ImGuiTreeNodeFlags_NoTreePushOnOpen;
+    const bool open = ImGui::TreeNodeEx("##header", flags, "%s", title);
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float fill_width = ImGui::CalcTextSize(fill_label).x + style.FramePadding.x * 2.0f;
+    const float run_width = ImGui::CalcTextSize(run_label).x + style.FramePadding.x * 2.0f;
+    const float total = fill_width + run_width + style.ItemSpacing.x;
+    ImGui::SameLine();
+    const float avail = ImGui::GetContentRegionAvail().x;
+    if (avail > total) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail - total));
+    fill_pressed = ImGui::Button(fill_label);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", fill_tip);
+    ImGui::SameLine();
+    run_pressed = ImGui::Button(run_label);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", run_tip);
+    ImGui::PopID();
+    return open;
+}
+
 void draw_ports_tab(AppState& state) {
     ImGui::SetNextItemWidth(400);
     ImGui::InputTextWithHint("##ports-path", tr("MHGUXX-Monster-Ports checkout", "MHGUXX-Monster-Ports 检出路径"), &state.bridge.ports);
@@ -2210,8 +3023,16 @@ void draw_ports_tab(AppState& state) {
     ImGui::SameLine();
     if (ImGui::Button(tr("Render hunts.tsv", "生成 hunts.tsv"))) run_ports_action(state, "render");
 
-    ImGui::SeparatorText(tr("Build port (form)", "构建移植（表单）"));
-    {
+    bool fill_build = false;
+    bool run_build = false;
+    const bool build_open = begin_ports_form(
+        "build", tr("Build port (form)", "构建移植（表单）"), tr("Fill build command", "生成构建命令"), tr("Run build", "运行构建"),
+        tr("Fill `build <module> [--root ... --sdk ... --cc ... --ndk ... --out ...]` into the custom command box below without running it (only non-empty fields are appended)",
+           "根据表单生成 `build <module> [--root ... --sdk ... --cc ... --ndk ... --out ...]` 并填入下方自定义命令框，不执行（仅追加非空字段）"),
+        tr("Fill the command and execute it via rmtool ports build (Monster-Ports tools/build_port.py); needs local assets/toolchain",
+           "生成命令并通过 rmtool ports build 执行（Monster-Ports tools/build_port.py）；需要本地资源与工具链"),
+        fill_build, run_build);
+    if (build_open) {
         // Optional pick list from the loaded registry (module can always be typed).
         std::vector<std::string> module_names;
         std::vector<std::string> module_labels;
@@ -2261,7 +3082,14 @@ void draw_ports_tab(AppState& state) {
                 ImGui::SetNextItemWidth(150.0f);
                 if (ImGui::Combo("##ports-build-module-pick", &pick_index, items.data(), static_cast<int>(items.size()))) {
                     if (pick_index >= 0 && pick_index < static_cast<int>(module_names.size())) {
+                        const std::string previous_source = trim_copy(state.ports_build_module).empty()
+                                                                ? std::string()
+                                                                : "runtime_mods/" + trim_copy(state.ports_build_module);
                         state.ports_build_module = module_names[static_cast<size_t>(pick_index)];
+                        // Keep the Map-port Source prefill in sync while it still points at the old default.
+                        if (trim_copy(state.ports_map_source).empty() || trim_copy(state.ports_map_source) == previous_source) {
+                            state.ports_map_source = "runtime_mods/" + state.ports_build_module;
+                        }
                     }
                 }
                 if (ImGui::IsItemHovered()) {
@@ -2295,27 +3123,131 @@ void draw_ports_tab(AppState& state) {
             ImGui::InputTextWithHint("##ports-build-out", tr("--out: new output directory", "--out：新的输出目录"), &state.ports_build_out);
             ImGui::EndTable();
         }
-        if (ImGui::Button(tr("Fill build command", "生成构建命令"))) {
-            if (build_ports_command(state)) {
-                state.status = "build command filled";
-                append_log(state, "[ports build] command ready (review/edit, then Run build): " + state.ports_command);
+    }
+    if (fill_build) {
+        if (build_ports_command(state)) {
+            state.status = "build command filled";
+            append_log(state, "[ports build] command ready (review/edit, then Run build): " + state.ports_command);
+        }
+    }
+    if (run_build) {
+        if (build_ports_command(state)) run_ports_custom(state);
+    }
+
+    bool fill_menu = false;
+    bool run_menu = false;
+    const bool menu_open = begin_ports_form(
+        "menu", tr("Menu (form)", "菜单（表单）"), tr("Fill menu command", "生成菜单命令"), tr("Run menu", "运行菜单"),
+        tr("Fill `menu --sdk ... --cc ... --ndk ... --out ... [--zip ... --notes ...]` into the custom command box below without running it; * fields are required; --zip and --notes must be paired",
+           "根据表单生成 `menu --sdk ... --cc ... --ndk ... --out ... [--zip ... --notes ...]` 并填入下方自定义命令框，不执行；* 为必填；--zip 与 --notes 必须同时填写"),
+        tr("Fill and run via rmtool ports menu (Monster-Ports tools/build_menu.py); needs local 04_assets, MinGW-w64 and the Android NDK; Out and Zip must be new paths",
+           "生成命令并通过 rmtool ports menu 执行（Monster-Ports tools/build_menu.py）；需要本地 04_assets、MinGW-w64 与 Android NDK；Out 与 Zip 必须是新路径"),
+        fill_menu, run_menu);
+    if (menu_open) {
+        auto label_cell = [&](const char* text) {
+            ImGui::TableNextColumn();
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(text);
+        };
+        auto input_cell = [&](const char* id, const char* hint, std::string* value) {
+            ImGui::TableNextColumn();
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::InputTextWithHint(id, hint, value);
+        };
+        if (ImGui::BeginTable("ports-menu-form", 6, ImGuiTableFlags_SizingStretchProp)) {
+            const char* label_names[] = {"##menu-label-0", "##menu-label-1", "##menu-label-2"};
+            const char* input_names[] = {"##menu-input-0", "##menu-input-1", "##menu-input-2"};
+            for (int pair = 0; pair < 3; ++pair) {
+                ImGui::TableSetupColumn(label_names[pair], ImGuiTableColumnFlags_WidthFixed, 62.0f);
+                ImGui::TableSetupColumn(input_names[pair], ImGuiTableColumnFlags_WidthStretch, 1.0f);
             }
+            ImGui::TableNextRow();
+            label_cell("SDK *");
+            input_cell("##ports-menu-sdk", tr("--sdk: runtime (mod_native.h)", "--sdk：runtime（mod_native.h）"), &state.ports_menu_sdk);
+            label_cell("CC *");
+            input_cell("##ports-menu-cc", tr("--cc: MinGW-w64 GCC path/cmd", "--cc：MinGW-w64 GCC 路径/命令"), &state.ports_menu_cc);
+            label_cell("NDK *");
+            input_cell("##ports-menu-ndk", tr("--ndk: Android NDK root (r27c)", "--ndk：Android NDK 根目录"), &state.ports_menu_ndk);
+            ImGui::TableNextRow();
+            label_cell(tr("Out *", "输出 *"));
+            input_cell("##ports-menu-out", tr("--out: new output dir", "--out：新的输出目录"), &state.ports_menu_out);
+            label_cell("Zip");
+            input_cell("##ports-menu-zip", tr("--zip: new Recomp .zip", "--zip：新的 Recomp .zip"), &state.ports_menu_zip);
+            label_cell(tr("Notes", "说明"));
+            input_cell("##ports-menu-notes", tr("--notes: .txt/.md notes", "--notes：.txt/.md 安装说明"), &state.ports_menu_notes);
+            ImGui::EndTable();
         }
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("%s", tr("Fill `build <module> [--root ... --sdk ... --cc ... --ndk ... --out ...]` into the custom command box below without running it (only non-empty fields are appended)",
-                                       "根据表单生成 `build <module> [--root ... --sdk ... --cc ... --ndk ... --out ...]` 并填入下方自定义命令框，不执行（仅追加非空字段）"));
+    }
+    if (fill_menu) {
+        if (build_menu_command(state)) {
+            state.status = "menu command filled";
+            append_log(state, "[ports menu] command ready (review/edit, then Run menu): " + state.ports_command);
         }
-        ImGui::SameLine();
-        if (ImGui::Button(tr("Run build", "运行构建"))) {
-            if (build_ports_command(state)) run_ports_custom(state);
+    }
+    if (run_menu) {
+        if (build_menu_command(state)) run_ports_custom(state);
+    }
+
+    bool fill_map = false;
+    bool run_map = false;
+    const bool map_open = begin_ports_form(
+        "map-port", tr("Map-port (form)", "地图移植（表单）"), tr("Fill map-port command", "生成地图移植命令"), tr("Run map-port", "运行地图移植"),
+        tr("Fill `map-port --source ... --template ... --quest ... --species ... --map ... --out ...` into the custom command box below without running it; all six * fields are required (Quest/Species/Map integers)",
+           "根据表单生成 `map-port --source ... --template ... --quest ... --species ... --map ... --out ...` 并填入下方自定义命令框，不执行；六项 * 均必填（Quest/Species/Map 为整数）"),
+        tr("Fill and run via rmtool ports map-port (Monster-Ports tools/map_port.py); needs the source module, template qNNNNNNN.arc and game data; never enable the old and new module together",
+           "生成命令并通过 rmtool ports map-port 执行（Monster-Ports tools/map_port.py）；需要源模块、模板 qNNNNNNN.arc 与游戏数据；不要同时启用新旧模块"),
+        fill_map, run_map);
+    if (map_open) {
+        auto label_cell = [&](const char* text) {
+            ImGui::TableNextColumn();
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted(text);
+        };
+        auto input_cell = [&](const char* id, const char* hint, std::string* value) {
+            ImGui::TableNextColumn();
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::InputTextWithHint(id, hint, value);
+        };
+        if (ImGui::BeginTable("ports-map-row1", 4, ImGuiTableFlags_SizingStretchProp)) {
+            ImGui::TableSetupColumn("##map-label-source", ImGuiTableColumnFlags_WidthFixed, 98.0f);
+            ImGui::TableSetupColumn("##map-input-source", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+            ImGui::TableSetupColumn("##map-label-template", ImGuiTableColumnFlags_WidthFixed, 98.0f);
+            ImGui::TableSetupColumn("##map-input-template", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+            ImGui::TableNextRow();
+            label_cell(tr("Source *", "源 *"));
+            input_cell("##ports-map-source", tr("--source: e.g. runtime_mods/pink-rathian", "--source：如 runtime_mods/pink-rathian"), &state.ports_map_source);
+            label_cell(tr("Template *", "模板 *"));
+            input_cell("##ports-map-template", tr("--template: nativeNX/loc/arc/quest/q0011210.arc", "--template：nativeNX/loc/arc/quest/q0011210.arc"),
+                       &state.ports_map_template);
+            ImGui::EndTable();
         }
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("%s", tr("Fill the command and execute it via rmtool ports build (Monster-Ports tools/build_port.py); needs local assets/toolchain",
-                                       "生成命令并通过 rmtool ports build 执行（Monster-Ports tools/build_port.py）；需要本地资源与工具链"));
+        if (ImGui::BeginTable("ports-map-row2", 8, ImGuiTableFlags_SizingStretchProp)) {
+            const char* label_names[] = {"##map2-label-0", "##map2-label-1", "##map2-label-2", "##map2-label-3"};
+            const char* input_names[] = {"##map2-input-0", "##map2-input-1", "##map2-input-2", "##map2-input-3"};
+            for (int pair = 0; pair < 4; ++pair) {
+                ImGui::TableSetupColumn(label_names[pair], ImGuiTableColumnFlags_WidthFixed, 84.0f);
+                ImGui::TableSetupColumn(input_names[pair], ImGuiTableColumnFlags_WidthStretch, 1.0f);
+            }
+            ImGui::TableNextRow();
+            label_cell(tr("Quest *", "任务 *"));
+            input_cell("##ports-map-quest", tr("--quest: 12000257", "--quest：12000257"), &state.ports_map_quest);
+            label_cell(tr("Species *", "物种 *"));
+            input_cell("##ports-map-species", tr("--species: 257", "--species：257"), &state.ports_map_species);
+            label_cell(tr("Map *", "地图 *"));
+            input_cell("##ports-map-map", tr("--map: e.g. 23", "--map：如 23"), &state.ports_map_map);
+            label_cell(tr("Out *", "输出 *"));
+            input_cell("##ports-map-out", tr("--out: new folder", "--out：新的输出目录"), &state.ports_map_out);
+            ImGui::EndTable();
         }
-        ImGui::SameLine();
-        ImGui::TextDisabled("%s", tr("flags match tools/build_port.py; empty fields skipped; menu/map-port: custom command below",
-                                     "参数与 tools/build_port.py 一致；空字段跳过；menu/map-port 用下方自定义命令"));
+    }
+    if (fill_map) {
+        if (build_map_port_command(state)) {
+            state.status = "map-port command filled";
+            append_log(state, "[ports map-port] command ready (review/edit, then Run map-port): " + state.ports_command);
+        }
+    }
+    if (run_map) {
+        if (build_map_port_command(state)) run_ports_custom(state);
     }
 
     ImGui::SetNextItemWidth(620);
@@ -2333,7 +3265,7 @@ void draw_ports_tab(AppState& state) {
     }
     ImGui::Separator();
     if (!state.ports_loaded) {
-        ImGui::TextDisabled("%s", tr("Set the MHGUXX-Monster-Ports checkout path and press Load to list registry modules (and populate the module pick list). Use the form above or the custom command to build.",
+        ImGui::TextDisabled("%s", tr("Set the MHGUXX-Monster-Ports checkout path and press Load to list registry modules (and populate the module pick list). Use the forms above or the custom command to build.",
                                      "填写 MHGUXX-Monster-Ports 检出路径后点击“加载移植列表”显示登记模块（并填充模块下拉列表）；构建请用上方表单或自定义命令。"));
         return;
     }
@@ -2374,8 +3306,8 @@ void draw_ports_tab(AppState& state) {
         }
         ImGui::EndTable();
     }
-    ImGui::TextDisabled("%s", tr("Build port uses the form above (fills/runs the custom command); menu/map-port remain custom commands; registry check/render stay read-only.",
-                                 "构建移植使用上方表单（生成/执行自定义命令）；menu/map-port 仍用自定义命令；registry 检查与 hunts.tsv 生成为只读。"));
+    ImGui::TextDisabled("%s", tr("Build / Menu / Map-port forms fill or run the custom command; flags match tools/{build_port,build_menu,map_port}.py; registry check/render stay read-only.",
+                                 "构建 / 菜单 / 地图移植表单生成或执行自定义命令；参数与 tools/{build_port,build_menu,map_port}.py 一致；registry 检查与 hunts.tsv 生成为只读。"));
 }
 
 
@@ -4011,7 +4943,7 @@ void print_usage() {
         "  --select MOD|N       start with the given mod (directory name or 0-based index)\n"
         "  --tab NAME|N         start on a detail tab; N is the visual position 0..13 (0 manifest, 1 check, 2 load-plan, 3 audit, 4 inspect, 5 files, 6 locales, 7 builder, 8 pack, 9 catalog, 10 ports, 11 run, 12 diagnostics, 13 release)\n"
         "                       NAME: manifest check load-plan audit inspect files locales builder pack catalog ports run diagnostics release\n"
-        "  --self-test          headless check of catalog + checks + audit + diagnostics (explain/locale/deps) + release review + pack/install/launch/builder (no window; for CI)\n"
+        "  --self-test          headless check of catalog + snippet insertion + checks/audit/diagnostics + release review + pack/install/launch/builder + ports forms (no window; for CI)\n"
         "  --self-test-authoring  read-only template and dependency checks; prints `authoring self-test OK: mods=... ready=... templates=... available=... edges=... problems=...`\n"
         "  --load-plan          check all scanned mods (alias: --deps-report)\n"
         "  --check-report       open Check and validate the selected mod\n"

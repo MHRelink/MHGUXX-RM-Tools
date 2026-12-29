@@ -26,6 +26,19 @@ normal (pack) mode
     all files are ready, so a failed run never leaves partial output behind.
     Existing archive/reports are refused unless ``--force``.
 
+    With ``--with-index`` the published archive is additionally indexed by
+    running upstream ``pack index <out> -o <out>/index.json`` (passing
+    ``--ed25519-pub <pub>`` when both ``--key`` and ``--pub`` were given), so
+    the output directory also carries an ``index.json`` for ``rmtool install``.
+    The ``index`` key is added to the JSON payload and the index summary to
+    ``RELEASE.md``; without the flag neither output changes.  ``--with-index``
+    cannot be combined with ``--report-only`` (fatal, exit 2), and an existing
+    ``index.json`` is refused like the other outputs unless ``--force`` is
+    passed.  If indexing itself fails (upstream skipped an invalid archive,
+    returned a non-zero status, or produced a missing/invalid index), the
+    archive and reports are still published with ``ok: false`` and the failure
+    recorded under ``errors`` + ``index``; the command exits 1.
+
 Exit codes: 0 ok, 1 validation/verification failure (JSON report is printed),
 2 fatal (bad arguments/paths, tool failure, write/publish failure; error on
 stderr only).
@@ -46,6 +59,8 @@ The JSON report contract (consumed by the Workbench Release tab)::
                     "issues": [object], "order": [str]}
       },
       "archive": null | {"path", "sha256", "size", "signed", "verified"},
+      "index": {"path", "count", "entries": [object], "returncode",
+                "stdout", "stderr"}   # additive; only when --with-index is used
       "errors": [str], "warnings": [str], "manual_checklist": [str]
     }
 """
@@ -502,6 +517,106 @@ def _write_reports(directory: Path, payload: dict[str, Any]) -> None:
     _write_text(directory / "RELEASE.md", markdown)
 
 
+def _run_release_index(
+    repo: RelinkRepo,
+    *,
+    out: Path,
+    archive_name: str,
+    archive_sha: str,
+    pub: Path | None,
+) -> tuple[dict[str, Any], list[str]]:
+    """Run upstream ``pack index <out> -o <out>/index.json`` after publishing.
+
+    Returns ``(index_record, errors)``; *index_record* always has the shape
+    ``{path, count, entries, returncode, stdout, stderr}``.  Any failure is
+    reported through *errors* (the caller marks the release ``ok: false`` and
+    exits 1); the upstream output, when it wrote one, is preserved as-is.
+    """
+    # Local import: distribution imports parse_check_json from this module, so a
+    # top-level import here would be circular.  The index document helpers live
+    # in distribution so ``rmtool index``, ``rmtool install`` and ``release
+    # --with-index`` all validate index files identically.
+    from .distribution import normalize_index_entry, read_index_document, skipped_count
+
+    index_path = out / "index.json"
+    argv = ["index", str(out), "-o", str(index_path)]
+    if pub is not None:
+        argv += ["--ed25519-pub", str(pub)]
+    record: dict[str, Any] = {
+        "path": str(index_path),
+        "count": 0,
+        "entries": [],
+        "returncode": -1,
+        "stdout": "",
+        "stderr": "",
+    }
+    errors: list[str] = []
+
+    try:
+        proc = repo.run_tool("pack", argv, capture=True)
+    except (RelinkError, OSError) as exc:
+        record["stderr"] = str(exc)
+        errors.append(f"index: failed to run: {exc}")
+        return record, errors
+
+    record["returncode"] = proc.returncode
+    record["stdout"] = proc.stdout or ""
+    record["stderr"] = proc.stderr or ""
+
+    # Read whatever upstream left behind (for rc 0 and rc 1 it writes an index
+    # even when archives were skipped; for other failures it may not write one).
+    entries: list[dict[str, Any]] = []
+    parse_errors: list[str] = []
+    if index_path.is_file():
+        mods, doc_errors = read_index_document(index_path)
+        if doc_errors:
+            parse_errors.append(f"invalid index output {index_path}: {'; '.join(doc_errors)}")
+        else:
+            entries = [normalize_index_entry(item) for item in mods]
+    else:
+        parse_errors.append(f"index output is missing: {index_path}")
+    record["entries"] = entries
+    record["count"] = len(entries)
+
+    if proc.returncode not in (0, 1):
+        detail = _detail(proc)
+        message = f"index failed (exit {proc.returncode})"
+        errors.append(f"index: {message}: {detail}" if detail else f"index: {message}")
+        return record, errors
+
+    if proc.returncode == 1:
+        skipped = skipped_count(record["stdout"])
+        if skipped:
+            errors.append(
+                f"index: upstream skipped {skipped} invalid archive(s) while indexing {out}"
+            )
+        else:
+            errors.append(f"index: upstream index reported failure (exit 1) for {out}")
+        for line in _output_lines(proc, limit=20):
+            cleaned = re.sub(r"^index:\s*", "", line)
+            message = f"index: {cleaned}"
+            if message not in errors:
+                errors.append(message)
+
+    if parse_errors:
+        errors.extend(f"index: {message}" for message in parse_errors)
+
+    if proc.returncode == 0 and not parse_errors:
+        # The new index must contain the archive we just released, with the
+        # same sha256: an index that omits (or mis-hashes) the release would
+        # make ``rmtool install`` refuse the very archive this run published.
+        match = next((item for item in entries if item.get("file") == archive_name), None)
+        if match is None:
+            errors.append(
+                f"index: generated index does not list the released archive {archive_name}"
+            )
+        elif str(match.get("sha256") or "").lower() != archive_sha.lower():
+            errors.append(
+                f"index: generated index sha256 for {archive_name} does not match the packed archive"
+            )
+    return record, errors
+
+
 def _publish(
     repo: RelinkRepo,
     payload: dict[str, Any],
@@ -512,6 +627,7 @@ def _publish(
     pub: Path | None,
     force: bool,
     archive_name: str,
+    with_index: bool = False,
 ) -> dict[str, Any]:
     """Pack, verify, write reports in a stage dir, then publish into ``out``."""
     stage: Path | None = None
@@ -575,42 +691,115 @@ def _publish(
             "signed": signed,
             "verified": verified,
         }
-        payload["archive"] = archive
+        if not with_index:
+            # Default contract: unchanged from before --with-index existed.
+            payload["archive"] = archive
 
-        # Write reports into the stage first: if either report cannot be written,
-        # nothing is published into ``out`` at all.
-        try:
-            _write_reports(stage, payload)
-        except OSError as exc:
-            raise ReleaseError(f"failed to write release reports (release.json/RELEASE.md): {exc}") from exc
+            # Write reports into the stage first: if either report cannot be written,
+            # nothing is published into ``out`` at all.
+            try:
+                _write_reports(stage, payload)
+            except OSError as exc:
+                raise ReleaseError(f"failed to write release reports (release.json/RELEASE.md): {exc}") from exc
 
+            try:
+                out.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise ReleaseError(f"cannot create output directory {out}: {exc}") from exc
+            targets = [out / archive_name, out / "release.json", out / "RELEASE.md"]
+            if not force:
+                existing = [target for target in targets if os.path.lexists(target)]
+                if existing:
+                    raise ReleaseError(f"output already exists: {existing[0]} (pass --force to overwrite)")
+            published: list[str] = []
+            try:
+                for target in targets:
+                    if target.is_dir():
+                        raise ReleaseError(f"cannot overwrite directory: {target}")
+                    source = stage / target.name
+                    try:
+                        os.replace(source, target)
+                    except OSError:
+                        shutil.move(str(source), str(target))
+                    published.append(target.name)
+            except ReleaseError:
+                raise
+            except OSError as exc:
+                done = ", ".join(published) if published else "nothing"
+                raise ReleaseError(
+                    f"failed to publish release files to {out} (already published: {done}): {exc}"
+                ) from exc
+            return archive
+
+        # ---- --with-index: publish the archive first, index the final ``out``
+        # directory (so a multi-archive dist/ is indexed as a whole), then write
+        # the reports so they include the index summary (or its failure).
         try:
             out.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise ReleaseError(f"cannot create output directory {out}: {exc}") from exc
-        targets = [out / archive_name, out / "release.json", out / "RELEASE.md"]
+        index_path = out / "index.json"
+        targets = [out / archive_name, out / "release.json", out / "RELEASE.md", index_path]
         if not force:
             existing = [target for target in targets if os.path.lexists(target)]
             if existing:
                 raise ReleaseError(f"output already exists: {existing[0]} (pass --force to overwrite)")
-        published: list[str] = []
+        for target in targets:
+            if target.is_dir():
+                raise ReleaseError(f"cannot overwrite directory: {target}")
+
+        # Move only the archive into out first; any pre-existing index.json is
+        # removed before re-indexing so a failed index can never leave a stale
+        # index next to a fresh archive.
         try:
-            for target in targets:
-                if target.is_dir():
-                    raise ReleaseError(f"cannot overwrite directory: {target}")
-                source = stage / target.name
-                try:
-                    os.replace(source, target)
-                except OSError:
-                    shutil.move(str(source), str(target))
-                published.append(target.name)
-        except ReleaseError:
-            raise
+            os.replace(stage / archive_name, out / archive_name)
         except OSError as exc:
-            done = ", ".join(published) if published else "nothing"
+            raise ReleaseError(f"failed to publish archive {archive_name} to {out}: {exc}") from exc
+        payload["archive"] = archive
+        if os.path.lexists(index_path):
+            try:
+                if index_path.is_symlink() or index_path.is_file():
+                    index_path.unlink()
+                else:
+                    raise ReleaseError(f"cannot overwrite directory: {index_path}")
+            except OSError as exc:
+                raise ReleaseError(f"cannot replace existing index file {index_path}: {exc}") from exc
+
+        index_record, index_errors = _run_release_index(
+            repo,
+            out=out,
+            archive_name=archive_name,
+            archive_sha=sha256,
+            pub=pub,
+        )
+        payload["index"] = index_record
+        if index_errors:
+            payload["ok"] = False
+            payload["errors"].extend(index_errors)
+
+        # Reports are written after indexing so they carry the index result
+        # (including failures); the archive is already published at this point.
+        try:
+            _write_reports(stage, payload)
+        except OSError as exc:
             raise ReleaseError(
-                f"failed to publish release files to {out} (already published: {done}): {exc}"
+                f"failed to write release reports (release.json/RELEASE.md) after publishing "
+                f"{archive_name}: {exc}"
             ) from exc
+        published = [archive_name]
+        for name in ("release.json", "RELEASE.md"):
+            target = out / name
+            try:
+                try:
+                    os.replace(stage / name, target)
+                except OSError:
+                    shutil.move(str(stage / name), str(target))
+            except OSError as exc:
+                done = ", ".join(published) if published else "nothing"
+                raise ReleaseError(
+                    f"failed to publish release files to {out} (already published: {done}): {exc}"
+                ) from exc
+            published.append(name)
         return archive
     finally:
         if stage is not None:
@@ -687,6 +876,26 @@ def _archive_lines(payload: dict[str, Any]) -> list[str]:
     return lines
 
 
+def _index_lines(payload: dict[str, Any]) -> list[str]:
+    """Human summary lines for the ``--with-index`` record (none when absent)."""
+    index = payload.get("index")
+    if not isinstance(index, dict):
+        return []
+    entries = index.get("entries") if isinstance(index.get("entries"), list) else []
+    lines = [f"index: {index.get('path')}"]
+    lines.append(f"  mods: {index.get('count', 0)}")
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        signature = entry.get("signature") or ("none" if not entry.get("signed") else "?")
+        lines.append(
+            f"    - {entry.get('id', '?')} {entry.get('version', '?')} "
+            f"({entry.get('file', '?')}, signed: {signature})"
+        )
+    lines.append(f"  upstream returncode: {index.get('returncode')}")
+    return lines
+
+
 def format_text(payload: dict[str, Any]) -> str:
     """Render the concise human checklist."""
     mod = payload["mod"]
@@ -707,6 +916,7 @@ def format_text(payload: dict[str, Any]) -> str:
         for message in payload["warnings"]:
             lines.append(f"  - {message}")
     lines.extend(_archive_lines(payload))
+    lines.extend(_index_lines(payload))
     lines.append("manual checklist:")
     for item in payload["manual_checklist"]:
         lines.append(f"  [ ] {item}")
@@ -780,6 +990,33 @@ def render_markdown(payload: dict[str, Any]) -> str:
         lines.append(f"- signed: {signed}")
         lines.append(f"- verified: {verified}")
     lines.append("")
+    index = payload.get("index")
+    if isinstance(index, dict):
+        index_entries = index.get("entries") if isinstance(index.get("entries"), list) else []
+        index_ok = payload.get("ok") and index.get("returncode") == 0
+        lines.append("## Index")
+        lines.append("")
+        lines.append(f"- path: `{index.get('path')}`")
+        lines.append(f"- count: {index.get('count', 0)}")
+        lines.append(f"- upstream returncode: `{index.get('returncode')}`")
+        lines.append(f"- status: {'OK' if index_ok else 'FAILED (see Errors)'}")
+        if index_entries:
+            lines.append("- entries:")
+            for entry in index_entries:
+                if not isinstance(entry, dict):
+                    continue
+                signed = entry.get("signature") or ("none" if not entry.get("signed") else "?")
+                lines.append(
+                    f"  - `{entry.get('id', '?')}` {entry.get('version', '?')} "
+                    f"(`{entry.get('file', '?')}`, sha256 `{entry.get('sha256', '?')}`, signed: {signed})"
+                )
+        else:
+            lines.append("- entries: none")
+        lines.append(
+            f"- install: `rmtool install \"{index.get('path')}\" \"{mod['id']}\" --dest runtime_mods` "
+            "(add `--pub PUBLIC.pem` to verify a signed archive)"
+        )
+        lines.append("")
     lines.append("## Validation summary")
     lines.append("")
     check = checks["check"]
@@ -866,6 +1103,11 @@ def _prepare(args: Any) -> dict[str, Any]:
     mod_dir = _resolve_mod_dir(str(getattr(args, "mod", "") or ""))
     report_only = bool(getattr(args, "report_only", False))
     force = bool(getattr(args, "force", False))
+    with_index = bool(getattr(args, "with_index", False))
+    if with_index and report_only:
+        raise ReleaseError(
+            "--with-index requires pack mode: it cannot be combined with --report-only"
+        )
     key = _optional_path(getattr(args, "key", None), "--key")
     pub = _optional_path(getattr(args, "pub", None), "--pub")
     if pub is not None and key is None:
@@ -887,6 +1129,8 @@ def _prepare(args: Any) -> dict[str, Any]:
         meta = _manifest_identity(mod_dir)
         archive = archive_name(meta, mod_dir)
         targets = [out / archive, out / "release.json", out / "RELEASE.md"]
+        if with_index:
+            targets.append(out / "index.json")
         for target in targets:
             if os.path.lexists(target):
                 if target.is_dir():
@@ -904,6 +1148,7 @@ def _prepare(args: Any) -> dict[str, Any]:
         "out": out,
         "siblings": siblings,
         "archive_name": archive,
+        "with_index": with_index,
         "json": bool(getattr(args, "json", False)),
     }
 
@@ -933,6 +1178,10 @@ def run(args: Any, relink_resolver: Callable[[Any], RelinkRepo]) -> int:
         return _emit(payload, as_json)
 
     payload["mode"] = "pack"
+    if context["with_index"]:
+        # The additive key is present exactly when --with-index was requested;
+        # it stays null until indexing actually runs (e.g. if pack/verify fails).
+        payload["index"] = None
     if not payload["ok"]:
         return _emit(payload, as_json)
 
@@ -950,6 +1199,7 @@ def run(args: Any, relink_resolver: Callable[[Any], RelinkRepo]) -> int:
             pub=context["pub"],
             force=context["force"],
             archive_name=str(context["archive_name"]),
+            with_index=bool(context["with_index"]),
         )
     except _VerifyFailure as exc:
         payload["ok"] = False
