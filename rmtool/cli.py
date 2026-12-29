@@ -14,6 +14,7 @@ from pathlib import Path
 from . import __version__
 from . import apiindex
 from . import catalog as catalog_mod
+from . import inspect as inspect_mod
 from . import templates
 from .ports import PORTS_SCRIPTS, PortsError, PortsRepo, discover_ports
 from .relink import CORE_TOOLS, RelinkError, RelinkRepo, discover_relink
@@ -375,6 +376,45 @@ def cmd_catalog(args: argparse.Namespace) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------- mod inspection
+
+
+def cmd_inspect(args: argparse.Namespace) -> int:
+    repo = _relink(args)
+    data = inspect_mod.inspect_target(repo, args.target)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0 if data.get("ok") else 1
+    meta = data.get("meta") or {}
+    print(f"target: {data.get('target')}  ok={data.get('ok')}")
+    print(f"  id={meta.get('id')} name={meta.get('name')} version={meta.get('version')} kind={meta.get('kind')}")
+    checks = data.get("checks") or {}
+    if isinstance(checks, dict):
+        for kind, info in checks.items():
+            if not isinstance(info, dict):
+                continue
+            if kind == "wasm" and info.get("imports") is not None:
+                imports = info.get("imports") or []
+                exports = info.get("exports") or []
+                print(f"  wasm: {info.get('file')} ({info.get('size', 0)} B, {len(imports)} imports, {len(exports)} exports)")
+                print("    exports: " + ", ".join(str(e.get("name")) for e in exports))
+                if info.get("unknown_imports"):
+                    print("    unknown imports: " + ", ".join(str(x) for x in info["unknown_imports"]))
+            elif kind == "native":
+                symbol = info.get("symbol_check") or {}
+                print(
+                    f"  native: {info.get('file')} ({info.get('size', 0)} B, format={info.get('format')}, "
+                    f"rmod_init={symbol.get('rmod_init')}, tool={symbol.get('tool')})"
+                )
+            elif kind == "lua":
+                print(f"  lua: {info.get('entry')} exists={info.get('exists')}")
+    for item in data.get("errors") or []:
+        print("error: " + str(item))
+    for item in data.get("warnings") or []:
+        print("warning: " + str(item))
+    return 0 if data.get("ok") else 1
+
+
 # --------------------------------------------------------------------------- Monster-Ports commands
 
 
@@ -409,6 +449,51 @@ def cmd_ports_tool(name: str):
         return _run_ports_tool(name, args, list(args.args))
 
     return run
+
+
+def cmd_ports_list(args: argparse.Namespace) -> int:
+    ports = _ports(args)
+    extra = list(getattr(args, "args", None) or [])
+    tool_args = ["list", *extra]
+    if not args.json:
+        return int(ports.run_tool("registry", tool_args).returncode)
+    proc = ports.run_tool("registry", tool_args, capture=True)
+    modules: list[dict[str, object]] = []
+    for line in (proc.stdout or "").splitlines():
+        if not line.strip():
+            continue
+        columns = line.split("\t")
+        if len(columns) < 8:
+            columns = line.split()
+        if len(columns) >= 8:
+            def number(value: str) -> object:
+                return int(value) if value.isdigit() else value
+
+            modules.append(
+                {
+                    "module": columns[0],
+                    "state": columns[1],
+                    "maintainer": columns[2],
+                    "species": number(columns[3]),
+                    "quest_id": number(columns[4]),
+                    "era": columns[5],
+                    "map": number(columns[6]),
+                    "rem": number(columns[7]),
+                }
+            )
+        else:
+            modules.append({"raw": line})
+    payload = {
+        "tool": TOOL_VERSION,
+        "command": "ports list",
+        "ok": proc.returncode == 0,
+        "returncode": proc.returncode,
+        "modules": modules,
+        "stdout": proc.stdout or "",
+        "stderr": proc.stderr or "",
+    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return int(proc.returncode)
 
 
 def cmd_ports_run(args: argparse.Namespace) -> int:
@@ -526,6 +611,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.set_defaults(func=cmd_catalog)
 
+    p = sub.add_parser("inspect", help="static inspection of a mod (manifest + WASM/Native artifact; never executes mod code)")
+    _add_common_relink(p)
+    p.add_argument("--json", action="store_true", help="machine-readable report")
+    p.add_argument("target", metavar="MOD_DIR", help="mod directory (or its mod.ini)")
+    p.set_defaults(func=cmd_inspect)
+
     # Monster-Ports existing tools (vertical builders stay in MHGUXX-Monster-Ports).
     ports = sub.add_parser("ports", help="reuse existing MHGUXX-Monster-Ports tools (registry/builders)")
     _add_common_ports(ports)
@@ -536,8 +627,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=cmd_ports_info)
 
-    p = psub.add_parser("list", help="registry.py list")
-    p.set_defaults(func=cmd_ports_registry("list"))
+    p = psub.add_parser("list", help="registry.py list (--json wraps as structured modules)")
+    p.add_argument("--json", action="store_true", help="machine-readable modules list")
+    p.set_defaults(func=cmd_ports_list)
 
     p = psub.add_parser("check", help="registry.py check [--mods DIR] [--base REF]")
     p.set_defaults(func=cmd_ports_registry("check"))

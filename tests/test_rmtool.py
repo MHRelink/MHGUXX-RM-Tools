@@ -134,6 +134,24 @@ class RMtoolTest(unittest.TestCase):
             "wasm = wasm-rust.wasm\napi = 1\ngame = 1.4.0\n",
             encoding="utf-8",
         )
+        # curated Lua examples copied by --template lua-ui / lua-f1
+        ui_panel = sdk / "examples" / "ui-panel"
+        ui_panel.mkdir(parents=True)
+        (ui_panel / "mod.ini").write_text(
+            "[mod]\nid = ui-panel\nname = Custom UI Panel\nversion = 1.0.0\nkind = lua\n"
+            "api = 1\ngame = 1.4.0\nlua = main.lua\n",
+            encoding="utf-8",
+        )
+        (ui_panel / "main.lua").write_text("-- upstream ui-panel example\n", encoding="utf-8")
+        (ui_panel / "README.md").write_text("# ui-panel example\n", encoding="utf-8")
+        hello = sdk / "examples" / "hello-f1"
+        hello.mkdir(parents=True)
+        (hello / "mod.ini").write_text(
+            "[mod]\nid = hello-f1\nname = Hello F1\nversion = 1.0.0\nkind = lua\n"
+            "api = 1\ngame = 1.4.0\nlua = main.lua\n",
+            encoding="utf-8",
+        )
+        (hello / "main.lua").write_text("-- upstream hello-f1 example\n", encoding="utf-8")
         (sdk / "rmod_new.py").write_text(
             "import pathlib, sys\n"
             "args = sys.argv[1:]\n"
@@ -159,7 +177,11 @@ class RMtoolTest(unittest.TestCase):
         tools = self.ports / "tools"
         tools.mkdir(parents=True)
         (tools / "registry.py").write_text(
-            "import os, sys\nprint('STUB_REGISTRY', *sys.argv[1:])\nprint('CWD=' + os.getcwd())\n"
+            "import os, sys\n"
+            "if os.environ.get('STUB_REGISTRY_TSV') and sys.argv[1:] == ['list']:\n"
+            "    print('demo-mod\\tactive\\tAlice\\t180\\t12000100\\tmh.modern\\t17\\t91180')\n"
+            "    sys.exit(0)\n"
+            "print('STUB_REGISTRY', *sys.argv[1:])\nprint('CWD=' + os.getcwd())\n"
             "sys.exit(int(os.environ.get('STUB_PORTS_RC', '0')))\n",
             encoding="utf-8",
         )
@@ -467,6 +489,165 @@ class RMtoolTest(unittest.TestCase):
         self.assertEqual(data["results"][0]["errors"], ["example error"])
         self.assertEqual(data["results"][0]["warnings"], ["example warning"])
         self.assertIn("rmod_check: 1 error(s)", data["stdout"])
+
+    # ------------------------------------------------------------------ tests: M1 remaining
+
+    def test_new_example_template_lua_ui(self) -> None:
+        dest = self.tmp / "mods"
+        proc = self.run_tool(
+            "new", "my-ui", "--template", "lua-ui", "--dest", str(dest), "--name", "My UI",
+            "--author", "A", "--description", "D", "--relink", str(self.relink),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = dest / "my-ui"
+        self.assertTrue((out / "main.lua").is_file())
+        ini = (out / "mod.ini").read_text(encoding="utf-8")
+        self.assertIn("id = my-ui", ini)
+        self.assertIn("name = My UI", ini)
+        self.assertIn("author = A", ini)
+        self.assertIn("description = D", ini)
+        self.assertIn("lua = main.lua", ini)
+        self.assertNotIn("id = ui-panel", ini)
+        readme = (out / "README.md").read_text(encoding="utf-8")
+        self.assertIn("my-ui", readme)
+        self.assertNotIn("ui-panel", readme)
+
+    def test_new_example_template_lua_f1(self) -> None:
+        dest = self.tmp / "mods"
+        proc = self.run_tool("new", "f1-demo", "--template", "lua-f1", "--dest", str(dest), "--relink", str(self.relink))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("id = f1-demo", (dest / "f1-demo" / "mod.ini").read_text(encoding="utf-8"))
+
+    @staticmethod
+    def _wasm(imports: list[tuple[str, str]], exports: list[str]) -> bytes:
+        def uleb(value: int) -> bytes:
+            out = bytearray()
+            while True:
+                byte = value & 0x7F
+                value >>= 7
+                if value:
+                    out.append(byte | 0x80)
+                else:
+                    out.append(byte)
+                    return bytes(out)
+
+        def name(text: str) -> bytes:
+            raw = text.encode("utf-8")
+            return uleb(len(raw)) + raw
+
+        def section(section_id: int, payload: bytes) -> bytes:
+            return bytes([section_id]) + uleb(len(payload)) + payload
+
+        imports_payload = uleb(len(imports))
+        for module, field in imports:
+            imports_payload += name(module) + name(field) + b"\x00\x00"
+        exports_payload = uleb(len(exports))
+        for export in exports:
+            exports_payload += name(export) + b"\x00\x00"
+        return b"\x00asm\x01\x00\x00\x00" + section(2, imports_payload) + section(7, exports_payload)
+
+    def _write_wasm_mod(self, name: str, data: bytes, wasm_name: str = "mod.wasm") -> Path:
+        mod = self.tmp / name
+        mod.mkdir()
+        (mod / "mod.ini").write_text(
+            f"[mod]\nid = {name}\nname = {name}\nversion = 1.0.0\nkind = wasm\nwasm = {wasm_name}\n"
+            "api = 1\ngame = 1.4.0\n",
+            encoding="utf-8",
+        )
+        (mod / wasm_name).write_bytes(data)
+        return mod
+
+    def test_inspect_wasm_ok_and_unknown_import(self) -> None:
+        data = self._wasm([("rm", "rm_log"), ("rm", "rm_hook_add")], ["rmod_init", "on_frame"])
+        mod = self._write_wasm_mod("wasm-ok", data)
+        proc = self.run_tool("inspect", "--json", str(mod), "--relink", str(self.relink))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertTrue(report["ok"])
+        wasm = report["checks"]["wasm"]
+        self.assertEqual(wasm["version"], 1)
+        self.assertEqual([item["name"] for item in wasm["imports"]], ["rm_log", "rm_hook_add"])
+        self.assertEqual([item["name"] for item in wasm["exports"]], ["rmod_init", "on_frame"])
+        self.assertEqual(wasm["unknown_imports"], [])
+
+        unknown = self._write_wasm_mod("wasm-unknown", self._wasm([("rm", "rm_future_thing")], ["rmod_init"]))
+        proc = self.run_tool("inspect", "--json", str(unknown), "--relink", str(self.relink))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["checks"]["wasm"]["unknown_imports"], ["rm_future_thing"])
+        self.assertTrue(any("unknown WASM imports" in warning for warning in report["warnings"]))
+
+    def test_inspect_wasm_errors(self) -> None:
+        missing_export = self._write_wasm_mod("wasm-no-init", self._wasm([], ["on_frame"]))
+        proc = self.run_tool("inspect", "--json", str(missing_export), "--relink", str(self.relink))
+        self.assertEqual(proc.returncode, 1)
+        report = json.loads(proc.stdout)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("rmod_init" in error for error in report["errors"]))
+
+        bad = self._write_wasm_mod("wasm-bad", b"not a wasm")
+        proc = self.run_tool("inspect", "--json", str(bad), "--relink", str(self.relink))
+        self.assertEqual(proc.returncode, 1)
+        report = json.loads(proc.stdout)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("wasm parse error" in error for error in report["errors"]))
+
+        missing_file = self.tmp / "wasm-missing"
+        missing_file.mkdir()
+        (missing_file / "mod.ini").write_text(
+            "[mod]\nid = wasm-missing\nname = x\nversion = 1.0.0\nkind = wasm\nwasm = nope.wasm\napi = 1\ngame = 1.4.0\n",
+            encoding="utf-8",
+        )
+        proc = self.run_tool("inspect", "--json", str(missing_file), "--relink", str(self.relink))
+        self.assertEqual(proc.returncode, 1)
+        self.assertFalse(json.loads(proc.stdout)["ok"])
+
+    def test_inspect_lua_and_native(self) -> None:
+        lua = self.tmp / "lua-mod"
+        lua.mkdir()
+        (lua / "mod.ini").write_text(
+            "[mod]\nid = lua-mod\nname = Lua\nversion = 1.0.0\nkind = lua\nlua = main.lua\napi = 1\ngame = 1.4.0\n",
+            encoding="utf-8",
+        )
+        (lua / "main.lua").write_text("rm.log(0, 'hi')\n", encoding="utf-8")
+        proc = self.run_tool("inspect", "--json", str(lua), "--relink", str(self.relink))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertTrue(report["ok"])
+        self.assertTrue(report["checks"]["lua"]["exists"])
+
+        native = self.tmp / "native-mod"
+        native.mkdir()
+        (native / "mod.ini").write_text(
+            "[mod]\nid = native-mod\nname = Native\nversion = 1.0.0\nkind = native\nnative = lib.so\napi = 1\ngame = 1.4.0\n",
+            encoding="utf-8",
+        )
+        # Minimal ELF magic; symbol tool (if present) may warn, but format is recognised.
+        (native / "lib.so").write_bytes(b"\x7fELF" + b"\x00" * 60)
+        proc = self.run_tool("inspect", "--json", str(native), "--relink", str(self.relink))
+        report = json.loads(proc.stdout)
+        self.assertTrue(report["checks"]["native"]["exists"])
+        self.assertEqual(report["checks"]["native"]["format"], "elf")
+        self.assertIn(proc.returncode, (0, 1))  # ok may be false only if symbol check errors; format must be elf
+
+    def test_ports_list_json(self) -> None:
+        env = self.env.copy()
+        env["STUB_REGISTRY_TSV"] = "1"
+        proc = self.run_tool("--ports", str(self.ports), "ports", "list", "--json", env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"])
+        self.assertEqual(len(data["modules"]), 1)
+        mod = data["modules"][0]
+        self.assertEqual(mod["module"], "demo-mod")
+        self.assertEqual(mod["state"], "active")
+        self.assertEqual(mod["maintainer"], "Alice")
+        self.assertEqual(mod["species"], 180)
+        self.assertEqual(mod["quest_id"], 12000100)
+        self.assertEqual(mod["era"], "mh.modern")
+        self.assertEqual(mod["map"], 17)
+        self.assertEqual(mod["rem"], 91180)
 
     def test_paths_with_spaces(self) -> None:
         """Windows paths often contain spaces; keep argv/path handling intact."""

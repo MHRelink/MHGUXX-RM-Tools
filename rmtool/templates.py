@@ -22,7 +22,21 @@ SIMPLE_TEMPLATES = {
     "wasm": "wasm",
     "wasm-c": "wasm",
 }
-TEMPLATES = (*SIMPLE_TEMPLATES, "wasm-rust")
+
+#: Curated upstream Lua examples copied as richer starters.  They use the
+#: upstream SDK libraries/assets copied alongside the example (pure Lua, so
+#: they work on Linux and Windows without shell scripts).
+EXAMPLE_TEMPLATES = {
+    "lua-f1": "hello-f1",
+    "lua-f1-page": "f1-page",
+    "lua-ui": "ui-panel",
+    "lua-events": "game-events",
+    "lua-hit-logger": "hit-logger",
+    "lua-content": "regdemo",
+    "lua-weapon": "mod-weapon",
+}
+
+TEMPLATES = (*SIMPLE_TEMPLATES, *EXAMPLE_TEMPLATES, "wasm-rust")
 
 _ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
 
@@ -119,9 +133,118 @@ def create(
         if description:
             args += ["--description", description]
         return int(repo.run_tool("new", args).returncode)
+    if template in EXAMPLE_TEMPLATES:
+        if kind and kind != "lua":
+            raise TemplateError("--template " + template + " 仅支持 lua 示例")
+        return _copy_example(
+            repo,
+            EXAMPLE_TEMPLATES[template],
+            template,
+            mod_id,
+            dest=dest,
+            name=name,
+            author=author,
+            description=description,
+        )
     if kind and kind != "wasm":
         raise TemplateError("--template wasm-rust 需要 kind=wasm")
     return _create_wasm_rust(repo, mod_id, dest=dest, name=name, author=author, description=description)
+
+
+def _rewrite_mod_ini(
+    text: str,
+    mod_id: str,
+    display_name: str,
+    author: str | None,
+    description: str | None,
+) -> str:
+    """Rewrite id/name (and optional author/description) in a [mod] manifest."""
+    lines = text.splitlines()
+    out: list[str] = []
+    in_mod = False
+    seen_id = False
+    seen_name = False
+    seen_author = False
+    seen_desc = False
+    name_index: int | None = None
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("["):
+            in_mod = stripped.lower() == "[mod]"
+            out.append(line)
+            continue
+        if in_mod and re.match(r"id\s*=", stripped):
+            out.append("id = " + mod_id)
+            seen_id = True
+            continue
+        if in_mod and re.match(r"name\s*=", stripped):
+            out.append("name = " + display_name)
+            seen_name = True
+            name_index = len(out) - 1
+            continue
+        if in_mod and author is not None and re.match(r"author\s*=", stripped):
+            out.append("author = " + _clean_text(author))
+            seen_author = True
+            continue
+        if in_mod and description is not None and re.match(r"description\s*=", stripped):
+            out.append("description = " + _clean_text(description))
+            seen_desc = True
+            continue
+        out.append(line)
+    # Insert missing metadata right after the name line (or after [mod]).
+    insert_at = (name_index + 1) if name_index is not None else (out.index("[mod]") + 1 if "[mod]" in out else 0)
+    additions: list[str] = []
+    if not seen_id:
+        additions.append("id = " + mod_id)
+    if not seen_name:
+        additions.append("name = " + display_name)
+    if author is not None and not seen_author:
+        additions.append("author = " + _clean_text(author))
+    if description is not None and not seen_desc:
+        additions.append("description = " + _clean_text(description))
+    if additions:
+        out[insert_at:insert_at] = additions
+    return "\n".join(out).rstrip("\n") + "\n"
+
+
+def _copy_example(
+    repo: RelinkRepo,
+    example: str,
+    template: str,
+    mod_id: str,
+    *,
+    dest: str | None,
+    name: str | None,
+    author: str | None,
+    description: str | None,
+) -> int:
+    if not _ID_RE.match(mod_id):
+        raise TemplateError("mod id 必须匹配 [A-Za-z0-9._-]{1,48}: " + mod_id)
+    src = repo.sdk_dir / "examples" / example
+    if not src.is_dir():
+        raise TemplateError("上游示例不存在: " + str(src) + "（需要带 examples/" + example + " 的 MHGUXX-Relink 检出）")
+    dest_root = Path(dest).expanduser() if dest else Path(".")
+    out = dest_root / mod_id
+    if out.exists():
+        raise TemplateError("目标目录已存在: " + str(out))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(src, out, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git", "target"))
+    ini_path = out / "mod.ini"
+    if ini_path.is_file():
+        display_name = _clean_text(name) if name else mod_id
+        ini_path.write_text(
+            _rewrite_mod_ini(ini_path.read_text(encoding="utf-8"), mod_id, display_name, author, description),
+            encoding="utf-8",
+            newline="\n",
+        )
+        for readme in (out / "README.md", out / "README"):
+            if readme.is_file():
+                readme.write_text(readme.read_text(encoding="utf-8").replace(example, mod_id), encoding="utf-8", newline="\n")
+    result = repo.run_tool("check", [str(out)])
+    if result.returncode != 0:
+        return int(result.returncode)
+    print("created " + str(out) + " (" + template + " example template; see README.md)")
+    return 0
 
 
 def _create_wasm_rust(
