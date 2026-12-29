@@ -44,3 +44,11 @@
 - `MHGUXX-RM-Tools`：D 改动 + 文档 + 证据提交后 CI 验证（见下）。
 - 版本引用：mhgu-mods 适配基准 `2a3a72b1`、更新至 `0f76432b`；上游当前 `11c32cc2`（未适配 Newtype，工具不追 API）。
 - 启动器 PR（RecompLauncher #1986/#1987）：不属本组织、本账号只读，未合并；MHGUXX-Relink open PR = 0（#71–#75 已全部合并）。
+
+## 6. 跨平台 CI（提交 `e0213b7`，临时镜像 `MEKCCK/rm-tools-ci`）
+
+- `RM tools tests` run **`52610290952`**：**6/6 jobs success**（ubuntu/windows × Python 3.10/3.12/3.13；**518 tests**；Windows skipped 为符号链接/权限/真实检出可选测试）。
+- `RM Workbench build` run **`52610290968`**：**ubuntu-latest + windows-latest 均 success**（完整自检 `… release=ok ci=ok sign=ok`；`--self-test-install/authoring/locale`；Windows 编译含签名字段与 `create_panel` hint）。
+- 本地：默认 518 tests OK（skipped=15）；设置 `MHGUXX_RELINK` 后 518 tests OK（0 skipped）。
+- 临时仓库已删除；`.work/` 清理；`/tmp` 无我方文件。
+- `MHGUXX-Relink`：`master = origin = a9330ee5`、`upstream ahead 0`、clean；`make ci`（含 `test-license-bundle`）通过。
