@@ -38,3 +38,14 @@
   - 临时镜像已删除。
 - 首次 CI 暴露并修复：① vendor 的 nlohmann 头需 `-I third_party`（不是 `-I third_party/nlohmann`；本机因系统装有 nlohmann 未暴露）；② Linux FetchContent SDL3 需 X11/Wayland 开发库（workflow 安装 `libx11-dev … libxtst-dev libxrender-dev libxinerama-dev` 等）。
 - 本地（Linux）`rmworkbench --self-test`、离屏/真实显示 GUI、截图均通过；未在真实 Windows 桌面交互测试（仅 CI 构建+无窗口自测）。
+
+## M2 后续：Audit / Pack / 中文 UI（2026-12-29 晚）
+
+- **Audit 标签页**：`rmtool audit --json`（真实输出为 JSON 数组：`dir/id/version/kind/api/game/risk/errors/warnings/hits/files`）；按目标显示 risk（high/medium/low 着色）、errors/warnings、`hits` 的 `severity/category → file:line`、文件列表；只读不阻止加载。
+- **Pack 标签页**：输出路径默认 `rmtool-out/<id>.rmod`（可编辑；`rmtool-out/` 已 gitignore）；`Pack` 调 `rmtool --relink … pack pack MOD -o OUT`，随后 `Verify` 调 `pack verify OUT`；显示输出/退出码；未签名归档。仅点击 Pack 才写文件。
+- **中文 UI / CJK 字体**：自动探测系统 CJK 字体（本机 `/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc`；Windows 微软雅黑/黑体/宋体/等线；macOS PingFang/STHeiti）；成功加载则启用中文文案（`tr()`），失败回落英文；`--cjk-font PATH` 指定字体，`--no-cjk-font` 强制英文。日志显示 `[ui] CJK font: …`。
+- **`--self-test` 扩展**：catalog + inspect + check + **audit** + **pack/verify**（pack 写入当前目录 `.work/workbench-selftest/<id>.rmod`，校验后删除文件/目录；不写 `/tmp`）。
+- 本地验证（Linux，`--relink <Relink>`、`--workspace <Relink>/sdk/runtime-mod/examples`）：
+  - `--self-test`：`workbench self-test OK: mods=19 selected=hello-f1 hooks=21 events=23 exports=59 wasm_imports=181 lua_api=182 manifest=20 content_fields=15 audit=medium pack=ok`（rc=0）。
+  - 中文 UI 截图：`.work/workbench-zh.png` → `docs/evidence/2026-12-29-m2-workbench-zh.png`（1360×860；标签：清单/检查/审计/体检/打包/API 目录；日志 `[ui] CJK font: /usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc`）。
+  - 未实现：文件对话框/外部编辑器/Relink 启动+日志/API 详情插入/Ports 面板/Pack 签名密钥。

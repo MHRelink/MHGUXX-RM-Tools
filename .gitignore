@@ -13,6 +13,7 @@ dist/
 build/
 build-*/
 *.rmod
+rmtool-out/
 runtime_mods/
 keys/
 

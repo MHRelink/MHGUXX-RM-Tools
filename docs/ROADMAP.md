@@ -49,7 +49,8 @@
   - Check 标签页：`check --json` 按目标展示 errors/warnings + 原始输出。
   - Inspect 标签页：`inspect --json` 展示 Lua/WASM/Native/AOT 检查结果。
   - API Catalog 标签页：搜索 + 分节过滤全部目录（Ctrl+点击复制条目）。
-  - 日志面板、Reload、Catalog 刷新；`--self-test`（无窗口，CI 用）、`--screenshot PATH`（截图/回归）；不写 `imgui.ini`、不创建临时文件、不执行 mod 代码。
+  - **Audit 标签页**（`audit --json`：risk/errors/warnings/hits/files）与 **Pack 标签页**（`pack pack/verify`，默认 `rmtool-out/<id>.rmod`，未签名）；**中文 UI**（自动探测系统 CJK 字体；`--cjk-font`/`--no-cjk-font`；无字体回落英文）。
+  - 日志面板、Reload、Catalog 刷新；`--self-test`（无窗口，CI 用：catalog/inspect/check/audit/pack+verify，pack 写 `.work/` 后清理）、`--screenshot PATH`（截图/回归）；不写 `imgui.ini`、不写 `/tmp`、不执行 mod 代码。
   - 已做：Linux 双路径（系统 SDL3 / FetchContent）构建、19 mods 自检、离屏/真实显示 GUI 冒烟、截图；Linux+Windows CI 构建+自检（见 `workbench.yml`）。
 - **M2 后续（未完成）**：
 - 首期界面：
@@ -60,7 +61,7 @@
   - 诊断面板：运行 `rmod_check`/`rmod_audit`，按文件/行聚合错误与警告，点击跳转。
   - 构建/打包/运行：调用 `rmod_pack.py` 与 Monster-Ports 的 `build_menu.py`/`build_port.py`；可选启动本地 Relink + 该 mod，抓取 `log.txt`/RM 错误并回显（需要用户自备游戏与 Relink）。
 - 与 `rmtool` 的关系：Workbench 通过 `rmtool` 的 JSON/CLI 或共享 Python 侧逻辑复用同一套定位/检查/检索/`ports` 调用；不重复实现 SDK/移植构建器规则。
-  - Audit/Pack 按钮与报告；原生文件选择对话框；外部编辑器/内置代码编辑器联动；启动 Relink + 日志/错误采集；API 详情/一键插入片段；Monster-Ports 构建面板（registry/build_port/build_menu）；CJK 字体/中文 UI；深色主题细节/快捷键。
+  - 原生文件选择对话框；外部编辑器/内置代码编辑器联动；启动 Relink + 日志/错误采集；API 详情/一键插入片段；Monster-Ports 构建面板（registry/build_port/build_menu）；Pack 签名密钥管理；深色主题细节/快捷键。
 - 非目标：不做 3D 资产预览/编辑、不做 Forge 插件开发。
 
 ## M3 — 创作加速与本地测试回路

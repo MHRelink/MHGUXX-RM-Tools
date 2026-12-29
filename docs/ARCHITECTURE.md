@@ -79,7 +79,7 @@ Relink 与 Monster-Ports 采用同一优先级：
 
 - `workbench/`：C++17 桌面应用，Dear ImGui 1.92.8（核心 + SDL3/SDLRenderer3 后端 + imgui_stdlib）+ SDL3 3.4.18（2D SDLRenderer；Linux/Windows；CMake FetchContent 或系统 SDL3）；`third_party/` vendor 固定版本（MIT；见各自 README/LICENSE）。
 - `workbench/src/rmtool_bridge.*`：通过 `python -m rmtool ... --json`（`catalog`/`check`/`inspect`）获取数据；`PYTHONPATH` 指向 `rmtool/` 源码目录、`PYTHONUTF8=1`、`PYTHONDONTWRITEBYTECODE=1`；跨平台 `popen/_popen` 捕获合并输出；不写临时文件、不写 `/tmp`。
-- `workbench/src/main.cpp`：SDL3 窗口/渲染器 + ImGui；首屏包含 Workspace Mod 列表、Manifest 编辑/保存、Check/Inspect 诊断、API Catalog 搜索/过滤与日志；`--self-test` 不初始化 SDL（CI 用），`--screenshot PATH` 在渲染 N 帧后保存首个可用帧（`SDL_RenderReadPixels`+`SDL_SaveBMP`），`--frames N` 用于烟测；`io.IniFilename=nullptr` 避免写 `imgui.ini`。
+- `workbench/src/main.cpp`：SDL3 窗口/渲染器 + ImGui；首屏包含 Workspace Mod 列表、Manifest 编辑/保存、Check/Audit/Inspect 诊断、Pack/Verify、API Catalog 搜索/过滤与日志；**Audit** 调 `rmtool audit --json`（JSON 数组：risk/hits/files），**Pack** 调 `rmtool pack pack/verify`（文本输出+退出码），默认输出 `rmtool-out/<id>.rmod`（未签名）；**中文 UI** 自动探测系统 CJK 字体（Linux Noto CJK/WQY、Windows 微软雅黑/黑体、macOS PingFang），失败回落英文；`--cjk-font`/`--no-cjk-font` 可覆盖。`--self-test` 不初始化 SDL（CI 用；含 audit 与 pack+verify，pack 写 `.work/workbench-selftest/` 后清理），`--screenshot PATH` 在渲染 N 帧后保存首个可用帧（`SDL_RenderReadPixels`+`SDL_SaveBMP`），`--frames N` 用于烟测；`io.IniFilename=nullptr` 避免写 `imgui.ini`。
 - 安全/边界：只读 `mod.ini` 与 WASM/Native 文件（静态解析）；不执行 mod、不修改上游仓库；仅 `Save mod.ini` 显式写用户选中的 mod 文件。
 - CI：`.github/workflows/workbench.yml` 在 ubuntu-latest + windows-latest 上 FetchContent 构建 SDL3 + Workbench，克隆公开 `MHGUXX-Relink`，运行 `--self-test`。
 - Workbench 不直接依赖 Vulkan；SDL3 自动选择渲染驱动（Linux 可走 Vulkan/OpenGL/software；Windows 走 D3D11/等）。若未来需要 GPU 3D 面板，再评估 Vulkan 后端。

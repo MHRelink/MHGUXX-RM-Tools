@@ -33,6 +33,37 @@ using nlohmann::json;
 
 namespace {
 
+bool g_cjk = false;
+const char* tr(const char* en, const char* zh) { return g_cjk ? zh : en; }
+
+std::string pick_cjk_font() {
+    if (const char* env = std::getenv("RM_WORKBENCH_FONT")) {
+        std::error_code ec;
+        if (*env && fs::is_regular_file(env, ec)) return env;
+    }
+    static const char* candidates[] = {
+#ifdef _WIN32
+        "C:/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/msyhbd.ttc", "C:/Windows/Fonts/simhei.ttf",
+        "C:/Windows/Fonts/simsun.ttc", "C:/Windows/Fonts/Deng.ttf",
+#elif defined(__APPLE__)
+        "/System/Library/Fonts/PingFang.ttc", "/System/Library/Fonts/STHeiti Medium.ttc",
+#else
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+#endif
+        nullptr,
+    };
+    for (const char** path = candidates; *path; ++path) {
+        std::error_code ec;
+        if (fs::is_regular_file(*path, ec)) return *path;
+    }
+    return {};
+}
+
 struct AppState {
     rmwb::BridgeOptions bridge;
     std::string workspace;
@@ -48,6 +79,11 @@ struct AppState {
     bool inspect_ran = false;
     json check_result;
     bool check_ran = false;
+    json audit_result;
+    bool audit_ran = false;
+    std::string pack_out;
+    std::string pack_output;
+    bool pack_ran = false;
     std::string log;
     std::string status = "ready";
     bool scroll_log = false;
@@ -125,10 +161,19 @@ void load_manifest(AppState& state) {
     state.manifest_text.clear();
     state.inspect_ran = false;
     state.check_ran = false;
+    state.audit_ran = false;
+    state.pack_ran = false;
     state.inspect_result = json();
     state.check_result = json();
-    if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) return;
-    state.manifest_text = read_text_file(fs::path(state.mods[state.selected]) / "mod.ini");
+    state.audit_result = json();
+    state.pack_output.clear();
+    if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) {
+        state.pack_out.clear();
+        return;
+    }
+    const fs::path mod_dir(state.mods[state.selected]);
+    state.manifest_text = read_text_file(mod_dir / "mod.ini");
+    state.pack_out = "rmtool-out/" + mod_dir.filename().string() + ".rmod";
 }
 
 void scan_mods(AppState& state) {
@@ -236,6 +281,73 @@ void run_inspect(AppState& state) {
     append_log(state, "[inspect] " + fs::path(mod).filename().string() + (ok ? ": OK" : ": errors"));
 }
 
+void run_audit(AppState& state) {
+    if (state.selected < 0) {
+        state.status = "no mod selected";
+        return;
+    }
+    std::string error;
+    int code = 0;
+    json result;
+    const std::string mod = state.mods[state.selected];
+    if (!rmwb::run_rmtool_json(state.bridge, {"audit", "--json", mod}, result, code, error)) {
+        state.audit_ran = true;
+        state.audit_result = json();
+        state.status = "audit failed";
+        append_log(state, "[audit] " + error);
+        return;
+    }
+    state.audit_result = result;
+    state.audit_ran = true;
+    state.status = "audit complete";
+    append_log(state, "[audit] " + fs::path(mod).filename().string() + " (rmod_audit --json)");
+}
+
+void run_pack(AppState& state, bool verify_only) {
+    if (state.selected < 0) {
+        state.status = "no mod selected";
+        return;
+    }
+    if (state.pack_out.empty()) {
+        state.pack_out = "rmtool-out/" + fs::path(state.mods[state.selected]).filename().string() + ".rmod";
+    }
+    fs::path out(state.pack_out);
+    if (out.is_relative()) out = fs::current_path() / out;
+    if (!verify_only) {
+        std::error_code ec;
+        if (out.has_parent_path()) fs::create_directories(out.parent_path(), ec);
+    }
+    std::vector<std::string> args;
+    if (!state.bridge.relink.empty()) {
+        args.push_back("--relink");
+        args.push_back(state.bridge.relink);
+    }
+    args.push_back("pack");
+    if (verify_only) {
+        args.push_back("verify");
+        args.push_back(out.string());
+    } else {
+        args.push_back("pack");
+        args.push_back(state.mods[state.selected]);
+        args.push_back("-o");
+        args.push_back(out.string());
+    }
+    std::string output;
+    int code = -1;
+    std::string error;
+    if (!rmwb::run_rmtool(state.bridge, args, output, code, error)) {
+        state.status = "pack failed to start";
+        state.pack_output = error;
+        state.pack_ran = true;
+        append_log(state, "[pack] " + error);
+        return;
+    }
+    state.pack_output = output;
+    state.pack_ran = true;
+    state.status = code == 0 ? (verify_only ? "verify OK" : "pack OK") : "pack/verify failed";
+    append_log(state, std::string("[pack") + (verify_only ? " verify" : "") + "] rc=" + std::to_string(code) + "\n" + clip_output(output, 800));
+}
+
 void save_manifest(AppState& state) {
     if (state.selected < 0) {
         state.status = "no mod selected";
@@ -304,8 +416,36 @@ int self_test(AppState& state) {
         std::fprintf(stderr, "self-test: check failed for %s\n", state.mods[chosen].c_str());
         return 1;
     }
+    run_audit(state);
+    if (!state.audit_ran || !state.audit_result.is_array() || state.audit_result.empty()) {
+        std::fprintf(stderr, "self-test: audit failed for %s\n", state.mods[chosen].c_str());
+        return 1;
+    }
+    const std::string id = state.audit_result[0].value("id", fs::path(state.mods[chosen]).filename().string());
+    const std::string risk = state.audit_result[0].value("risk", "?");
+    // Pack/verify through the Workbench bridge into the workspace-local .work dir (never /tmp).
+    std::error_code ec;
+    const fs::path out = fs::current_path(ec) / ".work" / "workbench-selftest" / (id + ".rmod");
+    if (ec) {
+        std::fprintf(stderr, "self-test: cannot resolve cwd for pack output\n");
+        return 1;
+    }
+    fs::create_directories(out.parent_path(), ec);
+    state.pack_out = out.string();
+    run_pack(state, false);
+    if (state.status != "pack OK" || !fs::is_regular_file(out, ec)) {
+        std::fprintf(stderr, "self-test: pack failed: %s\n", state.status.c_str());
+        return 1;
+    }
+    run_pack(state, true);
+    if (state.status != "verify OK") {
+        std::fprintf(stderr, "self-test: pack verify failed: %s\n", state.status.c_str());
+        return 1;
+    }
+    fs::remove(out, ec);
+    fs::remove(out.parent_path(), ec);
     std::printf(
-        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu\n",
+        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=ok\n",
         state.mods.size(),
         relative_label(state, state.mods[chosen]).c_str(),
         state.catalog["hooks"].size(),
@@ -314,7 +454,8 @@ int self_test(AppState& state) {
         state.catalog["wasm_imports"].size(),
         state.catalog["lua_api"].size(),
         state.catalog["manifest"].size(),
-        state.catalog["content_fields"].size());
+        state.catalog["content_fields"].size(),
+        risk.c_str());
     return 0;
 }
 
@@ -338,16 +479,16 @@ const char* item_text(const json& item, std::string& storage) {
 
 void draw_catalog_items(AppState& state) {
     if (!run_catalog(state, false)) {
-        ImGui::TextWrapped("Catalog unavailable. Set the Relink path and press Reload.");
+        ImGui::TextWrapped("%s", tr("Catalog unavailable. Set the Relink path and press Reload.", "目录不可用；请填写 Relink 路径并点击“重新加载”。"));
         return;
     }
     ImGui::SetNextItemWidth(260);
-    ImGui::InputTextWithHint("##catalog-search", "search names/fields...", &state.catalog_search);
+    ImGui::InputTextWithHint("##catalog-search", tr("search names/fields...", "搜索名称/字段..."), &state.catalog_search);
     ImGui::SameLine();
     ImGui::SetNextItemWidth(170);
     ImGui::Combo("##catalog-section", &state.catalog_section, kCatalogSections, IM_ARRAYSIZE(kCatalogSections));
     ImGui::SameLine();
-    if (ImGui::Button("Refresh catalog")) run_catalog(state, true);
+    if (ImGui::Button(tr("Refresh catalog", "刷新目录"))) run_catalog(state, true);
     ImGui::SameLine();
     ImGui::TextDisabled("hooks %zu | events %zu | exports %zu | imports %zu | lua %zu",
                         state.catalog["hooks"].size(), state.catalog["events"].size(), state.catalog["exports"].size(),
@@ -376,23 +517,23 @@ void draw_catalog_items(AppState& state) {
             ++shown;
         }
     }
-    if (shown == 0) ImGui::TextDisabled("No matching catalog entries.");
-    else if (shown > 600) ImGui::TextDisabled("... %d more (narrow the search/filter)", shown - 600);
+    if (shown == 0) ImGui::TextDisabled("%s", tr("No matching catalog entries.", "没有匹配的目录条目。"));
+    else if (shown > 600) ImGui::TextDisabled(tr("... %d more (narrow the search/filter)", "... 还有 %d 条（请缩小搜索/过滤范围）"), shown - 600);
     ImGui::EndChild();
 }
 
 void draw_manifest_tab(AppState& state) {
     if (state.selected < 0) {
-        ImGui::TextWrapped("Select a mod in the left panel. Set the Workspace path above to a runtime_mods folder, a mod directory, or an examples directory.");
+        ImGui::TextWrapped("%s", tr("Select a mod in the left panel. Set the Workspace path above to a runtime_mods folder, a mod directory, or an examples directory.", "请在左侧选择模组；上方 Workspace 可填 runtime_mods、单个模组目录或 examples 目录。"));
         return;
     }
     ImGui::TextDisabled("%s", state.mods[state.selected].c_str());
     ImGui::SameLine();
-    if (ImGui::Button("Save mod.ini")) save_manifest(state);
+    if (ImGui::Button(tr("Save mod.ini", "保存 mod.ini"))) save_manifest(state);
     ImGui::SameLine();
-    if (ImGui::Button("Reload")) load_manifest(state);
+    if (ImGui::Button(tr("Reload file", "重新读取"))) load_manifest(state);
     ImGui::SameLine();
-    ImGui::TextDisabled("(read/edit mod.ini; Save writes the file)");
+    ImGui::TextDisabled("%s", tr("edit mod.ini; Save writes the file", "编辑 mod.ini；点击保存才写文件"));
     ImGui::Separator();
     const ImVec2 avail = ImGui::GetContentRegionAvail();
     ImGui::InputTextMultiline("##manifest", &state.manifest_text, ImVec2(-1.0f, std::max(120.0f, avail.y - 8.0f)));
@@ -400,19 +541,19 @@ void draw_manifest_tab(AppState& state) {
 
 void draw_check_tab(AppState& state) {
     if (state.selected < 0) {
-        ImGui::TextWrapped("Select a mod first.");
+        ImGui::TextWrapped("%s", tr("Select a mod first.", "请先选择一个模组。"));
         return;
     }
-    if (ImGui::Button("Run check (rmod_check.py)")) run_check(state);
+    if (ImGui::Button(tr("Run check (rmod_check.py)", "运行检查 (rmod_check.py)"))) run_check(state);
     ImGui::SameLine();
-    ImGui::TextDisabled("JSON wrapper: per-target errors/warnings; exit code preserved");
+    ImGui::TextDisabled("%s", tr("per-target errors/warnings; exit code preserved", "按目标列出错误/警告；保留退出码"));
     ImGui::Separator();
     if (!state.check_ran) {
-        ImGui::TextDisabled("Press Run check to validate manifest, API names, dependencies and files.");
+        ImGui::TextDisabled("%s", tr("Press Run check to validate manifest, API names, dependencies and files.", "点击“运行检查”校验清单、API 名称、依赖与文件。"));
         return;
     }
     if (!state.check_result.is_object()) {
-        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "check failed to run; see log.");
+        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "%s", tr("check failed to run; see log.", "检查运行失败，见日志。"));
         return;
     }
     const bool ok = state.check_result.value("ok", false);
@@ -446,16 +587,16 @@ void draw_inspect_tab(AppState& state) {
         ImGui::TextWrapped("Select a mod first.");
         return;
     }
-    if (ImGui::Button("Run inspect (manifest + artifacts)")) run_inspect(state);
+    if (ImGui::Button(tr("Run inspect (manifest + artifacts)", "运行体检（清单 + 产物）"))) run_inspect(state);
     ImGui::SameLine();
-    ImGui::TextDisabled("Static only; never executes mod code");
+    ImGui::TextDisabled("%s", tr("static only; never executes mod code", "纯静态检查；不执行 mod 代码"));
     ImGui::Separator();
     if (!state.inspect_ran) {
         ImGui::TextDisabled("Press Run inspect to check mod.ini, Lua entry, WASM imports/exports and Native format/symbols.");
         return;
     }
     if (!state.inspect_result.is_object()) {
-        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "inspect failed to run; see log.");
+        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "%s", tr("inspect failed to run; see log.", "体检运行失败，见日志。"));
         return;
     }
     const bool ok = state.inspect_result.value("ok", false);
@@ -508,6 +649,90 @@ void draw_inspect_tab(AppState& state) {
     ImGui::EndChild();
 }
 
+void draw_audit_tab(AppState& state) {
+    if (state.selected < 0) {
+        ImGui::TextWrapped("%s", tr("Select a mod first.", "请先在左侧选择一个模组。"));
+        return;
+    }
+    if (ImGui::Button(tr("Run audit (rmod_audit.py)", "运行审计 (rmod_audit.py)"))) run_audit(state);
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s", tr("Read-only risk report; audit never blocks loading", "只读风险审计；不阻止加载"));
+    ImGui::Separator();
+    if (!state.audit_ran) {
+        ImGui::TextDisabled("%s", tr("Press Run audit to list risk levels and source locations (hooks/events/UI/native/patch).",
+                                     "点击“运行审计”查看风险等级与源码位置（hooks/events/UI/native/patch）。"));
+        return;
+    }
+    if (!state.audit_result.is_array()) {
+        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "%s", tr("audit failed to run; see log.", "审计运行失败，见日志。"));
+        return;
+    }
+    ImGui::BeginChild("audit-scroll", ImVec2(0, 0), false);
+    for (const auto& entry : state.audit_result) {
+        if (!entry.is_object()) continue;
+        const std::string id = entry.value("id", "");
+        const std::string version = entry.value("version", "");
+        const std::string kind = entry.value("kind", "");
+        const std::string api = entry.value("api", "");
+        const std::string game = entry.value("game", "");
+        ImGui::Text("%s %s  (%s, api %s, game %s)", id.c_str(), version.c_str(), kind.c_str(), api.c_str(), game.c_str());
+        const std::string risk = entry.value("risk", "?");
+        const ImVec4 risk_col = risk == "high" ? ImVec4(1.0f, 0.4f, 0.4f, 1.0f)
+                               : risk == "medium" ? ImVec4(1.0f, 0.8f, 0.35f, 1.0f)
+                               : ImVec4(0.5f, 0.9f, 0.55f, 1.0f);
+        ImGui::TextColored(risk_col, "%s: %s", tr("risk", "风险"), risk.c_str());
+        if (entry.contains("errors") && entry["errors"].is_array()) {
+            for (const auto& err : entry["errors"]) ImGui::BulletText("%s: %s", tr("error", "错误"), err.get<std::string>().c_str());
+        }
+        if (entry.contains("warnings") && entry["warnings"].is_array()) {
+            for (const auto& warn : entry["warnings"]) ImGui::BulletText("%s: %s", tr("warning", "警告"), warn.get<std::string>().c_str());
+        }
+        if (entry.contains("hits") && entry["hits"].is_object()) {
+            for (auto sev = entry["hits"].begin(); sev != entry["hits"].end(); ++sev) {
+                if (!sev.value().is_object()) continue;
+                for (auto cat = sev.value().begin(); cat != sev.value().end(); ++cat) {
+                    if (!cat.value().is_array()) continue;
+                    std::string locs;
+                    for (const auto& loc : cat.value()) locs += (locs.empty() ? "" : ", ") + loc.get<std::string>();
+                    ImGui::BulletText("%s / %s: %s", sev.key().c_str(), cat.key().c_str(), locs.c_str());
+                }
+            }
+        }
+        if (entry.contains("files") && entry["files"].is_array()) {
+            std::string files;
+            for (const auto& f : entry["files"]) files += (files.empty() ? "" : ", ") + f.get<std::string>();
+            ImGui::TextDisabled("%s: %s", tr("files", "文件"), files.c_str());
+        }
+        ImGui::Separator();
+    }
+    ImGui::EndChild();
+}
+
+void draw_pack_tab(AppState& state) {
+    if (state.selected < 0) {
+        ImGui::TextWrapped("%s", tr("Select a mod first.", "请先在左侧选择一个模组。"));
+        return;
+    }
+    ImGui::SetNextItemWidth(520);
+    ImGui::InputText(tr("Output .rmod", "输出 .rmod 路径"), &state.pack_out);
+    ImGui::SameLine();
+    if (ImGui::Button(tr("Pack (.rmod)", "打包 (.rmod)"))) run_pack(state, false);
+    ImGui::SameLine();
+    if (ImGui::Button(tr("Verify", "校验"))) run_pack(state, true);
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s", tr("unsigned archive; use rmtool pack keygen/pack --ed25519-key to sign", "未签名归档；签名/密钥用 rmtool pack keygen/pack --ed25519-key"));
+    if (state.pack_ran) {
+        ImGui::Separator();
+        ImGui::BeginChild("pack-scroll", ImVec2(0, 0), true);
+        ImGui::TextUnformatted(state.pack_output.c_str());
+        ImGui::EndChild();
+    } else {
+        ImGui::Separator();
+        ImGui::TextDisabled("%s", tr("Pack creates an .rmod archive (pack + verify through rmtool); nothing is written until you press Pack.",
+                                     "打包会通过 rmtool 生成 .rmod 并校验；只有点击“打包”才会写文件。"));
+    }
+}
+
 void draw_ui(AppState& state) {
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(viewport->WorkPos);
@@ -516,7 +741,7 @@ void draw_ui(AppState& state) {
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
 
     ImGui::BeginChild("topbar", ImVec2(0, 96), true);
-    ImGui::TextUnformatted("RM Workbench - MHGUXX-Relink Runtime Mods (RM API)");
+    ImGui::TextUnformatted(g_cjk ? "RM Workbench - RM API 模组工作台" : "RM Workbench - MHGUXX-Relink Runtime Mods (RM API)");
     ImGui::SameLine();
     ImGui::TextDisabled("| %s", state.status.c_str());
     ImGui::SetNextItemWidth(360);
@@ -525,15 +750,15 @@ void draw_ui(AppState& state) {
     ImGui::SetNextItemWidth(300);
     ImGui::InputTextWithHint("##workspace-path", "workspace / runtime_mods / mod folder", &state.workspace);
     ImGui::SameLine();
-    if (ImGui::Button("Reload")) {
+    if (ImGui::Button(tr("Reload", "重新加载"))) {
         scan_mods(state);
         if (!state.bridge.relink.empty()) run_catalog(state, true);
     }
     ImGui::SameLine();
-    if (ImGui::Button("Catalog")) {
+    if (ImGui::Button(tr("Catalog", "刷新目录"))) {
         if (ensure_catalog(state)) append_log(state, "[catalog] refreshed");
     }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Load the RM API catalog from the Relink checkout (rmtool catalog --json)");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Load the RM API catalog from the Relink checkout (rmtool catalog --json)", "从 Relink 检出加载 RM API 目录（rmtool catalog --json）"));
     ImGui::EndChild();
 
     const ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -541,9 +766,9 @@ void draw_ui(AppState& state) {
     const float mid_h = std::max(160.0f, avail.y - bottom_h - 10.0f);
 
     ImGui::BeginChild("mods", ImVec2(310, mid_h), true);
-    ImGui::SeparatorText("Mods");
+    ImGui::SeparatorText(tr("Mods", "模组"));
     if (state.mods.empty()) {
-        ImGui::TextWrapped("No mod.ini found. Enter a mod folder, runtime_mods folder or examples directory above and press Reload.");
+        ImGui::TextWrapped("%s", tr("No mod.ini found. Enter a mod folder, runtime_mods folder or examples directory above and press Reload.", "未找到 mod.ini。请在上方填写模组目录、runtime_mods 或 examples 目录后点击“重新加载”。"));
     }
     for (int i = 0; i < static_cast<int>(state.mods.size()); ++i) {
         const std::string label = mod_display_name(state.mods[i]);
@@ -559,19 +784,27 @@ void draw_ui(AppState& state) {
 
     ImGui::BeginChild("detail", ImVec2(0, mid_h), true);
     if (ImGui::BeginTabBar("detail-tabs")) {
-        if (ImGui::BeginTabItem("Manifest")) {
+        if (ImGui::BeginTabItem(tr("Manifest", "清单"))) {
             draw_manifest_tab(state);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("Check")) {
+        if (ImGui::BeginTabItem(tr("Check", "检查"))) {
             draw_check_tab(state);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("Inspect")) {
+        if (ImGui::BeginTabItem(tr("Audit", "审计"))) {
+            draw_audit_tab(state);
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem(tr("Inspect", "体检"))) {
             draw_inspect_tab(state);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("API Catalog")) {
+        if (ImGui::BeginTabItem(tr("Pack", "打包"))) {
+            draw_pack_tab(state);
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem(tr("API Catalog", "API 目录"))) {
             draw_catalog_items(state);
             ImGui::EndTabItem();
         }
@@ -580,9 +813,9 @@ void draw_ui(AppState& state) {
     ImGui::EndChild();
 
     ImGui::BeginChild("log", ImVec2(0, bottom_h), true);
-    ImGui::SeparatorText("Log");
+    ImGui::SeparatorText(tr("Log", "日志"));
     ImGui::SameLine();
-    if (ImGui::SmallButton("Clear")) state.log.clear();
+    if (ImGui::SmallButton(tr("Clear", "清空"))) state.log.clear();
     ImGui::SameLine();
     ImGui::TextDisabled("rmtool: %s | relink: %s", state.bridge.rmtool_root.c_str(), state.bridge.relink.c_str());
     ImGui::BeginChild("log-scroll", ImVec2(0, 0), false);
@@ -607,7 +840,8 @@ void print_usage() {
         "  --workspace PATH     mod dir / runtime_mods / examples dir\n"
         "  --rmtool-root PATH   directory containing the rmtool/ Python package\n"
         "  --python PATH        Python executable (default: python3 on Linux, python on Windows, or RMTOOL_PYTHON)\n"
-        "  --cjk-font PATH      optional TTF/OTF font for CJK glyphs (UI labels are English)\n"
+        "  --cjk-font PATH      TTF/OTF font for CJK glyphs (default: auto-detect Noto CJK / MS YaHei)\n"
+        "  --no-cjk-font        keep the default ASCII font (English UI labels)\n"
         "  --self-test          headless check of catalog + inspect + check (no window; for CI)\n"
         "  --frames N           render N frames then exit (0 = until closed)\n"
         "  --screenshot PATH    save the first rendered frame as BMP (implies --frames 1 unless set)\n"
@@ -629,6 +863,7 @@ int main(int argc, char** argv) {
     }
     state.workspace = fs::current_path().string();
     bool self_test_mode = false;
+    bool no_cjk_font = false;
     int frames = 0;
     std::string screenshot_path;
     for (int i = 1; i < argc; ++i) {
@@ -658,6 +893,8 @@ int main(int argc, char** argv) {
             if (!next(state.bridge.python)) return 2;
         } else if (arg == "--cjk-font") {
             if (!next(state.cjk_font)) return 2;
+        } else if (arg == "--no-cjk-font") {
+            no_cjk_font = true;
         } else if (arg == "--frames") {
             std::string value;
             if (!next(value)) return 2;
@@ -707,14 +944,21 @@ int main(int argc, char** argv) {
     style.Colors[ImGuiCol_Button] = ImVec4(0.16f, 0.27f, 0.36f, 0.90f);
     style.Colors[ImGuiCol_ButtonHovered] = ImVec4(0.22f, 0.38f, 0.50f, 1.0f);
     style.Colors[ImGuiCol_TabSelected] = ImVec4(0.20f, 0.34f, 0.46f, 1.0f);
-    if (!state.cjk_font.empty()) {
-        fs::path font(state.cjk_font);
+    {
+        std::string font_path = state.cjk_font;
         std::error_code ec;
-        if (fs::is_regular_file(font, ec)) {
-            io.Fonts->AddFontFromFileTTF(font.string().c_str(), 17.0f, nullptr, io.Fonts->GetGlyphRangesChineseFull());
+        if (!font_path.empty() && !fs::is_regular_file(font_path, ec)) font_path.clear();
+        if (font_path.empty() && !no_cjk_font) font_path = pick_cjk_font();
+        if (!font_path.empty()) {
+            if (io.Fonts->AddFontFromFileTTF(font_path.c_str(), 17.0f, nullptr, io.Fonts->GetGlyphRangesChineseFull()) != nullptr) {
+                g_cjk = true;
+                append_log(state, "[ui] CJK font: " + font_path);
+            } else {
+                append_log(state, "[ui] failed to load CJK font, using default: " + font_path);
+            }
         }
+        if (io.Fonts->Fonts.empty()) io.Fonts->AddFontDefault();
     }
-    if (io.Fonts->Fonts.empty()) io.Fonts->AddFontDefault();
 
     if (!ImGui_ImplSDL3_InitForSDLRenderer(window, renderer)) {
         std::fprintf(stderr, "rmworkbench: ImGui SDL3 backend init failed\n");
