@@ -15,6 +15,7 @@ from . import __version__
 from . import apiindex
 from . import catalog as catalog_mod
 from . import content as content_mod
+from . import explain as explain_mod
 from . import inspect as inspect_mod
 from . import locale as locale_mod
 from . import templates
@@ -453,6 +454,88 @@ def cmd_content_new(args: argparse.Namespace) -> int:
         return 2
 
 
+# --------------------------------------------------------------------------- error explanations (M3)
+
+
+def _print_topic(topic: dict, *, with_score: bool = False) -> None:
+    suffix = f" (score {topic['score']})" if with_score and "score" in topic else ""
+    print(f"[{topic['id']}] {topic['title']}{suffix}")
+    print("  原因: " + topic["cause"])
+    print("  修复: " + topic["fix"])
+    print("  参考: " + "; ".join(topic["see"]))
+
+
+def cmd_explain(args: argparse.Namespace) -> int:
+    if args.check:
+        repo = _relink(args)
+        proc = repo.run_tool("check", list(args.check), capture=True)
+        results = _parse_check_json(proc.stdout or "")
+        payload = {
+            "tool": TOOL_VERSION,
+            "command": "explain",
+            "mode": "check",
+            "ok": proc.returncode == 0,
+            "returncode": proc.returncode,
+            "targets": list(args.check),
+            "results": [],
+            "stdout": proc.stdout or "",
+            "stderr": proc.stderr or "",
+        }
+        seen_topics: dict[str, dict] = {}
+        for result in results:
+            errors = explain_mod.explain_messages(list(result.get("errors", [])))
+            warnings = explain_mod.explain_messages(list(result.get("warnings", [])))
+            for entry in errors + warnings:
+                for topic in entry["topics"]:
+                    seen_topics.setdefault(topic["id"], topic)
+            payload["results"].append({"target": result.get("target"), "errors": errors, "warnings": warnings})
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return int(proc.returncode)
+        print(f"explain check: {', '.join(args.check)}")
+        for result in payload["results"]:
+            print(f"target: {result['target']}")
+            for kind in ("errors", "warnings"):
+                for entry in result[kind]:
+                    print(f"  {kind[:-1]}: {entry['message']}")
+                    if entry["topics"]:
+                        for topic in entry["topics"]:
+                            print(f"    -> [{topic['id']}] {topic['title']}")
+                    else:
+                        print("    -> (no topic match; see rmtool explain --list)")
+        if seen_topics:
+            print("")
+            print("topics:")
+            for topic_id in sorted(seen_topics):
+                topic = next(t for t in explain_mod.TOPICS if t["id"] == topic_id)
+                _print_topic(topic)
+                print("")
+        return int(proc.returncode)
+
+    query = " ".join(args.query).strip()
+    if args.list or not query:
+        topics = explain_mod.list_topics()
+        if args.json:
+            print(json.dumps({"tool": TOOL_VERSION, "topics": topics}, ensure_ascii=False, indent=2))
+            return 0
+        print("rmtool explain topics (use: rmtool explain <error text | topic id>):")
+        for topic in topics:
+            print(f"  {topic['id']:<18} {topic['title']}")
+        return 0
+    matches = explain_mod.explain(query)
+    if not matches:
+        _print_error("no matching topic; run `rmtool explain --list` or paste the raw error text")
+        return 2
+    if args.json:
+        print(json.dumps({"tool": TOOL_VERSION, "query": query, "matches": matches}, ensure_ascii=False, indent=2))
+        return 0
+    for index, topic in enumerate(matches):
+        if index:
+            print("")
+        _print_topic(topic)
+    return 0
+
+
 # --------------------------------------------------------------------------- localization (M3)
 
 
@@ -723,6 +806,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="machine-readable report")
     p.add_argument("target", metavar="MOD_DIR", help="mod directory (or its mod.ini)")
     p.set_defaults(func=cmd_inspect)
+
+    explain_p = sub.add_parser("explain", help="M3: explain rmod_check/runtime/pack errors (cause + fix)")
+    _add_common_relink(explain_p)
+    explain_p.add_argument("query", nargs="*", help="raw error text or topic id")
+    explain_p.add_argument("--list", action="store_true", help="list all topics")
+    explain_p.add_argument("--check", nargs="+", metavar="MOD_DIR", help="run check on MOD_DIR(s) and explain each error/warning")
+    explain_p.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    explain_p.set_defaults(func=cmd_explain)
 
     locale_p = sub.add_parser("locale", help="M3 localization: report/fill locales/*.ini (en/es/zh/ko/ja/fr/de/ru)")
     lsub = locale_p.add_subparsers(dest="locale_command", metavar="ACTION")

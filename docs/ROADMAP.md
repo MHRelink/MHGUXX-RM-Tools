@@ -14,7 +14,7 @@
   - `api`：跨 `docs/RUNTIME-MODS-*.md`、`sdk/runtime-mod/` 头文件/Lua 库/示例的只读检索。
   - `ports`：复用 Monster-Ports 现成工具（`info`、`list`、`check`、`render`、`reserve`、`build`、`menu`、`map-port`、`run TOOL`）；运行 cwd 为 Monster-Ports 根；不搬代码、不改 Monster-Ports。
 - **Linux + Windows 跨平台**：`rmtool` 纯 Python 标准库、无 POSIX shell 依赖；路径/编码兼容 Windows（含空格路径、UTF-8 子进程输出）；CI 矩阵 `ubuntu-latest` + `windows-latest`（Python 3.10/3.12/3.13）；`Makefile` 仅作为 Linux/macOS/MSYS2 便利入口，Windows 用 `py -3 -m ...`/`python -m ...`。
-- `make test` / `python -m unittest discover -s tests -v`：假 Relink + 假 Monster-Ports 单元测试（35 tests），不依赖游戏数据/网络；临时目录 `.work/tmp`（或 `RMTOOL_TEST_TMP`），不写系统 `/tmp`。
+- `make test` / `python -m unittest discover -s tests -v`：假 Relink + 假 Monster-Ports 单元测试（37 tests），不依赖游戏数据/网络；临时目录 `.work/tmp`（或 `RMTOOL_TEST_TMP`），不写系统 `/tmp`。
 - 真仓库联调：当前 Relink + Monster-Ports `doctor/info/api/ports list/check/render/new/check/audit/pack/verify` 通过；见 `docs/evidence/2026-12-29-m0.md`。
 
 ## M1 — RM API 目录、模板与诊断增强（首版已完成，2026-12-29）
@@ -27,7 +27,7 @@
 - `rmtool inspect [--json]`：静态体检（不执行 mod）：`mod.ini`/Lua 入口；WASM 二进制 imports/exports 解析、要求导出 `rmod_init`、与 catalog 的 181 个已知导入交叉核对（未知导入 warning）；Native PE/ELF/Mach-O 识别 + 可选 `llvm-nm`/`nm` 检查 `rmod_init`；AOT 文件缺失 warning。
 - `rmtool check --json`：包装 `rmod_check.py` 文本输出为按目标分组的 `results[].errors/warnings` + `stdout/stderr`，保留退出码；有效/无效 mod 均已实测。
 - `rmtool ports list --json`：包装 Monster-Ports `registry.py list` 为结构化 modules（module/state/maintainer/species/quest_id/era/map/rem）。
-- 测试：**35 tests**（含 8 个模板、inspect WASM/Lua/Native、check JSON、ports list JSON）。
+- 测试：**37 tests**（含 8 个模板、inspect WASM/Lua/Native、check JSON、ports list JSON）。
 
 **M1 后续（未完成）**：
 
@@ -84,7 +84,11 @@
   - 后续：Workbench 本地化页/一键填充；空值批量替换（当前 fill 只补缺失，不覆盖已有空值）。
 - **依赖/预设**：依赖图/版本范围/冲突预检；预设/示例库；`rmod_new` 模板画廊——待做。
 - **依赖/预设**：依赖图/版本范围/冲突预检；预设/示例库；`rmod_new` 模板画廊——待做。
-- **调试**：常见失败（bad-game/bad-api/bad-version/bad-range/bad-lua/bad-wasm/缺失导出/内容拒绝）的定位提示；冲突/审计摘要；与 Monster-Ports 的 `registry check` 联动——待做（当前 `check --json`/`inspect`/`audit` 已提供原始诊断）。
+- **调试（首版已完成，2026-12-29）**：
+  - `rmtool explain [QUERY...]` / `--list` / `--json`：约 18 个主题的知识库（bad-game、bad-api、bad-version、bad-id、bad-kind、bad-section、bad-manifest、bad-entry、bad-wasm、bad-native、bad-lua、lua-unknown-api、locale、deps、content、runtime-init、pack、audit-risk、not-found）；输出原因、修复、参考文档/命令；未知查询退出 2。
+  - `rmtool explain --check MOD_DIR... [--json]`：运行 `rmod_check` 并把每条 error/warning 映射到主题（优先强匹配）；退出码沿用 check；未命中条目提示 `--list`。
+  - 真实 bad mod 实测：unknown section/bad id/bad api/bad game/missing Lua entry/bad version range 均命中对应主题；`--check` 输出清洁。
+  - 后续：Workbench Check 页直接显示 explain 提示/按钮；冲突与审计摘要；与 Monster-Ports registry check 联动；更多运行时错误模式。
 
 ## M4 — 分发、审核与文档
 

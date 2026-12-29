@@ -67,8 +67,15 @@ class RMtoolTest(unittest.TestCase):
         )
         (sdk / "rmod_check.py").write_text(
             "import os, sys\nargs = sys.argv[1:]\n"
+            "target = args[-1] if args else 'mod'\n"
+            "if os.environ.get('STUB_CHECK_REAL'):\n"
+            "    print(target + ': 2 error(s), 1 warning(s)')\n"
+            "    print(\"  error: mod.ini: game '1.3.0' is not 1.4.0\")\n"
+            "    print(\"  error: missing Lua entry 'main.lua'\")\n"
+            "    print('  warning: entry: rm.foo is not a known rm.* API')\n"
+            "    print('rmod_check: 2 error(s), 1 warning(s)')\n"
+            "    sys.exit(1)\n"
             "if os.environ.get('STUB_CHECK_STANDARD'):\n"
-            "    target = args[-1] if args else 'mod'\n"
             "    print(target + ': 1 error(s), 0 warning(s)')\n"
             "    print('  error: example error')\n"
             "    print('  warning: example warning')\n"
@@ -652,6 +659,65 @@ class RMtoolTest(unittest.TestCase):
         self.assertEqual(mod["era"], "mh.modern")
         self.assertEqual(mod["map"], 17)
         self.assertEqual(mod["rem"], 91180)
+
+    # ------------------------------------------------------------------ tests: M3 error explanations
+
+    def test_explain_topics(self) -> None:
+        proc = self.run_tool("explain", "bad-game", "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["matches"][0]["id"], "bad-game")
+        self.assertIn("game = 1.4.0", data["matches"][0]["fix"])
+
+        cases = {
+            "mod.ini: api '2' is not supported (host supports api = 1)": "bad-api",
+            "mod.ini: game '1.3.0' is not 1.4.0": "bad-game",
+            "missing Lua entry 'main.lua'": "bad-entry",
+            "mod.ini: dependency cycle: a -> b -> a": "deps",
+            "locales/zh.ini: duplicate key 'x'": "locale",
+            "archive is signed with ed25519; verify with --ed25519-pub, not --key": "pack",
+            "kind=wasm needs wasm = <module>.wasm and/or aot/ aot_x86_64 = <module>.aot": "bad-wasm",
+        }
+        for message, expected in cases.items():
+            proc = self.run_tool("explain", message, "--json")
+            self.assertEqual(proc.returncode, 0, (message, proc.stderr))
+            ids = [m["id"] for m in json.loads(proc.stdout)["matches"]]
+            self.assertIn(expected, ids, (message, ids))
+
+        proc = self.run_tool("explain", "--list", "--json")
+        self.assertEqual(proc.returncode, 0)
+        topics = json.loads(proc.stdout)["topics"]
+        self.assertGreaterEqual(len(topics), 15)
+        ids = {t["id"] for t in topics}
+        for required in ("bad-game", "bad-api", "bad-version", "bad-id", "bad-lua", "bad-wasm", "deps", "locale", "content", "runtime-init", "pack", "audit-risk"):
+            self.assertIn(required, ids)
+
+        proc = self.run_tool("explain")
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("bad-game", proc.stdout)
+
+        proc = self.run_tool("explain", "totally unknown qwerty")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("no matching topic", proc.stderr)
+
+    def test_explain_check(self) -> None:
+        env = {**self.env, "STUB_CHECK_REAL": "1"}
+        proc = self.run_tool("explain", "--check", str(self.relink / "mods" / "x"), "--relink", str(self.relink), "--json", env=env)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["mode"], "check")
+        self.assertFalse(data["ok"])
+        result = data["results"][0]
+        err_ids = [[t["id"] for t in e["topics"]] for e in result["errors"]]
+        self.assertTrue(any("bad-game" in ids for ids in err_ids), err_ids)
+        self.assertTrue(any("bad-entry" in ids for ids in err_ids), err_ids)
+        warn_ids = [[t["id"] for t in e["topics"]] for e in result["warnings"]]
+        self.assertTrue(any("lua-unknown-api" in ids or "bad-lua" in ids for ids in warn_ids), warn_ids)
+
+        proc = self.run_tool("explain", "--check", str(self.relink / "mods" / "x"), "--relink", str(self.relink), env=env)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("bad-game", proc.stdout)
+        self.assertIn("修复:", proc.stdout)
 
     # ------------------------------------------------------------------ tests: M3 locale tool
 
