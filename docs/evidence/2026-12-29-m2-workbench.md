@@ -125,3 +125,14 @@
 
 - 临时个人镜像 `MEKCCK/rm-tools-ci`：`RM Workbench build` run **`52538781152`**：**ubuntu-latest + windows-latest 均 success**（构建 + `--self-test`：signed pack/install/launch/api）；`RM tools tests` run **`52538781294`**：6/6 jobs success（31 tests）。临时仓库已删除。
 - 本地 Linux：`--self-test`（无 ports 与带 ports 含 `ports_cmd=ok`）通过；`.work/` 清理；`/tmp` 无我方文件。
+
+## M2 后续 6：内置轻量编辑器、深/浅主题（2026-12-29 晚）
+
+- **Files 内置编辑器**：`file_edit`（`std::string` + `ImGui::InputTextMultiline`）可编辑 ≤96KB 文本文件；`Save file` 显式写回、`Reload file` 重读、`[已修改]/[modified]` 标记；切换文件时未保存修改丢弃并写日志；二进制/超限仍只读预览；外部编辑器仍可用。
+- **主题**：`--theme dark|light`、顶栏 `主题` 按钮、`Ctrl+T`；`apply_theme()` 应用深色/浅色配色（`StyleColorsLight` + 自定义强调色）；浅色截图 `docs/evidence/2026-12-29-m2-workbench-light.png`。
+- **快捷键上下文**：`Ctrl+S` 在清单页保存 `mod.ini`，在源码页保存当前文件（`active_tab` 跟踪）；`Ctrl+T` 切主题；F5/Ctrl+Enter/Ctrl+Shift+Enter/Ctrl+Shift+A 保持。
+- 本地验证（Linux）：
+  - `--self-test`（带 ports）：`… pack=signed install=ok launch=ok api_matches=12 ports=6 ports_check=ok ports_render=ok ports_cmd=ok`（rc=0）；
+  - 离屏截图：深色 `2026-12-29-m2-workbench-zh.png`、浅色 `2026-12-29-m2-workbench-light.png` 均正常；
+  - 未在真实桌面交互测试内置编辑器保存/主题按钮（编译+离屏渲染+自检覆盖其余链路）。
+- 未实现：API 一键插入片段、Ports 图形化表单、语法高亮/撤销、M3 内容/参数构建器。

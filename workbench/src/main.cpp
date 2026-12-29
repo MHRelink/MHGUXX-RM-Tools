@@ -108,6 +108,11 @@ struct AppState {
     std::vector<std::string> mod_files;
     std::string selected_file;
     std::string file_preview;
+    std::string file_edit;
+    bool file_editable = false;
+    bool file_modified = false;
+    int active_tab = 0;
+    bool light_theme = false;
     std::string ports_mods;
     std::string ports_hunts_out;
     std::string ports_command;
@@ -358,15 +363,38 @@ void load_file_preview(AppState& state) {
         in.read(buffer, sizeof buffer);
         data.append(buffer, static_cast<size_t>(in.gcount()));
     }
-    if (in) data += "\n... (truncated at 96 KB)";
-    // Avoid dumping obvious binary files into the text view.
+    const bool truncated = static_cast<bool>(in);
+    // Avoid dumping obvious binary files into the text view/editor.
     for (unsigned char c : data) {
         if (c == 0) {
             state.file_preview = "(binary file; open with default app or external editor)";
+            state.file_edit.clear();
+            state.file_editable = false;
+            state.file_modified = false;
             return;
         }
     }
-    state.file_preview = std::move(data);
+    state.file_editable = !truncated;
+    state.file_modified = false;
+    state.file_edit = data;
+    state.file_preview = truncated ? data + "\n... (truncated at 96 KB; read-only)" : data;
+}
+
+void save_file(AppState& state) {
+    if (state.selected < 0 || state.selected_file.empty() || !state.file_editable) {
+        state.status = "no editable file selected";
+        return;
+    }
+    const fs::path path = fs::path(state.mods[state.selected]) / state.selected_file;
+    if (!write_text_file(path, state.file_edit)) {
+        state.status = "file save failed";
+        append_log(state, "[save file] failed: " + path.string());
+        return;
+    }
+    state.file_modified = false;
+    state.file_preview = state.file_edit;
+    state.status = "saved " + state.selected_file;
+    append_log(state, "[save file] " + path.string());
 }
 
 void scan_mod_files(AppState& state) {
@@ -1293,25 +1321,26 @@ void draw_files_tab(AppState& state) {
         ImGui::TextWrapped("%s", tr("Select a mod first.", "请先在左侧选择一个模组。"));
         return;
     }
-    ImGui::SetNextItemWidth(400);
+    ImGui::SetNextItemWidth(380);
     ImGui::InputTextWithHint("##editor-exe", tr("External editor executable (empty = OS default app)", "外部编辑器可执行文件（留空=系统默认程序）"), &state.editor);
     ImGui::SameLine();
     if (ImGui::SmallButton("##pick-editor")) pick_file_target(state, DialogTarget::Editor, state.editor);
     ImGui::SameLine();
-    if (ImGui::Button(tr("Open selected in editor", "用编辑器打开所选文件"))) {
+    if (ImGui::Button(tr("Open in editor", "用编辑器打开"))) {
         if (!state.selected_file.empty()) open_editor(state, fs::path(state.mods[state.selected]) / state.selected_file);
     }
     ImGui::SameLine();
     if (ImGui::Button(tr("Refresh files", "刷新文件"))) scan_mod_files(state);
     ImGui::SameLine();
     if (ImGui::Button(tr("Open folder", "打开目录"))) open_path(state, state.mods[state.selected], "mod folder");
-    ImGui::TextDisabled("%s", tr("read-only preview; edit mod.ini on the Manifest tab; external editor optional (--editor / RM_WORKBENCH_EDITOR)",
-                                 "只读预览；改 mod.ini 用“清单”页；外部编辑器可选（--editor / RM_WORKBENCH_EDITOR）"));
+    ImGui::TextDisabled("%s", tr("built-in editor: edit/save text files (explicit Save only); external editor optional (--editor / RM_WORKBENCH_EDITOR)",
+                                 "内置编辑器：可编辑/保存文本文件（仅点击保存才写文件）；外部编辑器可选（--editor / RM_WORKBENCH_EDITOR）"));
     ImGui::Separator();
     ImGui::BeginChild("files-list", ImVec2(240, 0), true);
     if (state.mod_files.empty()) ImGui::TextDisabled("%s", tr("no source/data files", "未找到源码/数据文件"));
     for (const std::string& file : state.mod_files) {
         if (ImGui::Selectable(file.c_str(), state.selected_file == file)) {
+            if (state.file_modified) append_log(state, "[files] unsaved edits to " + state.selected_file + " discarded");
             state.selected_file = file;
             load_file_preview(state);
         }
@@ -1322,12 +1351,32 @@ void draw_files_tab(AppState& state) {
     if (state.selected_file.empty()) {
         ImGui::TextDisabled("%s", tr("Select a file on the left.", "请在左侧选择文件。"));
     } else {
-        ImGui::TextDisabled("%s", (fs::path(state.mods[state.selected]) / state.selected_file).string().c_str());
+        ImGui::TextDisabled("%s%s", (fs::path(state.mods[state.selected]) / state.selected_file).string().c_str(),
+                            state.file_modified ? tr("  [modified]", "  [已修改]") : "");
+        ImGui::SameLine();
+        if (state.file_editable) {
+            if (ImGui::SmallButton(tr("Save file", "保存文件"))) save_file(state);
+            ImGui::SameLine();
+            if (ImGui::SmallButton(tr("Reload file", "重新读取"))) load_file_preview(state);
+            ImGui::SameLine();
+        }
+        ImGui::TextDisabled("%s", state.file_editable ? tr("editable; Ctrl+S saves this file while this tab is active",
+                                                           "可编辑；本页激活时 Ctrl+S 保存此文件")
+                                                      : tr("read-only/binary or >96KB", "只读/二进制或超过 96KB"));
         ImGui::Separator();
-        ImGui::TextUnformatted(state.file_preview.c_str());
+        if (state.file_editable) {
+            if (ImGui::InputTextMultiline("##file-edit", &state.file_edit,
+                                          ImVec2(-1.0f, std::max(80.0f, ImGui::GetContentRegionAvail().y)), 0)) {
+                state.file_modified = true;
+            }
+        } else {
+            ImGui::TextUnformatted(state.file_preview.c_str());
+        }
     }
     ImGui::EndChild();
 }
+
+
 
 void draw_manifest_tab(AppState& state) {
     if (state.selected < 0) {
@@ -1343,7 +1392,7 @@ void draw_manifest_tab(AppState& state) {
     if (ImGui::Button(tr("Open folder", "打开目录"))) open_path(state, state.mods[state.selected], "mod folder");
     ImGui::SameLine();
     ImGui::TextDisabled("%s", tr("edit mod.ini; Save writes file | F5 reload | Ctrl+S save | Ctrl+Enter check | Ctrl+Shift+Enter inspect | Ctrl+Shift+A audit",
-                                 "编辑 mod.ini；保存才写文件 | F5 重载 | Ctrl+S 保存 | Ctrl+Enter 检查 | Ctrl+Shift+Enter 体检 | Ctrl+Shift+A 审计"));
+                                 "编辑 mod.ini；保存才写文件 | F5 重载 | Ctrl+S 保存（源码页保存当前文件） | Ctrl+T 主题 | Ctrl+Enter 检查 | Ctrl+Shift+Enter 体检 | Ctrl+Shift+A 审计"));
     ImGui::Separator();
     const ImVec2 avail = ImGui::GetContentRegionAvail();
     ImGui::InputTextMultiline("##manifest", &state.manifest_text, ImVec2(-1.0f, std::max(120.0f, avail.y - 8.0f)));
@@ -1637,13 +1686,41 @@ void draw_run_tab(AppState& state) {
     ImGui::EndChild();
 }
 
+void apply_theme(AppState& state) {
+    ImGuiStyle& style = ImGui::GetStyle();
+    if (state.light_theme) {
+        ImGui::StyleColorsLight();
+        style.Colors[ImGuiCol_Header] = ImVec4(0.76f, 0.85f, 0.94f, 1.0f);
+        style.Colors[ImGuiCol_Button] = ImVec4(0.82f, 0.88f, 0.94f, 1.0f);
+        style.Colors[ImGuiCol_ButtonHovered] = ImVec4(0.70f, 0.80f, 0.92f, 1.0f);
+        style.Colors[ImGuiCol_TabSelected] = ImVec4(0.72f, 0.83f, 0.94f, 1.0f);
+    } else {
+        ImGui::StyleColorsDark();
+        style.Colors[ImGuiCol_WindowBg] = ImVec4(0.075f, 0.085f, 0.105f, 1.0f);
+        style.Colors[ImGuiCol_ChildBg] = ImVec4(0.095f, 0.105f, 0.128f, 1.0f);
+        style.Colors[ImGuiCol_Header] = ImVec4(0.18f, 0.31f, 0.42f, 0.85f);
+        style.Colors[ImGuiCol_Button] = ImVec4(0.16f, 0.27f, 0.36f, 0.90f);
+        style.Colors[ImGuiCol_ButtonHovered] = ImVec4(0.22f, 0.38f, 0.50f, 1.0f);
+        style.Colors[ImGuiCol_TabSelected] = ImVec4(0.20f, 0.34f, 0.46f, 1.0f);
+    }
+    style.WindowRounding = 4.0f;
+    style.FrameRounding = 3.0f;
+}
+
 void draw_ui(AppState& state) {
     ImGuiIO& io = ImGui::GetIO();
     if (ImGui::IsKeyPressed(ImGuiKey_F5, false)) {
         scan_mods(state);
         if (!state.bridge.relink.empty()) run_catalog(state, true);
     }
-    if (io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_S, false) && state.selected >= 0) save_manifest(state);
+    if (io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_S, false) && state.selected >= 0) {
+        if (state.active_tab == 4 && !state.selected_file.empty() && state.file_editable) save_file(state);
+        else save_manifest(state);
+    }
+    if (io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_T, false)) {
+        state.light_theme = !state.light_theme;
+        apply_theme(state);
+    }
     if (io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Enter, false) && state.selected >= 0) run_check(state);
     if (io.KeyCtrl && io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Enter, false) && state.selected >= 0) run_inspect(state);
     if (io.KeyCtrl && io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_A, false) && state.selected >= 0) run_audit(state);
@@ -1678,6 +1755,12 @@ void draw_ui(AppState& state) {
         if (ensure_catalog(state)) append_log(state, "[catalog] refreshed");
     }
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Load the RM API catalog from the Relink checkout (rmtool catalog --json)", "从 Relink 检出加载 RM API 目录（rmtool catalog --json）"));
+    ImGui::SameLine();
+    if (ImGui::Button(tr("Theme", "主题"))) {
+        state.light_theme = !state.light_theme;
+        apply_theme(state);
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Toggle dark/light theme (Ctrl+T)", "切换深色/浅色主题（Ctrl+T）"));
     ImGui::EndChild();
 
     const ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -1704,38 +1787,47 @@ void draw_ui(AppState& state) {
     ImGui::BeginChild("detail", ImVec2(0, mid_h), true);
     if (ImGui::BeginTabBar("detail-tabs")) {
         if (ImGui::BeginTabItem(tr("Manifest", "清单"))) {
+            state.active_tab = 0;
             draw_manifest_tab(state);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem(tr("Check", "检查"))) {
+            state.active_tab = 1;
             draw_check_tab(state);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem(tr("Audit", "审计"))) {
+            state.active_tab = 2;
             draw_audit_tab(state);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem(tr("Inspect", "体检"))) {
+            state.active_tab = 3;
             draw_inspect_tab(state);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem(tr("Files", "源码"))) {
+            state.active_tab = 4;
             draw_files_tab(state);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem(tr("Pack", "打包"))) {
+            state.active_tab = 5;
             draw_pack_tab(state);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem(tr("API Catalog", "API 目录"))) {
+            state.active_tab = 6;
             draw_catalog_items(state);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem(tr("Ports", "移植工具"))) {
+            state.active_tab = 7;
             draw_ports_tab(state);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem(tr("Run", "运行"))) {
+            state.active_tab = 8;
             draw_run_tab(state);
             ImGui::EndTabItem();
         }
@@ -1774,6 +1866,7 @@ void print_usage() {
         "  --relink-exe PATH    Relink executable for the Run tab (default: <relink>/build/mhguxx-relink[.exe])\n"
         "  --game-dir PATH      game root containing data/ and runtime_mods/ (default: exe directory)\n"
         "  --editor PATH        external editor executable for Files tab (or RM_WORKBENCH_EDITOR; empty = OS default app)\n"
+        "  --theme dark|light   UI theme (default dark; Ctrl+T toggles)\n"
         "  --cjk-font PATH      TTF/OTF font for CJK glyphs (default: auto-detect Noto CJK / MS YaHei)\n"
         "  --no-cjk-font        keep the default ASCII font (English UI labels)\n"
         "  --self-test          headless check of catalog + inspect + check (no window; for CI)\n"
@@ -1836,6 +1929,15 @@ int main(int argc, char** argv) {
             if (!next(state.game_dir)) return 2;
         } else if (arg == "--editor") {
             if (!next(state.editor)) return 2;
+        } else if (arg == "--theme") {
+            std::string value;
+            if (!next(value)) return 2;
+            if (value == "light") state.light_theme = true;
+            else if (value == "dark") state.light_theme = false;
+            else {
+                std::fprintf(stderr, "rmworkbench: --theme must be dark or light\n");
+                return 2;
+            }
         } else if (arg == "--frames") {
             std::string value;
             if (!next(value)) return 2;
@@ -1877,16 +1979,7 @@ int main(int argc, char** argv) {
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     io.IniFilename = nullptr;  // never write imgui.ini into the workspace / temp dir
-    ImGui::StyleColorsDark();
-    ImGuiStyle& style = ImGui::GetStyle();
-    style.WindowRounding = 4.0f;
-    style.FrameRounding = 3.0f;
-    style.Colors[ImGuiCol_WindowBg] = ImVec4(0.075f, 0.085f, 0.105f, 1.0f);
-    style.Colors[ImGuiCol_ChildBg] = ImVec4(0.095f, 0.105f, 0.128f, 1.0f);
-    style.Colors[ImGuiCol_Header] = ImVec4(0.18f, 0.31f, 0.42f, 0.85f);
-    style.Colors[ImGuiCol_Button] = ImVec4(0.16f, 0.27f, 0.36f, 0.90f);
-    style.Colors[ImGuiCol_ButtonHovered] = ImVec4(0.22f, 0.38f, 0.50f, 1.0f);
-    style.Colors[ImGuiCol_TabSelected] = ImVec4(0.20f, 0.34f, 0.46f, 1.0f);
+    apply_theme(state);
     {
         std::string font_path = state.cjk_font;
         std::error_code ec;

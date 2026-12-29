@@ -9,7 +9,7 @@
 - **Check 标签页**：运行 `rmtool check --json`，按目标显示 errors/warnings 与原始 `rmod_check` 输出。
 - **Audit 标签页**：运行 `rmtool audit --json`，显示风险等级（high/medium/low）、errors/warnings、按严重度/类别分组的命中位置（`file:line`）与文件列表；只读、不阻止加载。
 - **Inspect 标签页**：运行 `rmtool inspect --json`，显示 Lua 入口、WASM imports/exports（含未知导入）、Native 格式/符号检查、AOT 提示与错误/警告。
-- **源码（Files）标签页**：列出 mod 目录内 `.lua/.ini/.json/.md/.c/.h/.rs/.toml/.txt` 等文件（深度≤2；跳过 target/build/data 等），只读预览（≤96KB）；可选外部编辑器（`--editor` / `RM_WORKBENCH_EDITOR`，留空则用系统默认程序打开）；`Refresh files` / `Open folder`。
+- **源码（Files）标签页**：列出 mod 目录内 `.lua/.ini/.json/.md/.c/.h/.rs/.toml/.txt` 等文件（深度≤2；跳过 target/build/data 等）；**内置轻量编辑器**：文本文件（≤96KB）可直接编辑（`InputTextMultiline`），`Save file` 显式保存、`Reload file` 重读、`[已修改]` 标记；二进制/超限只读预览。可选外部编辑器（`--editor` / `RM_WORKBENCH_EDITOR`，留空则系统默认程序打开）；`Refresh files` / `Open folder`。切换文件时未保存修改会丢弃并记日志。
 - **Pack 标签页**：设置输出 `.rmod` 路径（默认 `rmtool-out/<mod-id>.rmod`）；**Pack** 调 `rmtool pack pack ... -o ... [--ed25519-key KEY]`，**Verify** 调 `pack verify ... [--ed25519-pub PUB]`；可选 **Keygen (ed25519)**（`rmtool pack keygen --out DIR`，自动填入 `ed25519.key`/`ed25519.pub`，并提示备份私钥）；显示输出/退出码。未设私钥时为未签名归档；仅点击 Pack/Keygen 才写文件。**ed25519 keygen/签名依赖上游 `rmod_pack.py` 所需的 Python `cryptography` 包**（`python -m pip install cryptography`；缺失时日志给提示，未签名打包不受影响）。
 - **API Catalog 标签页**：搜索/过滤 `rmtool catalog`（hooks/events/exports/wasm_imports/lua_api/manifest/content_fields）；选择条目后可 **Copy**（Ctrl+点击也可复制）或 **Search docs**（`rmtool api --json` 在 Relink 文档/SDK/示例中定位说明，显示 `file:line text`）。
 - **Ports 标签页**：填写 `MHGUXX-Monster-Ports` 检出路径并 **Load ports**（`rmtool ports list --json`），以表格只读显示 registry 模块；支持 **Check registry**（`ports check [--mods DIR]`）、**Render hunts.tsv**（`ports render --out FILE`）以及 **自定义 ports 命令**（`Run command`，按 shell 风格引号拆分后原样透传：`build pink-rathian --root … --sdk … --cc … --ndk … --out …`、`menu …`、`map-port …`、`run <tool> …`；相对路径相对 Monster-Ports 根目录；首 token 仅允许 `info/list/check/render/reserve/build/menu/map-port/run`）。输出显示在页内。
@@ -20,8 +20,9 @@
   - Manifest/Ports/Run 页提供 **Open folder / Open mod folder**（`SDL_OpenURL file://…`，系统文件管理器/默认程序）。
 - **文件夹选择**：Relink / Workspace / Ports / Game root 路径旁 `...` 调 SDL3 原生目录选择；Relink exe 用原生文件选择（取消/不可用不影响已有路径）。
 - **中文 UI**：自动探测系统 CJK 字体（Linux Noto CJK/WQY；Windows 微软雅黑/黑体/宋体/等线；macOS PingFang/STHeiti）并切换中文界面；无 CJK 字体时回落英文UI。可用 `--cjk-font PATH` 指定字体，`--no-cjk-font` 强制英文/默认字体。
+- **主题**：默认深色；`--theme dark|light` 或顶栏 `主题` 按钮 / `Ctrl+T` 切换深/浅色（浅色截图见 `docs/evidence/2026-12-29-m2-workbench-light.png`）。
 - **日志条**：显示命令结果/错误；`Reload` 重新扫描 Workspace 并刷新 catalog。
-- **键盘快捷键**：`F5` 重载 Workspace + Catalog；`Ctrl+S` 保存 `mod.ini`；`Ctrl+Enter` 运行 Check；`Ctrl+Shift+Enter` 运行 Inspect；`Ctrl+Shift+A` 运行 Audit（需选中 mod；输入框聚焦时也能触发，注意编辑时 Ctrl+S 会保存）。
+- **键盘快捷键**：`F5` 重载 Workspace + Catalog；`Ctrl+S` 保存（清单页保存 `mod.ini`，源码页保存当前文件）；`Ctrl+T` 切换深/浅主题；`Ctrl+Enter` Check；`Ctrl+Shift+Enter` Inspect；`Ctrl+Shift+A` Audit（需选中 mod；输入框聚焦时也能触发）。
 - **`--self-test`**：无窗口自检（catalog + inspect + check + audit + api 检索 + keygen + **signed pack/verify**（需要 `cryptography`）+ install 到假游戏根 + detached launch/日志捕获；传 `--ports` 时另测 ports list + check + render hunts.tsv + 自定义 ports 命令 `list`；临时文件全部在 `.work/workbench-selftest/` 后清理，不写 `/tmp`），供 CI/无桌面环境使用。
 - **`--screenshot PATH`**：保存首个可用帧 BMP（隐含 `--frames 3`；用于文档/回归截图；不写 `/tmp`）。
 
@@ -61,7 +62,7 @@ ImGui 1.92.8（核心 + SDL3 + SDLRenderer3 后端 + `imgui_stdlib`）与 nlohma
 
 ## 已知限制（M2 首版）
 
-- 尚未实现：内置代码编辑器（仅只读预览 + 外部编辑器/系统默认程序）、API 一键插入代码片段（目前是文档检索/复制）、Ports 图形化表单（目前通用命令输入框 + check/render）、自绘内容批次编辑器、主题切换（当前深色主题；快捷键已加）。
+- 尚未实现：API 一键插入代码片段（目前是文档检索/复制）、Ports 图形化表单（目前通用命令输入框 + check/render）、自绘内容批次编辑器、多行撤销/语法高亮（内置编辑器为基础文本编辑）、M3 内容/参数构建器。
 - Relink 启动不做存档/配置修改；若游戏或 exe 缺失只报错不自动下载；日志只在 `.work/workbench-logs/` 下生成。
 - 中文 UI 依赖系统 CJK 字体；无字体时自动回落英文（不会出现缺字方块）。
 - Linux 端已本地构建 + `--self-test`（含 audit/pack）+ 离屏/真实显示 GUI 冒烟 + 中文 UI 截图；Windows 端通过 CI（FetchContent SDL3 + MinGW-w64）构建 + `--self-test` 验证，未在真实 Windows 桌面交互测试。
