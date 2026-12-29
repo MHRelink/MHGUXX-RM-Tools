@@ -2,7 +2,7 @@
 //
 // The workbench never duplicates SDK/catalog rules: it invokes `python -m rmtool`
 // with `--json` and parses the result.  Commands are captured through a pipe
-// (popen/_popen); no temporary files or /tmp are used.
+// (popen on POSIX, CreateProcessW on Windows); no temporary files are used.
 #pragma once
 
 #include <string>
@@ -11,6 +11,9 @@
 #include <nlohmann/json.hpp>
 
 namespace rmwb {
+
+// Read an environment setting as UTF-8, including on Windows.
+std::string env_value(const char* name);
 
 struct BridgeOptions {
     std::string python;       // python executable (empty: auto)
@@ -26,7 +29,7 @@ std::string default_rmtool_root();
 std::string default_python();
 
 // Run `rmtool <args>` and capture merged output + exit code.
-// Returns false only when the process could not be started.
+// Returns false on process or pipe failure, true for any captured exit code.
 bool run_rmtool(const BridgeOptions& opt, const std::vector<std::string>& args,
                 std::string& output, int& exit_code, std::string& error);
 

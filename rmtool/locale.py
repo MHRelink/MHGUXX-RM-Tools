@@ -15,7 +15,11 @@ Commands:
 
 from __future__ import annotations
 
+import os
 import re
+import stat
+import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
 #: Language codes accepted by upstream rmod_check.py (LANGS).
@@ -67,11 +71,11 @@ def parse_locale(text: str) -> dict:
             dupes.append(f"{key} (line {lineno}, previously line {key_lines[key]})")
         keys[key] = value
         key_lines[key] = lineno
-    return {"keys": keys, "sections": sections, "duplicates": dupes, "errors": errors}
+    return {"lines": key_lines, "last_section": cur, "keys": keys, "sections": sections, "duplicates": dupes, "errors": errors}
 
 
 def _parse_langs(value: str | None) -> list[str] | None:
-    if value is None or not value.strip():
+    if value is None:
         return None
     langs: list[str] = []
     for item in value.split(","):
@@ -82,7 +86,9 @@ def _parse_langs(value: str | None) -> list[str] | None:
             raise LocaleError(f"unknown language '{lang}' (allowed: {', '.join(LANGS)})")
         if lang not in langs:
             langs.append(lang)
-    return langs or None
+    if not langs:
+        raise LocaleError("expected at least one language code")
+    return langs
 
 
 def _locale_files(mod_dir: Path) -> tuple[list[str], list[str]]:
@@ -104,32 +110,11 @@ def _locale_files(mod_dir: Path) -> tuple[list[str], list[str]]:
 
 def _read_file(path: Path) -> str:
     try:
-        return path.read_text(encoding="utf-8")
+        return path.read_bytes().decode("utf-8")
     except UnicodeDecodeError as exc:
         raise LocaleError(f"{path}: not valid UTF-8") from exc
     except OSError as exc:
         raise LocaleError(f"cannot read {path}: {exc}") from exc
-
-
-def _key_order(text: str) -> list[str]:
-    """Keys of the default/mod section in file order (ignores other sections)."""
-    order: list[str] = []
-    seen: set[str] = set()
-    cur = "mod"
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or line.startswith(";"):
-            continue
-        if line.startswith("["):
-            cur = line[1:-1].strip() if line.endswith("]") and len(line) >= 3 else ""
-            continue
-        if cur != "mod" or "=" not in line:
-            continue
-        key = line.split("=", 1)[0].strip()
-        if key and key not in seen:
-            seen.add(key)
-            order.append(key)
-    return order
 
 
 def report(mod_dir: str | Path, *, ref: str = "en", langs: str | None = None) -> tuple[dict, int]:
@@ -150,7 +135,7 @@ def report(mod_dir: str | Path, *, ref: str = "en", langs: str | None = None) ->
     else:
         ref_text = _read_file(mod / "locales" / f"{ref}.ini")
         ref_parsed = parse_locale(ref_text)
-        ref_keys = _key_order(ref_text)
+        ref_keys = list(ref_parsed["keys"])
         for err in ref_parsed["errors"]:
             errors.append(f"locales/{ref}.ini: {err}")
         for dup in ref_parsed["duplicates"]:
@@ -165,10 +150,9 @@ def report(mod_dir: str | Path, *, ref: str = "en", langs: str | None = None) ->
     files: dict[str, dict] = {}
     all_clean = not errors
     for lang in present:
-        text = _read_file(mod / "locales" / f"{lang}.ini")
-        parsed = parse_locale(text)
+        parsed = ref_parsed if lang == ref else parse_locale(_read_file(mod / "locales" / f"{lang}.ini"))
         keys = parsed["keys"]
-        order = _key_order(text)
+        order = list(keys)
         missing = [k for k in ref_keys if k not in keys]
         extra = [k for k in order if k not in ref_keys]
         empty = [k for k in order if keys[k] == ""]
@@ -181,8 +165,8 @@ def report(mod_dir: str | Path, *, ref: str = "en", langs: str | None = None) ->
                 errors.append(f"locales/{lang}.ini: duplicate key {dup}")
             if missing:
                 errors.append(f"locales/{lang}.ini: missing {len(missing)} key(s): {', '.join(missing)}")
-            if empty:
-                errors.append(f"locales/{lang}.ini: empty value for {len(empty)} key(s): {', '.join(empty)}")
+        if empty:
+            errors.append(f"locales/{lang}.ini: empty value for {len(empty)} key(s): {', '.join(empty)}")
         if ignored_sections:
             warnings.append(
                 f"locales/{lang}.ini: section(s) {', '.join('[' + s + ']' for s in ignored_sections)} are ignored by rmod_check locale checks"
@@ -217,6 +201,84 @@ def report(mod_dir: str | Path, *, ref: str = "en", langs: str | None = None) ->
     return data, (0 if all_clean else 1)
 
 
+def _check_path(path: Path) -> None:
+    # A Windows junction is a reparse point, but is_symlink() may be false.
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise LocaleError(f"refusing linked locale path: {path}")
+
+
+def _apply(pending: dict[Path, tuple[str | None, str]]) -> None:
+    """Stage every file first. Recheck previews before replacing and undo on I/O failure."""
+    recovery: set[Path] = set()
+
+    def discard(tmp: Path) -> None:
+        if tmp not in recovery:
+            tmp.unlink(missing_ok=True)
+
+    with ExitStack() as cleanup:
+        def stage(path: Path, text: str) -> Path:
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+                tmp = Path(f.name)
+                cleanup.callback(discard, tmp)
+                f.write(text.encode("utf-8"))
+            if path.exists():
+                mode = stat.S_IMODE(path.stat().st_mode)
+                if not mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH):
+                    raise LocaleError(f"read-only locale: {path}")
+                tmp.chmod(mode)
+            return tmp
+
+        staged = {p: (stage(p, new), stage(p, old) if old is not None else None)
+                  for p, (old, new) in pending.items()}
+        done: list[Path] = []
+        try:
+            for path, (tmp, backup) in staged.items():
+                _check_path(path.parent.parent)
+                _check_path(path.parent)
+                _check_path(path)
+                if backup is None:
+                    # Windows rename cannot replace a newly appeared destination.
+                    if os.name == "nt":
+                        tmp.rename(path)
+                    else:
+                        os.link(tmp, path)
+                else:
+                    if _read_file(path) != pending[path][0]:
+                        raise LocaleError(f"file changed during fill: {path}")
+                    tmp.replace(path)
+                done.append(path)
+        except (OSError, LocaleError) as exc:
+            failed: list[str] = []
+            for path in reversed(done):
+                try:
+                    _check_path(path.parent.parent)
+                    _check_path(path.parent)
+                    _check_path(path)
+                    if _read_file(path) != pending[path][1]:
+                        raise LocaleError("file changed")
+                    backup = staged[path][1]
+                    if backup is None:
+                        path.unlink()
+                    else:
+                        backup.replace(path)
+                except (OSError, LocaleError):
+                    # Preserve the original separately when another process has
+                    # changed the target and automatic restoration is unsafe.
+                    backup = staged[path][1]
+                    if backup is not None:
+                        recovery.add(backup)
+                        failed.append(f"{path} (original saved in {backup})")
+                    else:
+                        failed.append(str(path))
+            if failed:
+                raise LocaleError(f"{exc} (could not roll back: {', '.join(failed)})") from exc
+            raise
+
+
 def fill(
     mod_dir: str | Path,
     *,
@@ -224,12 +286,16 @@ def fill(
     to: str | None = None,
     write: bool = False,
     create: bool = False,
+    replace_empty: bool = False,
 ) -> tuple[dict, int]:
     """Append missing keys from ``ref`` to target locales; dry-run unless write."""
     mod = Path(mod_dir)
     if ref not in LANGS:
         raise LocaleError(f"unknown reference language '{ref}' (allowed: {', '.join(LANGS)})")
     targets = _parse_langs(to)
+    _check_path(mod)
+    _check_path(mod / "locales")
+    _check_path(mod / "locales" / f"{ref}.ini")
     present, unknown = _locale_files(mod)
     if unknown:
         raise LocaleError("unknown language file(s): " + ", ".join(unknown))
@@ -241,53 +307,63 @@ def fill(
         raise LocaleError(f"locales/{ref}.ini: " + "; ".join(ref_parsed["errors"]))
     if ref_parsed["duplicates"]:
         raise LocaleError(f"locales/{ref}.ini: duplicate key {ref_parsed['duplicates'][0]}")
-    ref_keys = _key_order(ref_text)
+    ref_keys = list(ref_parsed["keys"])
     ref_values = ref_parsed["keys"]
     if targets is None:
         targets = [lang for lang in present if lang != ref]
     elif ref in targets:
         targets = [lang for lang in targets if lang != ref]
 
+    if any(not v for v in ref_values.values()):
+        raise LocaleError(f"locales/{ref}.ini: empty reference value(s)")
+    pending: dict[Path, tuple[str | None, str]] = {}
     changes: dict[str, dict] = {}
+    values: dict[str, str] = {}
     for lang in targets:
         target_path = mod / "locales" / f"{lang}.ini"
+        _check_path(target_path)
         exists = target_path.is_file()
+        if not exists and target_path.exists():
+            raise LocaleError(f"not a regular locale file: {target_path}")
+        change = {"status": "clean", "added": [], "replaced": [], "created": False}
+        changes[lang] = change
         if not exists and not create:
-            changes[lang] = {"status": "skipped-missing", "added": [], "created": False}
+            change["status"] = "skipped-missing"
             continue
-        if exists:
-            text = _read_file(target_path)
-            parsed = parse_locale(text)
-            if parsed["errors"]:
-                raise LocaleError(f"locales/{lang}.ini: " + "; ".join(parsed["errors"]))
-            existing = set(parsed["keys"])
-        else:
-            text = ""
-            existing = set()
-        missing = [k for k in ref_keys if k not in existing]
-        if not missing:
-            changes[lang] = {"status": "clean", "added": [], "created": False}
+        text = _read_file(target_path) if exists else ""
+        parsed = parse_locale(text)
+        if parsed["errors"]:
+            raise LocaleError(f"locales/{lang}.ini: " + "; ".join(parsed["errors"]))
+        if parsed["duplicates"]:
+            raise LocaleError(f"locales/{lang}.ini: duplicate key {parsed['duplicates'][0]}")
+        missing = [k for k in ref_keys if k not in parsed["keys"]]
+        replaced = [k for k in ref_keys if replace_empty and parsed["keys"].get(k) == ""]
+        if not missing and not replaced:
             continue
-        lines: list[str] = []
-        if text and not text.endswith("\n"):
-            text += "\n"
+        eol = re.search(r"\r\n|\n|\r", text)
+        newline = eol.group() if eol else "\n"
+        lines = text.splitlines(keepends=True)
+        for key in replaced:
+            i = parsed["lines"][key] - 1
+            line = lines[i].rstrip("\r\n")
+            lines[i] = line + ("" if line.endswith((" ", "\t")) else " ") + ref_values[key] + lines[i][len(line):]
         if missing:
-            if not text.strip() or not exists:
-                lines.append(f"# TODO translate: filled from {ref}.ini by `rmtool locale fill`")
-            else:
-                lines.append("")
-                lines.append(f"# TODO translate: filled from {ref}.ini by `rmtool locale fill`")
-        for key in missing:
-            lines.append(f"{key} = {ref_values[key]}")
-        new_text = text + "\n".join(lines) + "\n"
-        if write:
-            target_path.write_text(new_text, encoding="utf-8", newline="\n")
-            status = "created" if not exists else "updated"
-        else:
-            status = "would-create" if not exists else "would-update"
-        changes[lang] = {"status": status, "added": missing, "created": not exists}
+            if text and not text.endswith(("\r", "\n")):
+                lines.append(newline)
+            if parsed["last_section"] != "mod":
+                lines.append("[mod]" + newline)
+            lines.append(f"# TODO translate: filled from {ref}.ini by `rmtool locale fill`" + newline)
+            lines.extend(f"{key} = {ref_values[key]}{newline}" for key in missing)
+        values.update({key: ref_values[key] for key in missing + replaced})
+        pending[target_path] = (text if exists else None, "".join(lines))
+        status = ("updated" if exists else "created") if write else ("would-update" if exists else "would-create")
+        change.update(status=status, added=missing, replaced=replaced, created=not exists)
 
-    planned = any(change["added"] for change in changes.values())
+    if write and pending:
+        try:
+            _apply(pending)
+        except OSError as exc:
+            raise LocaleError(f"cannot write locales: {exc}") from exc
     data = {
         "tool": "rmtool",
         "command": "locale fill",
@@ -297,7 +373,9 @@ def fill(
         "write": write,
         "create": create,
         "changes": changes,
-        "changed": write and planned,
+        "values": values,
+        "replace_empty": replace_empty,
+        "changed": write and bool(pending),
         "ok": True,
     }
     return data, 0

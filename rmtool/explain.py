@@ -297,3 +297,40 @@ def explain_messages(messages: list[str], *, limit: int = 3) -> list[dict]:
             ],
         })
     return out
+
+
+# Short English copy for builds without CJK fonts. Keep the detailed Chinese
+# explanation in TOPICS, which also drives the standalone explain command.
+_FIX_EN = {
+    "bad-game": "Set game = 1.4.0 in [mod] and use the matching game update.",
+    "bad-api": "Set api = 1. The native ABI has a separate version.",
+    "bad-version": "Use a three-part version such as 1.0.0, optionally with a prerelease suffix.",
+    "bad-id": "Use the same valid ID for the directory name and [mod] id, e.g. my-mod.",
+    "bad-kind": "Choose lua, native or wasm and supply the matching entry field.",
+    "bad-section": "Check section names against mod.ini.example in the SDK.",
+    "bad-manifest": "Check required fields and entry filenames against mod.ini.example.",
+    "bad-entry": "Check the entry filename, case and file format in the mod root.",
+    "bad-wasm": "Check imports, exports and AOT compatibility with rmtool inspect. Keep a WASM fallback.",
+    "bad-native": "Check native platform keys, library names, architecture and ABI with rmtool inspect.",
+    "bad-lua": "Check event names, setting IDs and allowed values against the SDK catalog.",
+    "lua-unknown-api": "Look up the symbol with rmtool api and check your host version.",
+    "locale": "Run locale report to find missing, duplicate and empty translation keys.",
+    "deps": "Check enabled siblings, version ranges and cycles in the Load plan tab.",
+    "content": "Check registration keys, native IDs and field limits against the SDK.",
+    "runtime-init": "Review the first [rm] error in log.txt and the F1 Runtime Mods page.",
+    "pack": "Check signing dependencies and key selection in the Pack tab.",
+    "audit-risk": "Review the reported files and lines in the Audit tab before trusting the mod.",
+    "not-found": "Choose the directory containing mod.ini and a Relink checkout with sdk/runtime-mod.",
+}
+
+
+def check_hints(messages: list[str]) -> list[dict[str, str]]:
+    """One strong match per diagnostic, with repeated advice collapsed per target."""
+    hints: dict[str, dict[str, str]] = {}
+    for message in messages:
+        matches = explain(message)
+        if matches and matches[0]["score"] >= 60:
+            topic = matches[0]
+            key = topic["id"]
+            hints.setdefault(key, {"id": key, "message": message, "fix": topic["fix"], "fix_en": _FIX_EN[key]})
+    return list(hints.values())

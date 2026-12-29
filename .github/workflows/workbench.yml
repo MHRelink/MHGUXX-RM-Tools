@@ -51,4 +51,6 @@ jobs:
             BIN=build-workbench/rmworkbench
             ROOT="$PWD"
           fi
+          "$BIN" --self-test-install
+          "$BIN" --self-test-authoring --relink "$ROOT/relink" --workspace "$ROOT/relink/sdk/runtime-mod/examples"
           "$BIN" --self-test --relink "$ROOT/relink" --workspace "$ROOT/relink/sdk/runtime-mod/examples"

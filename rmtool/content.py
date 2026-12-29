@@ -42,7 +42,7 @@ weapon ``kire_level <= 12``, ``kire_type < 164`` without an exact sharpness
 table, weapon rarity ``1..11``, armor level ``defense <= 255`` and
 non-decreasing, at most 21 armor levels).  ``rmod_check.py`` only validates the
 manifest/Lua statically, so those native limits are documented in the generated
-README instead of being rejected here.
+README for single-entry builds. JSON batches enforce them before staging any files.
 
 This is intentionally a bounded slice: item / armor / weapon declarations with
 safe, documented fields.  Complex content (styles, controllers, quests, maps,
@@ -52,17 +52,20 @@ builders; see ``docs/ROADMAP.md``.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from .relink import RelinkRepo
 
 TYPES = ("item", "armor", "weapon")
 
-#: Lua ``kind`` aliases accepted by mhgu.weapon (see sdk/runtime-mod/lib/mhgu.lua).
+#: CLI shorthand. lib/mhgu.lua accepts only seven strings, the rest use kind = class + 7.
 WEAPON_KINDS = ("gs", "ls", "sns", "db", "hammer", "hh", "lance", "gl", "sa", "cb", "ig", "lbg", "hbg", "bow")
+_NUMERIC_KINDS = {"sns": 8, "hammer": 9, "lance": 10, "sa": 15, "db": 18, "hh": 19, "ig": 20}
 
 #: Locale keys accepted in localized ``name`` / ``description`` tables.
 #: Order is canonical for emitted Lua tables and CLI error messages.
@@ -73,6 +76,9 @@ DEFAULT_ARMOR_DEFENSE = 12
 
 _REQUIRED_LIBS = ("mhgu.lua", "content.lua", "registry.lua")
 _ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
+_RESERVED_NAME = re.compile(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", re.IGNORECASE)
+# lib/registry.lua Registry.split_id uses lowercase ASCII namespaced IDs.
+_KEY_RE = re.compile(r"[a-z0-9_][a-z0-9_.-]*:[a-z0-9_][a-z0-9_./-]*")
 
 #: Ranges accepted by upstream mhgu.lua weapon-level validation and by this
 #: builder.  ``attack``/``defense`` ranges are stricter than mhgu.lua's raw
@@ -90,6 +96,29 @@ _ARMOR_DEFENSE_RANGE = (0, 9999)
 
 class ContentError(RuntimeError):
     """Invalid builder parameters or missing SDK helpers."""
+
+
+def validate_mod_id(mod_id: str) -> None:
+    """Require a single, portable directory name even when running on Linux."""
+    if not _ID_RE.fullmatch(mod_id):
+        raise ContentError("mod id must match [A-Za-z0-9._-]{1,48}: " + mod_id)
+    if mod_id.endswith(".") or _RESERVED_NAME.fullmatch(mod_id):
+        raise ContentError("unsafe mod id for a cross-platform directory: " + mod_id)
+
+
+@dataclass(frozen=True)
+class Declaration:
+    ctype: str
+    native_id: int
+    key: str
+    lua: str
+    name: tuple[str, dict[str, str]]
+    description: tuple[str, dict[str, str]]
+    level_summary: str | None
+    level_note: str | None
+    part: int | None = None
+    # Shared series fields in runtime/gu/src/equipment/manifest.rs::merge_into.
+    armor_series: tuple[int, int, tuple[int, ...], bool] | None = None
 
 
 def lua_string(value: str) -> str:
@@ -329,9 +358,9 @@ def _weapon_levels(
 
 
 def _content_key(mod_id: str, ctype: str, value: str | None) -> str:
-    key = (value or f"{mod_id}:{ctype}").strip()
-    if not key or any(ch in key for ch in ('"', "\\", "\n", "\r")):
-        raise ContentError("--content-key must be non-empty without quotes/backslashes/newlines")
+    key = value.strip() if value is not None else f"{mod_id.lower()}:{ctype}"
+    if len(key) > 96 or not _KEY_RE.fullmatch(key):
+        raise ContentError("--content-key must be non-empty and use lowercase namespace:path (up to 96 bytes, see lib/registry.lua)")
     return key
 
 
@@ -412,8 +441,9 @@ def _weapon_lua(
     levels: list[dict[str, int]],
 ) -> str:
     lines = [f"mhgu.weapon({lua_string(key)}, {{", *_text_field_lines(name, description)]
+    kind = str(_NUMERIC_KINDS[weapon_kind]) if weapon_kind in _NUMERIC_KINDS else lua_string(weapon_kind)
     lines += [
-        f"    kind = {lua_string(weapon_kind)}, data_id = {data_id}, native = true,",
+        f"    kind = {kind}, data_id = {data_id}, native = true,",
         f"    price = {price}, model_id = {model_id}, rarity = {rarity},",
     ]
     if len(levels) == 1:
@@ -485,6 +515,238 @@ def _build_readme(
         + "\n".join(notes)
         + "\n"
     )
+
+
+def declaration(
+    mod_id: str,
+    *,
+    ctype: str,
+    native_id: int,
+    name: str | None = None,
+    description: str | None = "",
+    name_locales: dict[str, str] | None = None,
+    description_locales: dict[str, str] | None = None,
+    content_key: str | None = None,
+    icon_type: int = 20,
+    rarity: int = 1,
+    sell_price: int = 1,
+    max_carry: int = 10,
+    part: int = 0,
+    model_id: int = 1,
+    price: int = 180,
+    defense: int | Sequence[int] | None = None,
+    defenses: int | Sequence[int] | None = None,
+    shop: bool = True,
+    weapon_kind: str = "gs",
+    attack: int = 82,
+    kire_type: int = 1,
+    attacks: int | Sequence[int] | None = None,
+    kire_types: int | Sequence[int] | None = None,
+    kire_levels: int | Sequence[int] | None = None,
+    slots: int | Sequence[int] | None = None,
+    affinities: int | Sequence[int] | None = None,
+    native_limits: bool = True,
+) -> Declaration:
+    """Render a validated registration. Batches also enforce GU backend limits."""
+    if ctype not in TYPES:
+        raise ContentError("--type must be one of: " + ", ".join(TYPES))
+    name_info = _prepare_name(name, name_locales)
+    description_info = _prepare_description(description, description_locales)
+    key = _content_key(mod_id, ctype, content_key)
+    part_v = None
+    armor_series = None
+    level_summary: str | None = None
+    level_note: str | None = None
+
+    if ctype == "item":
+        native_id_v = _require_int("id", native_id, 2991, 65534)
+        icon_type_v = _require_int("icon-type", icon_type, 0, 255)
+        rarity_v = _require_int("rarity", rarity, 0, 20)
+        sell_v = _require_int("sell-price", sell_price, 0, 999999)
+        carry_v = _require_int("max-carry", max_carry, 1, 99)
+        body = _item_lua(
+            key,
+            name=name_info,
+            description=description_info,
+            native_id=native_id_v,
+            icon_type=icon_type_v,
+            rarity=rarity_v,
+            sell_price=sell_v,
+            max_carry=carry_v,
+        )
+    elif ctype == "armor":
+        native_id_v = _require_int("id", native_id, 1287, 65535)
+        part_v = _require_int("part", part, 0, 4)
+        model_v = _require_int("model-id", model_id, 0, 65535)
+        price_v = _require_int("price", price, 0, 999999)
+        defense_levels = _armor_defense_levels(defense=defense, defenses=defenses)
+        if native_limits:
+            if len(defense_levels) > 21:
+                raise ContentError("armor supports at most 21 levels")
+            for value in defense_levels:
+                _require_int("defense", value, 0, 255)
+            if any(a > b for a, b in zip(defense_levels, defense_levels[1:])):
+                raise ContentError("armor defense must be non-decreasing")
+        armor_series = (model_v, price_v, tuple(defense_levels), shop)
+        body = _armor_lua(
+            key,
+            name=name_info,
+            description=description_info,
+            native_id=native_id_v,
+            part=part_v,
+            model_id=model_v,
+            price=price_v,
+            defenses=defense_levels,
+            shop=shop,
+        )
+        level_summary = (
+            f"- Armor levels: {len(defense_levels)} declared; defense values: "
+            + ", ".join(str(value) for value in defense_levels)
+            + "."
+        )
+        level_note = (
+            "- Armor `levels` are emitted as `{ defense = N }` rows, matching upstream `mhgu.equipment` native armor rows.\n"
+            "  Upstream GU native limits (enforced at registration, not by `rmod_check`): 1..21 levels, non-decreasing\n"
+            "  `defense`, and `defense <= 255` (u8); the builder validates `defense` 0..9999 per mhgu metadata."
+        )
+    else:
+        if weapon_kind not in WEAPON_KINDS:
+            raise ContentError("--kind must be one of: " + ", ".join(WEAPON_KINDS))
+        native_id_v = _require_int("id", native_id, 256, 65535)
+        model_v = _require_int("model-id", model_id, 0, 65535)
+        price_v = _require_int("price", price, 0, 999999)
+        rarity_v = _require_int("rarity", rarity, 0, 20)
+        weapon_levels = _weapon_levels(
+            attack=attack,
+            kire_type=kire_type,
+            attacks=attacks,
+            kire_types=kire_types,
+            kire_levels=kire_levels,
+            slots=slots,
+            affinities=affinities,
+            defense=defense,
+            defenses=defenses,
+        )
+        if native_limits:
+            _require_int("rarity", rarity_v, 1, 11)
+            if len(weapon_levels) > 255:
+                raise ContentError("weapon supports at most 255 levels")
+            for row in weapon_levels:
+                _require_int("kire-type", row["kire_type"], 0, 163)
+                if "kire_level" in row:
+                    _require_int("kire-level", row["kire_level"], 0, 12)
+        body = _weapon_lua(
+            key,
+            name=name_info,
+            description=description_info,
+            data_id=native_id_v,
+            weapon_kind=weapon_kind,
+            model_id=model_v,
+            price=price_v,
+            rarity=rarity_v,
+            levels=weapon_levels,
+        )
+        level_fields = ["attack", "kire_type"] + [
+            field
+            for field in ("kire_level", "slots", "affinity", "defense")
+            if any(field in row for row in weapon_levels)
+        ]
+        level_summary = (
+            f"- Weapon levels: {len(weapon_levels)} declared; fields per level: "
+            + ", ".join(f"`{field}`" for field in level_fields)
+            + " (optional stats appear only when provided)."
+        )
+        level_note = (
+            "- Weapon `levels` follow upstream `mhgu.weapon`: `attack` and `kire_type` per level, plus optional\n"
+            "  `kire_level`, `slots`, `affinity` and `defense`. At registration `mhgu.lua` maps `kire_type`/`kire_level`\n"
+            "  to the native `sharpness_type`/`sharpness_level` keys. Upstream GU native limits (enforced at registration,\n"
+            "  not by `rmod_check`): rarity 1..11, `kire_level <= 12`, `kire_type < 164` without an exact sharpness table,\n"
+            "  `defense <= 255`, and 1..255 levels; builder validation uses the mhgu metadata ranges (e.g. `kire_level` 0..20)."
+        )
+    return Declaration(ctype, native_id_v, key, body, name_info, description_info,
+                       level_summary, level_note, part_v, armor_series)
+
+
+def write_mod(
+    repo: RelinkRepo,
+    dest_root: Path,
+    mod_id: str,
+    entries: list[Declaration],
+    *,
+    command: str,
+    mod_name: str | None = None,
+    author: str = "",
+    mod_description: str = "",
+) -> Path:
+    """Write a new mod from validated declarations. The caller runs the SDK check."""
+    validate_mod_id(mod_id)
+    lib_src = repo.sdk_dir / "lib"
+    missing = [name for name in _REQUIRED_LIBS if not (lib_src / name).is_file()]
+    if missing:
+        raise ContentError("Relink SDK is missing lib/: " + ", ".join(missing) + f" (under {lib_src})")
+
+    out = dest_root / mod_id
+    if os.path.lexists(out):
+        raise ContentError("destination already exists: " + str(out))
+    out.mkdir(parents=True)
+    (out / "lib").mkdir()
+    for lib in _REQUIRED_LIBS:
+        shutil.copyfile(lib_src / lib, out / "lib" / lib)
+
+    mod_display = " ".join((mod_name or mod_id).split())
+    ini = ["[mod]", f"id = {mod_id}", f"name = {mod_display}", "version = 1.0.0"]
+    if author:
+        ini.append("author = " + " ".join(author.split()))
+    if mod_description:
+        ini.append("description = " + " ".join(mod_description.split()))
+    ini += ["kind = lua", "api = 1", "game = 1.4.0", "lua = main.lua"]
+    (out / "mod.ini").write_bytes(("\n".join(ini) + "\n").encode("utf-8"))
+
+    main_lua = (
+        f"-- Generated by `rmtool content {command}` (M3 content builder).\n"
+        "-- Declarative content via the upstream mhgu helper library; IDs must not collide with vanilla or other mods.\n"
+        "local mhgu = assert(load(rm.asset_read('lib/mhgu.lua')))()\n\n"
+        + "\n\n".join(entry.lua for entry in entries)
+        + "\n\nmhgu.finalize()\n"
+    )
+    (out / "main.lua").write_bytes(main_lua.encode("utf-8"))
+    if command == "new":
+        entry = entries[0]
+        readme = _build_readme(
+            mod_display=mod_display,
+            mod_id=mod_id,
+            ctype=entry.ctype,
+            key=entry.key,
+            native_id=entry.native_id,
+            name=entry.name,
+            description=entry.description,
+            level_summary=entry.level_summary,
+            level_note=entry.level_note,
+        )
+    else:
+        inventory = "\n".join(f"- {entry.ctype} `{entry.key}` (native ID `{entry.native_id}`)" for entry in entries)
+        readme = f"""# {mod_display}
+
+Generated by `rmtool content {command}`. Directory: `{mod_id}`.
+
+- `mod.ini`: kind=lua, entry `main.lua`.
+- `main.lua`: declarative content via `lib/mhgu.lua`, finalized with `mhgu.finalize()`.
+- `lib/`: upstream `mhgu.lua` / `content.lua` / `registry.lua` copies from the Relink SDK.
+
+## Registrations
+
+{inventory}
+
+## Notes
+
+- Game IDs must not collide with vanilla rows, other mods or existing saves. Check
+  `docs/RUNTIME-MODS-API.md` §5.3.8 and back up saves before testing.
+- Install by copying this folder into `runtime_mods/<id>/` (next to the game executable), restart Relink, then check
+  `log.txt` for `[rm] ... registered` / load messages.
+- Re-run validation: `python -m rmtool check . --relink <path-to-MHGUXX-Relink>`.
+"""
+    (out / "README.md").write_bytes(readme.encode("utf-8"))
+    return out
 
 
 def create_content_mod(
@@ -570,154 +832,23 @@ def create_content_mod(
         ContentError: Invalid parameters, missing SDK ``lib/`` files, or an
             existing destination directory.
     """
-    if ctype not in TYPES:
-        raise ContentError("--type must be one of: " + ", ".join(TYPES))
-    if not _ID_RE.match(mod_id):
-        raise ContentError("mod id must match [A-Za-z0-9._-]{1,48}: " + mod_id)
-    name_info = _prepare_name(name, name_locales)
-    description_info = _prepare_description(description, description_locales)
-    key = _content_key(mod_id, ctype, content_key)
-
-    lib_src = repo.sdk_dir / "lib"
-    missing = [lib for lib in _REQUIRED_LIBS if not (lib_src / lib).is_file()]
-    if missing:
-        raise ContentError("Relink SDK is missing lib/: " + ", ".join(missing) + f" (under {lib_src})")
-
-    level_summary: str | None = None
-    level_note: str | None = None
-
-    if ctype == "item":
-        native_id_v = _require_int("id", native_id, 2991, 65534)
-        icon_type_v = _require_int("icon-type", icon_type, 0, 255)
-        rarity_v = _require_int("rarity", rarity, 0, 20)
-        sell_v = _require_int("sell-price", sell_price, 0, 999999)
-        carry_v = _require_int("max-carry", max_carry, 1, 99)
-        body = _item_lua(
-            key,
-            name=name_info,
-            description=description_info,
-            native_id=native_id_v,
-            icon_type=icon_type_v,
-            rarity=rarity_v,
-            sell_price=sell_v,
-            max_carry=carry_v,
-        )
-    elif ctype == "armor":
-        native_id_v = _require_int("id", native_id, 1287, 65535)
-        part_v = _require_int("part", part, 0, 4)
-        model_v = _require_int("model-id", model_id, 0, 65535)
-        price_v = _require_int("price", price, 0, 999999)
-        defense_levels = _armor_defense_levels(defense=defense, defenses=defenses)
-        body = _armor_lua(
-            key,
-            name=name_info,
-            description=description_info,
-            native_id=native_id_v,
-            part=part_v,
-            model_id=model_v,
-            price=price_v,
-            defenses=defense_levels,
-            shop=shop,
-        )
-        level_summary = (
-            f"- Armor levels: {len(defense_levels)} declared; defense values: "
-            + ", ".join(str(value) for value in defense_levels)
-            + "."
-        )
-        level_note = (
-            "- Armor `levels` are emitted as `{ defense = N }` rows, matching upstream `mhgu.equipment` native armor rows.\n"
-            "  Upstream GU native limits (enforced at registration, not by `rmod_check`): 1..21 levels, non-decreasing\n"
-            "  `defense`, and `defense <= 255` (u8); the builder validates `defense` 0..9999 per mhgu metadata."
-        )
-    else:
-        if weapon_kind not in WEAPON_KINDS:
-            raise ContentError("--kind must be one of: " + ", ".join(WEAPON_KINDS))
-        data_v = _require_int("id", native_id, 256, 65535)
-        model_v = _require_int("model-id", model_id, 0, 65535)
-        price_v = _require_int("price", price, 0, 999999)
-        rarity_v = _require_int("rarity", rarity, 0, 20)
-        weapon_levels = _weapon_levels(
-            attack=attack,
-            kire_type=kire_type,
-            attacks=attacks,
-            kire_types=kire_types,
-            kire_levels=kire_levels,
-            slots=slots,
-            affinities=affinities,
-            defense=defense,
-            defenses=defenses,
-        )
-        body = _weapon_lua(
-            key,
-            name=name_info,
-            description=description_info,
-            data_id=data_v,
-            weapon_kind=weapon_kind,
-            model_id=model_v,
-            price=price_v,
-            rarity=rarity_v,
-            levels=weapon_levels,
-        )
-        level_fields = ["attack", "kire_type"] + [
-            field
-            for field in ("kire_level", "slots", "affinity", "defense")
-            if any(field in row for row in weapon_levels)
-        ]
-        level_summary = (
-            f"- Weapon levels: {len(weapon_levels)} declared; fields per level: "
-            + ", ".join(f"`{field}`" for field in level_fields)
-            + " (optional stats appear only when provided)."
-        )
-        level_note = (
-            "- Weapon `levels` follow upstream `mhgu.weapon`: `attack` and `kire_type` per level, plus optional\n"
-            "  `kire_level`, `slots`, `affinity` and `defense`. At registration `mhgu.lua` maps `kire_type`/`kire_level`\n"
-            "  to the native `sharpness_type`/`sharpness_level` keys. Upstream GU native limits (enforced at registration,\n"
-            "  not by `rmod_check`): rarity 1..11, `kire_level <= 12`, `kire_type < 164` without an exact sharpness table,\n"
-            "  `defense <= 255`, and 1..255 levels; builder validation uses the mhgu metadata ranges (e.g. `kire_level` 0..20)."
-        )
-
-    dest_root = Path(dest).expanduser() if dest else Path(".")
-    out = dest_root / mod_id
-    if out.exists():
-        raise ContentError("destination already exists: " + str(out))
-    out.mkdir(parents=True)
-    (out / "lib").mkdir()
-    for lib in _REQUIRED_LIBS:
-        shutil.copyfile(lib_src / lib, out / "lib" / lib)
-
-    mod_display = " ".join((mod_name or mod_id).split())
-    ini = ["[mod]", f"id = {mod_id}", f"name = {mod_display}", "version = 1.0.0"]
-    if author:
-        ini.append("author = " + " ".join(author.split()))
-    if mod_description:
-        ini.append("description = " + " ".join(mod_description.split()))
-    ini += ["kind = lua", "api = 1", "game = 1.4.0", "lua = main.lua"]
-    (out / "mod.ini").write_text("\n".join(ini) + "\n", encoding="utf-8", newline="\n")
-
-    main_lua = (
-        "-- Generated by `rmtool content new` (M3 content builder).\n"
-        "-- Declarative content via the upstream mhgu helper library; IDs must not collide with vanilla or other mods.\n"
-        "local mhgu = assert(load(rm.asset_read('lib/mhgu.lua')))()\n\n"
-        + body
-        + "\n\nmhgu.finalize()\n"
+    validate_mod_id(mod_id)
+    entry = declaration(
+        mod_id, ctype=ctype, native_id=native_id, name=name, description=description,
+        name_locales=name_locales, description_locales=description_locales, content_key=content_key,
+        icon_type=icon_type, rarity=rarity, sell_price=sell_price, max_carry=max_carry, part=part,
+        model_id=model_id, price=price, defense=defense, defenses=defenses, shop=shop,
+        weapon_kind=weapon_kind, attack=attack, kire_type=kire_type, attacks=attacks,
+        kire_types=kire_types, kire_levels=kire_levels, slots=slots, affinities=affinities,
+        native_limits=False,
     )
-    (out / "main.lua").write_text(main_lua, encoding="utf-8", newline="\n")
-
-    readme = _build_readme(
-        mod_display=mod_display,
-        mod_id=mod_id,
-        ctype=ctype,
-        key=key,
-        native_id=native_id,
-        name=name_info,
-        description=description_info,
-        level_summary=level_summary,
-        level_note=level_note,
-    )
-    (out / "README.md").write_text(readme, encoding="utf-8", newline="\n")
-
-    result = repo.run_tool("check", [str(out)])
+    try:
+        out = write_mod(repo, Path(dest or ".").expanduser(), mod_id, [entry], command="new",
+                        mod_name=mod_name, author=author, mod_description=mod_description)
+        result = repo.run_tool("check", [str(out)])
+    except OSError as exc:
+        raise ContentError(str(exc)) from exc
     if result.returncode != 0:
         return int(result.returncode)
-    print(f"created {out} ({ctype} content mod; key={key}, native id={native_id})")
+    print(f"created {out} ({entry.ctype} content mod; key={entry.key}, native id={entry.native_id})")
     return 0

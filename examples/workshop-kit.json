@@ -1,0 +1,9 @@
+{
+  "mod_id": "workshop-kit",
+  "mod_name": "Workshop Kit",
+  "entries": [
+    {"type": "item", "id": 5301, "name": "Workshop Seal", "rarity": 2, "max_carry": 10},
+    {"type": "armor", "id": 1401, "part": 0, "name": "Workshop Helm", "defense": 15, "model_id": 2},
+    {"type": "weapon", "id": 31001, "name": "Workshop Blades", "weapon_kind": "db", "attack": 180, "rarity": 3}
+  ]
+}

@@ -17,11 +17,13 @@
 #include <fstream>
 #include <map>
 #include <sstream>
+#include <mutex>
 #include <string>
 #include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
+#include <shellapi.h>
 #else
 #include <unistd.h>
 #endif
@@ -37,6 +39,10 @@
 #include "backends/imgui_impl_sdlrenderer3.h"
 
 #include "rmtool_bridge.h"
+#include "locale_panel.h"
+#include "deps_panel.h"
+#include "create_panel.h"
+#include "install.h"
 
 namespace fs = std::filesystem;
 using nlohmann::json;
@@ -47,9 +53,9 @@ bool g_cjk = false;
 const char* tr(const char* en, const char* zh) { return g_cjk ? zh : en; }
 
 std::string pick_cjk_font() {
-    if (const char* env = std::getenv("RM_WORKBENCH_FONT")) {
+    if (const auto env = rmwb::env_value("RM_WORKBENCH_FONT"); !env.empty()) {
         std::error_code ec;
-        if (*env && fs::is_regular_file(env, ec)) return env;
+        if (fs::is_regular_file(fs::u8path(env), ec)) return env;
     }
     static const char* candidates[] = {
 #ifdef _WIN32
@@ -121,6 +127,7 @@ struct AppState {
     std::string relink_exe;
     std::string game_dir;
     bool overwrite_installed = false;
+    std::string install_backup;
     std::string run_log;
     std::string run_log_path;
     bool run_ran = false;
@@ -131,6 +138,13 @@ struct AppState {
     std::string file_edit;
     bool file_editable = false;
     bool file_modified = false;
+    rmwb::LocalePanel locale;
+    bool open_locale = false;
+    rmwb::DepsPanel deps;
+    rmwb::CreatePanel create;
+    bool open_deps = false;
+    bool open_check = false;
+    std::string open_builder;
     int active_tab = 0;
     int pending_tab = -1;
     bool light_theme = false;
@@ -178,44 +192,56 @@ void append_log(AppState& state, const std::string& text);
 std::string timestamp_now();
 void reset_diagnostics(AppState& state);
 
-enum class DialogTarget { Relink = 0, Workspace = 1, Ports = 2, Executable = 3, GameDir = 4, Editor = 5, PackKey = 6, PackPub = 7 };
-AppState* g_dialog_state = nullptr;
+enum class DialogTarget { Relink = 0, Workspace = 1, Ports = 2, Executable = 3, GameDir = 4, Editor = 5, PackKey = 6, PackPub = 7, BuilderDest, BatchSpec };
 SDL_Window* g_window = nullptr;
 
+// SDL may deliver native file selections from a worker thread. Apply them
+// between frames so an ImGui input buffer never changes during editing.
+std::mutex dialog_mutex;
+std::vector<std::pair<DialogTarget, std::string>> dialog_results;
+
 void SDLCALL folder_dialog_cb(void* userdata, const char* const* filelist, int) {
-    if (!g_dialog_state) return;
-    if (!filelist || !filelist[0]) {
-        append_log(*g_dialog_state, "[dialog] cancelled or unavailable");
+    const auto target = static_cast<DialogTarget>(reinterpret_cast<intptr_t>(userdata));
+    std::lock_guard<std::mutex> guard(dialog_mutex);
+    dialog_results.emplace_back(target, filelist && filelist[0] ? filelist[0] : "");
+}
+
+void apply_selection(AppState& state, DialogTarget target, const std::string& chosen) {
+    if (chosen.empty()) {
+        append_log(state, "[dialog] cancelled or unavailable");
         return;
     }
-    const auto target = static_cast<DialogTarget>(reinterpret_cast<intptr_t>(userdata));
-    const std::string chosen = filelist[0];
-    if (target == DialogTarget::Relink) g_dialog_state->bridge.relink = chosen;
-    else if (target == DialogTarget::Workspace) g_dialog_state->workspace = chosen;
-    else if (target == DialogTarget::Ports) g_dialog_state->bridge.ports = chosen;
-    else if (target == DialogTarget::Executable) g_dialog_state->relink_exe = chosen;
-    else if (target == DialogTarget::GameDir) g_dialog_state->game_dir = chosen;
-    else if (target == DialogTarget::Editor) g_dialog_state->editor = chosen;
-    else if (target == DialogTarget::PackKey) g_dialog_state->pack_key = chosen;
-    else if (target == DialogTarget::PackPub) g_dialog_state->pack_pub = chosen;
-    g_dialog_state->status = "path selected";
+    if (target == DialogTarget::BuilderDest) state.builder_dest = chosen;
+    else if (target == DialogTarget::BatchSpec) state.create.spec = chosen;
+    else if (target == DialogTarget::Relink) state.bridge.relink = chosen;
+    else if (target == DialogTarget::Workspace) state.workspace = chosen;
+    else if (target == DialogTarget::Ports) state.bridge.ports = chosen;
+    else if (target == DialogTarget::Executable) state.relink_exe = chosen;
+    else if (target == DialogTarget::GameDir) {
+        state.game_dir = chosen;
+        state.overwrite_installed = false;
+        state.install_backup.clear();
+    }
+    else if (target == DialogTarget::Editor) state.editor = chosen;
+    else if (target == DialogTarget::PackKey) state.pack_key = chosen;
+    else if (target == DialogTarget::PackPub) state.pack_pub = chosen;
+    state.status = "path selected";
 }
 
 void pick_folder(AppState& state, DialogTarget target) {
     if (!g_window) return;
-    g_dialog_state = &state;
     std::string initial;
     if (target == DialogTarget::Relink) initial = state.bridge.relink;
     else if (target == DialogTarget::Workspace) initial = state.workspace;
     else if (target == DialogTarget::Ports) initial = state.bridge.ports;
     else if (target == DialogTarget::GameDir) initial = state.game_dir;
+    else if (target == DialogTarget::BuilderDest) initial = state.builder_dest;
     SDL_ShowOpenFolderDialog(folder_dialog_cb, reinterpret_cast<void*>(static_cast<intptr_t>(target)), g_window,
                              initial.empty() ? nullptr : initial.c_str(), false);
 }
 
-void pick_file_target(AppState& state, DialogTarget target, const std::string& initial) {
+void pick_file_target(AppState&, DialogTarget target, const std::string& initial) {
     if (!g_window) return;
-    g_dialog_state = &state;
     SDL_ShowOpenFileDialog(folder_dialog_cb, reinterpret_cast<void*>(static_cast<intptr_t>(target)), g_window,
                            nullptr, 0, initial.empty() ? nullptr : initial.c_str(), false);
 }
@@ -277,20 +303,20 @@ void open_path(AppState& state, const fs::path& path, const std::string& what) {
         }
         return out;
     };
-    std::string generic = path.lexically_normal().generic_string();
+    std::string generic = path.lexically_normal().generic_u8string();
     std::string url = (generic.rfind("/", 0) == 0 ? "file://" : "file:///") + encode(generic);
     if (!SDL_OpenURL(url.c_str())) {
         append_log(state, "[open] " + what + ": " + SDL_GetError());
         state.status = "open failed";
         return;
     }
-    append_log(state, "[open] " + what + ": " + path.string());
+    append_log(state, "[open] " + what + ": " + path.u8string());
     state.status = "opened " + what;
 }
 
 void open_editor(AppState& state, const fs::path& path) {
     if (state.editor.empty()) {
-        open_path(state, path, path.filename().string());
+        open_path(state, path, path.filename().u8string());
         return;
     }
     std::error_code ec;
@@ -298,13 +324,13 @@ void open_editor(AppState& state, const fs::path& path) {
     fs::create_directories(log_dir, ec);
     const fs::path log_path = log_dir / ("editor-" + timestamp_now() + ".log");
     std::string error;
-    if (!rmwb::launch_detached(state.editor, {path.string()}, path.parent_path().string(), log_path.string(), error)) {
+    if (!rmwb::launch_detached(state.editor, {path.u8string()}, path.parent_path().u8string(), log_path.u8string(), error)) {
         state.status = "editor launch failed";
         append_log(state, "[editor] " + error);
         return;
     }
     state.status = "editor launched";
-    append_log(state, "[editor] " + state.editor + " " + path.string());
+    append_log(state, "[editor] " + state.editor + " " + path.u8string());
 }
 
 std::string read_text_file(const fs::path& path) {
@@ -337,7 +363,7 @@ std::string timestamp_now() {
 
 fs::path abs_from_cwd(const std::string& raw) {
     std::error_code ec;
-    fs::path p(raw);
+    fs::path p = fs::u8path(raw);
     if (p.is_relative()) p = fs::current_path(ec) / p;
     return p.lexically_normal();
 }
@@ -362,7 +388,7 @@ std::string clip_output(const std::string& text, size_t limit = 1200) {
 // --------------------------------------------------------------------------- mod scanning / commands
 
 std::string mod_display_name(const std::string& path) {
-    fs::path dir(path);
+    fs::path dir = fs::u8path(path);
     std::string text = read_text_file(dir / "mod.ini");
     std::string id, kind, name;
     std::istringstream in(text);
@@ -386,19 +412,19 @@ std::string mod_display_name(const std::string& path) {
         else if (key == "kind") kind = value;
         else if (key == "name") name = value;
     }
-    if (id.empty()) id = dir.filename().string();
+    if (id.empty()) id = dir.filename().u8string();
     std::string label = id;
     if (!kind.empty()) label += " [" + kind + "]";
     if (!name.empty() && name != id) label += " - " + name;
     return label;
 }
 
-void scan_mod_files(AppState& state);
+void scan_mod_files(AppState& state, bool preserve_selection = false);
 
 void load_file_preview(AppState& state) {
     state.file_preview.clear();
     if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size()) || state.selected_file.empty()) return;
-    fs::path path = fs::path(state.mods[state.selected]) / state.selected_file;
+    fs::path path = fs::u8path(state.mods[state.selected]) / fs::u8path(state.selected_file);
     std::ifstream in(path, std::ios::binary);
     if (!in) {
         state.file_preview = "(cannot read file)";
@@ -432,29 +458,36 @@ void save_file(AppState& state) {
         state.status = "no editable file selected";
         return;
     }
-    const fs::path path = fs::path(state.mods[state.selected]) / state.selected_file;
+    const fs::path path = fs::u8path(state.mods[state.selected]) / fs::u8path(state.selected_file);
     if (!write_text_file(path, state.file_edit)) {
         state.status = "file save failed";
-        append_log(state, "[save file] failed: " + path.string());
+        append_log(state, "[save file] failed: " + path.u8string());
         return;
     }
     state.file_modified = false;
     state.file_preview = state.file_edit;
+    state.check_ran = false;
+    if (state.selected_file == "mod.ini" || state.selected_file == "enabled.txt") state.deps = {};
+    if (state.selected_file.rfind("locales/", 0) == 0) state.locale = {};
+    reset_diagnostics(state);
     state.status = "saved " + state.selected_file;
-    append_log(state, "[save file] " + path.string());
+    append_log(state, "[save file] " + path.u8string());
 }
 
-void scan_mod_files(AppState& state) {
+void scan_mod_files(AppState& state, bool preserve_selection) {
     state.mod_files.clear();
-    state.selected_file.clear();
-    state.file_preview.clear();
+    if (!preserve_selection) {
+        state.selected_file.clear();
+        state.file_preview.clear();
+        state.file_modified = false;
+    }
     if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) return;
-    const fs::path root(state.mods[state.selected]);
+    const fs::path root = fs::u8path(state.mods[state.selected]);
     static const char* extensions[] = {".lua", ".ini", ".json", ".md", ".c", ".h", ".rs", ".toml", ".txt", ".jsonc", ".xml"};
     std::error_code ec;
     for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end; it != end && !ec; it.increment(ec)) {
         if (it->is_directory(ec)) {
-            const std::string name = it->path().filename().string();
+            const std::string name = it->path().filename().u8string();
             if (name == ".git" || name == "target" || name == "build" || name == "__pycache__" || name == "node_modules" || name == "data") {
                 it.disable_recursion_pending();
             }
@@ -462,7 +495,7 @@ void scan_mod_files(AppState& state) {
         }
         if (!it->is_regular_file(ec)) continue;
         if (it.depth() > 2) continue;
-        const std::string ext = it->path().extension().string();
+        const std::string ext = it->path().extension().u8string();
         bool wanted = false;
         for (const char* candidate : extensions) {
             if (ext == candidate) {
@@ -471,9 +504,14 @@ void scan_mod_files(AppState& state) {
             }
         }
         if (!wanted) continue;
-        state.mod_files.push_back(fs::relative(it->path(), root, ec).generic_string());
+        state.mod_files.push_back(fs::relative(it->path(), root, ec).generic_u8string());
     }
     std::sort(state.mod_files.begin(), state.mod_files.end());
+    if (preserve_selection) {
+        if (!state.file_modified && state.selected_file.rfind("locales/", 0) == 0)
+            load_file_preview(state);
+        return;
+    }
     for (const std::string& file : state.mod_files) {
         if (file == "mod.ini") {
             state.selected_file = file;
@@ -485,6 +523,9 @@ void scan_mod_files(AppState& state) {
 }
 
 void load_manifest(AppState& state) {
+    state.locale = {};
+    state.overwrite_installed = false;
+    state.install_backup.clear();
     state.manifest_text.clear();
     state.inspect_ran = false;
     state.check_ran = false;
@@ -499,29 +540,31 @@ void load_manifest(AppState& state) {
         state.pack_out.clear();
         return;
     }
-    const fs::path mod_dir(state.mods[state.selected]);
+    const fs::path mod_dir = fs::u8path(state.mods[state.selected]);
     state.manifest_text = read_text_file(mod_dir / "mod.ini");
-    state.pack_out = "rmtool-out/" + mod_dir.filename().string() + ".rmod";
+    state.pack_out = "rmtool-out/" + mod_dir.filename().u8string() + ".rmod";
     scan_mod_files(state);
 }
 
 void scan_mods(AppState& state) {
+    state.deps = {};
     state.mods.clear();
     state.selected = -1;
     std::error_code ec;
-    fs::path root(state.workspace);
+    fs::path root = fs::u8path(state.workspace);
     if (state.workspace.empty() || !fs::is_directory(root, ec)) {
         state.status = "workspace not found: " + state.workspace;
         load_manifest(state);
         return;
     }
     if (fs::is_regular_file(root / "mod.ini", ec)) {
-        state.mods.push_back(root.string());
+        state.mods.push_back(root.u8string());
     } else {
         for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end; it != end && !ec; it.increment(ec)) {
             if (!it->is_directory(ec)) continue;
-            const std::string name = it->path().filename().string();
-            if (name == ".git" || name == "target" || name == "build" || name == "__pycache__" || name == "node_modules") {
+            const std::string name = it->path().filename().u8string();
+            if (name == ".git" || name == "target" || name == "build" || name == "__pycache__" ||
+                name == "node_modules" || name.rfind(".rmworkbench-install-", 0) == 0) {
                 it.disable_recursion_pending();
                 continue;
             }
@@ -530,7 +573,7 @@ void scan_mods(AppState& state) {
                 continue;
             }
             if (fs::is_regular_file(it->path() / "mod.ini", ec)) {
-                state.mods.push_back(it->path().string());
+                state.mods.push_back(it->path().u8string());
                 it.disable_recursion_pending();
             }
         }
@@ -584,7 +627,7 @@ void run_check(AppState& state) {
     state.check_ran = true;
     bool ok = result.value("ok", false);
     state.status = ok ? "check OK" : "check reported errors";
-    append_log(state, "[check] " + fs::path(mod).filename().string() + (ok ? ": OK" : ": errors"));
+    append_log(state, "[check] " + fs::u8path(mod).filename().u8string() + (ok ? ": OK" : ": errors"));
 }
 
 void run_inspect(AppState& state) {
@@ -607,7 +650,7 @@ void run_inspect(AppState& state) {
     state.inspect_ran = true;
     bool ok = result.value("ok", false);
     state.status = ok ? "inspect OK" : "inspect reported errors";
-    append_log(state, "[inspect] " + fs::path(mod).filename().string() + (ok ? ": OK" : ": errors"));
+    append_log(state, "[inspect] " + fs::u8path(mod).filename().u8string() + (ok ? ": OK" : ": errors"));
 }
 
 void run_audit(AppState& state) {
@@ -629,7 +672,7 @@ void run_audit(AppState& state) {
     state.audit_result = result;
     state.audit_ran = true;
     state.status = "audit complete";
-    append_log(state, "[audit] " + fs::path(mod).filename().string() + " (rmod_audit --json)");
+    append_log(state, "[audit] " + fs::u8path(mod).filename().u8string() + " (rmod_audit --json)");
 }
 
 void run_ports_list(AppState& state) {
@@ -662,7 +705,7 @@ void run_ports_list(AppState& state) {
             if (fallback.empty()) fallback = name;
             // Prefer a module that Monster-Ports can actually build (tools/build_port.py
             // discovers ports/<module>/recipe.py); registry-only entries would be rejected.
-            if (!state.bridge.ports.empty() && fs::is_regular_file(fs::path(state.bridge.ports) / "ports" / name / "recipe.py", ec)) {
+            if (!state.bridge.ports.empty() && fs::is_regular_file(fs::u8path(state.bridge.ports) / "ports" / name / "recipe.py", ec)) {
                 state.ports_build_module = name;
                 break;
             }
@@ -671,9 +714,9 @@ void run_ports_list(AppState& state) {
     }
     if (state.ports_build_sdk.empty() && !state.bridge.relink.empty()) {
         std::error_code ec;
-        const fs::path runtime = fs::path(state.bridge.relink) / "runtime";
+        const fs::path runtime = fs::u8path(state.bridge.relink) / "runtime";
         if (fs::is_regular_file(runtime / "mod_native.h", ec)) {
-            state.ports_build_sdk = runtime.lexically_normal().string();
+            state.ports_build_sdk = runtime.lexically_normal().u8string();
         }
     }
     state.status = "ports modules: " + std::to_string(count);
@@ -953,7 +996,7 @@ bool run_explain_check(AppState& state) {
     state.explain_result = result;
     const bool ok = result.value("ok", false);
     state.status = ok ? "explain check OK" : "explain reported errors";
-    append_log(state, "[explain] " + fs::path(mod).filename().string() + (ok ? ": OK" : ": errors (rc=" + std::to_string(code) + ")"));
+    append_log(state, "[explain] " + fs::u8path(mod).filename().u8string() + (ok ? ": OK" : ": errors (rc=" + std::to_string(code) + ")"));
     return true;
 }
 
@@ -990,7 +1033,7 @@ bool run_locale_report(AppState& state) {
     state.locale_report = result;
     const bool ok = result.value("ok", false);
     state.status = ok ? "locale report OK" : "locale report found issues";
-    append_log(state, "[locale report] " + fs::path(mod).filename().string() + (ok ? ": OK" : ": issues (rc=" + std::to_string(code) + ")"));
+    append_log(state, "[locale report] " + fs::u8path(mod).filename().u8string() + (ok ? ": OK" : ": issues (rc=" + std::to_string(code) + ")"));
     return true;
 }
 
@@ -1001,14 +1044,38 @@ bool fetch_locale_fill(AppState& state, const std::string& mod, bool write, json
     std::vector<std::string> args = {"locale", "fill", mod};
     if (write) args.push_back("--write");
     args.push_back("--json");
-    if (!rmwb::run_rmtool_json(state.bridge, args, result, exit_code, error)) {
+    if (!rmwb::run_rmtool_json(state.bridge, args, result, exit_code, error) ||
+        exit_code != 0 || !result.is_object() || !result.value("ok", false) ||
+        result["write"] != write || !result["changes"].is_object()) {
+        if (error.empty()) error = result.contains("errors") ? result["errors"].dump() : result.dump();
         result = json();
         return false;
     }
     return true;
 }
 
+size_t diagnostic_additions(const AppState& state) {
+    const auto& plan = state.locale_fill_result;
+    if (state.locale_fill_write || !plan.is_object() || !plan.contains("changes")) return 0;
+    size_t count = 0;
+    for (const auto& change : plan.at("changes")) {
+        if (change.contains("added")) count += change.at("added").size();
+    }
+    return count;
+}
+
 bool run_locale_fill(AppState& state, bool write) {
+    if (write) {
+        if (!diagnostic_additions(state) ||
+            (state.file_modified && state.selected_file.rfind("locales/", 0) == 0)) return false;
+        const auto approved = state.locale_fill_result;
+        if (!run_locale_fill(state, false)) return false;
+        if (approved != state.locale_fill_result) {
+            state.status = tr("Preview changed. Review before writing.", "预览已变化，请重新核对后再写入。");
+            append_log(state, "[locale fill] " + state.status);
+            return false;
+        }
+    }
     state.locale_fill_ran = true;
     state.locale_fill_write = write;
     state.locale_fill_result = json();
@@ -1030,9 +1097,12 @@ bool run_locale_fill(AppState& state, bool write) {
     }
     state.locale_fill_result = result;
     const bool changed = result.value("changed", false);
-    append_log(state, std::string("[locale fill ") + (write ? "write" : "dry-run") + "] " + fs::path(mod).filename().string() +
+    append_log(state, std::string("[locale fill ") + (write ? "write" : "dry-run") + "] " + fs::u8path(mod).filename().u8string() +
                            (changed ? ": files updated" : (write ? ": nothing to do" : ": dry-run, nothing written")));
     if (write) {
+        state.locale = {};
+        scan_mod_files(state, true);
+        state.check_ran = state.audit_ran = state.inspect_ran = state.pack_ran = false;
         const bool refreshed = run_locale_report(state);
         if (refreshed) {
             state.status = changed ? "locale filled; report refreshed" : "locale fill: nothing to do; report refreshed";
@@ -1071,7 +1141,7 @@ bool run_deps_check(AppState& state) {
     state.deps_result = result;
     const bool ok = result.value("ok", false);
     state.status = ok ? "deps OK" : "deps reported issues";
-    append_log(state, "[deps] " + fs::path(mod).filename().string() + (ok ? ": OK" : ": issues (rc=" + std::to_string(code) + ")"));
+    append_log(state, "[deps] " + fs::u8path(mod).filename().u8string() + (ok ? ": OK" : ": issues (rc=" + std::to_string(code) + ")"));
     return true;
 }
 
@@ -1086,7 +1156,7 @@ void run_all_diagnostics(AppState& state) {
     run_locale_report(state);
     run_deps_check(state);
     state.status = "diagnostics refreshed";
-    append_log(state, "[diagnostics] refreshed for " + fs::path(state.mods[state.selected]).filename().string());
+    append_log(state, "[diagnostics] refreshed for " + fs::u8path(state.mods[state.selected]).filename().u8string());
 }
 
 void run_keygen(AppState& state) {
@@ -1102,7 +1172,7 @@ void run_keygen(AppState& state) {
     args.push_back("pack");
     args.push_back("keygen");
     args.push_back("--out");
-    args.push_back(abs_dir.string());
+    args.push_back(abs_dir.u8string());
     std::string output;
     int code = -1;
     std::string error;
@@ -1116,8 +1186,8 @@ void run_keygen(AppState& state) {
     state.pack_output = output;
     state.pack_ran = true;
     if (code == 0) {
-        state.pack_key = (abs_dir / "ed25519.key").string();
-        state.pack_pub = (abs_dir / "ed25519.pub").string();
+        state.pack_key = (abs_dir / "ed25519.key").u8string();
+        state.pack_pub = (abs_dir / "ed25519.pub").u8string();
         state.status = "keygen OK";
         append_log(state, "[keygen] " + output + "\n[keygen] private key: " + state.pack_key + " (back it up; do not share)");
     } else {
@@ -1146,7 +1216,7 @@ void run_ports_action(AppState& state, const std::string& action) {
     if (action == "check") {
         if (!state.ports_mods.empty()) {
             args.push_back("--mods");
-            args.push_back(abs_from_cwd(state.ports_mods).string());
+            args.push_back(abs_from_cwd(state.ports_mods).u8string());
         }
     } else if (action == "render") {
         std::string out = state.ports_hunts_out.empty() ? "rmtool-out/hunts.tsv" : state.ports_hunts_out;
@@ -1154,8 +1224,8 @@ void run_ports_action(AppState& state, const std::string& action) {
         std::error_code ec;
         fs::create_directories(abs_out.parent_path(), ec);
         args.push_back("--out");
-        args.push_back(abs_out.string());
-        state.ports_hunts_out = abs_out.string();
+        args.push_back(abs_out.u8string());
+        state.ports_hunts_out = abs_out.u8string();
     }
     std::string output;
     int code = -1;
@@ -1235,7 +1305,7 @@ void run_content_builder(AppState& state) {
     }
     std::vector<std::string> args = {"--relink", state.bridge.relink, "content", "new", state.builder_mod_id,
                                      "--type", state.builder_type, "--id", state.builder_native_id,
-                                     "--name", state.builder_name, "--dest", abs_from_cwd(state.builder_dest).string(),
+                                     "--name", state.builder_name, "--dest", abs_from_cwd(state.builder_dest).u8string(),
                                      "--icon-type", state.builder_icon_type, "--rarity", state.builder_rarity,
                                      "--sell-price", state.builder_sell_price, "--max-carry", state.builder_max_carry,
                                      "--part", state.builder_part, "--model-id", state.builder_model_id,
@@ -1270,9 +1340,9 @@ void run_pack(AppState& state, bool verify_only) {
         return;
     }
     if (state.pack_out.empty()) {
-        state.pack_out = "rmtool-out/" + fs::path(state.mods[state.selected]).filename().string() + ".rmod";
+        state.pack_out = "rmtool-out/" + fs::u8path(state.mods[state.selected]).filename().u8string() + ".rmod";
     }
-    fs::path out(state.pack_out);
+    fs::path out = fs::u8path(state.pack_out);
     if (out.is_relative()) out = fs::current_path() / out;
     if (!verify_only) {
         std::error_code ec;
@@ -1286,19 +1356,19 @@ void run_pack(AppState& state, bool verify_only) {
     args.push_back("pack");
     if (verify_only) {
         args.push_back("verify");
-        args.push_back(out.string());
+        args.push_back(out.u8string());
         if (!state.pack_pub.empty()) {
             args.push_back("--ed25519-pub");
-            args.push_back(abs_from_cwd(state.pack_pub).string());
+            args.push_back(abs_from_cwd(state.pack_pub).u8string());
         }
     } else {
         args.push_back("pack");
         args.push_back(state.mods[state.selected]);
         args.push_back("-o");
-        args.push_back(out.string());
+        args.push_back(out.u8string());
         if (!state.pack_key.empty()) {
             args.push_back("--ed25519-key");
-            args.push_back(abs_from_cwd(state.pack_key).string());
+            args.push_back(abs_from_cwd(state.pack_key).u8string());
         }
     }
     std::string output;
@@ -1326,14 +1396,16 @@ void save_manifest(AppState& state) {
         state.status = "no mod selected";
         return;
     }
-    const fs::path path = fs::path(state.mods[state.selected]) / "mod.ini";
+    const fs::path path = fs::u8path(state.mods[state.selected]) / "mod.ini";
     if (!write_text_file(path, state.manifest_text)) {
         state.status = "failed to write mod.ini";
-        append_log(state, "[save] failed: " + path.string());
+        append_log(state, "[save] failed: " + path.u8string());
         return;
     }
+    state.deps = {};
+    state.check_ran = false;
     state.status = "saved mod.ini";
-    append_log(state, "[save] " + path.string());
+    append_log(state, "[save] " + path.u8string());
 }
 
 void install_mod(AppState& state) {
@@ -1346,37 +1418,18 @@ void install_mod(AppState& state) {
         append_log(state, "[install] set the game root directory first");
         return;
     }
-    std::error_code ec;
-    const fs::path game(state.game_dir);
-    if (!fs::is_directory(game, ec)) {
-        state.status = "game dir not found";
-        append_log(state, "[install] game root not found: " + state.game_dir);
-        return;
-    }
-    const fs::path mod_dir(state.mods[state.selected]);
-    const fs::path target = game / "runtime_mods" / mod_dir.filename();
-    if (fs::exists(target, ec) && !state.overwrite_installed) {
-        state.status = "mod already installed";
-        append_log(state, "[install] target exists, enable Overwrite to replace: " + target.string());
-        return;
-    }
-    if (fs::exists(target, ec)) {
-        fs::remove_all(target, ec);
-        if (ec) {
-            state.status = "install failed";
-            append_log(state, "[install] cannot remove existing target: " + ec.message());
-            return;
-        }
-    }
-    fs::create_directories(target.parent_path(), ec);
-    fs::copy(mod_dir, target, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
-    if (ec) {
+    const auto result = rmwb::install(fs::u8path(state.mods[state.selected]),
+                                      fs::u8path(state.game_dir), state.overwrite_installed);
+    state.overwrite_installed = false;
+    if (!result.error.empty()) {
         state.status = "install failed";
-        append_log(state, "[install] copy failed: " + ec.message());
+        append_log(state, "[install] " + result.error);
         return;
     }
     state.status = "installed to runtime_mods";
-    append_log(state, "[install] " + mod_dir.filename().string() + " -> " + target.string() + " (restart Relink to load)");
+    append_log(state, "[install] " + result.target.u8string() + " (restart Relink to load)");
+    state.install_backup = result.backup.u8string();
+    if (!state.install_backup.empty()) append_log(state, "[install] previous mod: " + state.install_backup);
 }
 
 void refresh_run_log(AppState& state) {
@@ -1397,8 +1450,8 @@ void launch_relink(AppState& state) {
     std::string game = state.game_dir;
     if (game.empty()) {
         std::error_code ec;
-        game = fs::path(state.relink_exe).parent_path().string();
-        if (game.empty() || !fs::is_directory(game, ec)) {
+        game = fs::u8path(state.relink_exe).parent_path().u8string();
+        if (game.empty() || !fs::is_directory(fs::u8path(game), ec)) {
             state.status = "game dir not set";
             append_log(state, "[run] set the game root directory first");
             return;
@@ -1420,22 +1473,22 @@ void launch_relink(AppState& state) {
     std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", &tm_value);
     fs::path log_path = log_dir / (std::string("relink-") + stamp + ".log");
     std::string error;
-    if (!rmwb::launch_detached(state.relink_exe, {}, game, log_path.string(), error)) {
+    if (!rmwb::launch_detached(state.relink_exe, {}, game, log_path.u8string(), error)) {
         state.status = "launch failed";
         append_log(state, "[run] " + error);
         return;
     }
-    state.run_log_path = log_path.string();
+    state.run_log_path = log_path.u8string();
     state.run_log.clear();
     state.run_ran = true;
     state.status = "Relink launched";
-    append_log(state, "[run] launched " + state.relink_exe + " (cwd " + game + ")\n[run] log: " + log_path.string());
+    append_log(state, "[run] launched " + state.relink_exe + " (cwd " + game + ")\n[run] log: " + log_path.u8string());
 }
 
 void auto_detect_launch_paths(AppState& state) {
     if (!state.relink_exe.empty() || state.bridge.relink.empty()) return;
     std::error_code ec;
-    const fs::path root(state.bridge.relink);
+    const fs::path root = fs::u8path(state.bridge.relink);
 #ifdef _WIN32
     const char* names[] = {"build/mhguxx-relink.exe", "mhguxx-relink.exe"};
 #else
@@ -1444,8 +1497,8 @@ void auto_detect_launch_paths(AppState& state) {
     for (const char* name : names) {
         fs::path candidate = root / name;
         if (fs::is_regular_file(candidate, ec)) {
-            state.relink_exe = candidate.lexically_normal().string();
-            if (state.game_dir.empty()) state.game_dir = candidate.parent_path().lexically_normal().string();
+            state.relink_exe = candidate.lexically_normal().u8string();
+            if (state.game_dir.empty()) state.game_dir = candidate.parent_path().lexically_normal().u8string();
             return;
         }
     }
@@ -1453,15 +1506,31 @@ void auto_detect_launch_paths(AppState& state) {
 
 std::string relative_label(const AppState& state, const std::string& path) {
     std::error_code ec;
-    fs::path rel = fs::relative(fs::path(path), fs::path(state.workspace), ec);
-    if (ec || rel.empty()) return fs::path(path).filename().string();
-    return rel.generic_string();
+    fs::path rel = fs::relative(fs::u8path(path), fs::u8path(state.workspace), ec);
+    if (ec || rel.empty()) return fs::u8path(path).filename().u8string();
+    return rel.generic_u8string();
 }
 
 // --------------------------------------------------------------------------- self-test (headless)
 
+void select_locale_mod(AppState& state) {
+    // Prefer the upstream localized example when given the entire examples tree.
+    int candidate = -1;
+    std::error_code ec;
+    for (size_t i = 0; i < state.mods.size(); ++i) {
+        const auto dir = fs::u8path(state.mods[i]);
+        if (!fs::is_regular_file(dir / "locales" / "en.ini", ec)) continue;
+        if (candidate < 0 || dir.filename() == "hello-f1") candidate = static_cast<int>(i);
+        if (dir.filename() == "hello-f1") break;
+    }
+    if (candidate >= 0 && candidate != state.selected) {
+        state.selected = candidate;
+        load_manifest(state);
+    }
+}
+
 int self_test(AppState& state) {
-    if (state.bridge.relink.empty() || !fs::is_directory(state.bridge.relink)) {
+    if (state.bridge.relink.empty() || !fs::is_directory(fs::u8path(state.bridge.relink))) {
         std::fprintf(stderr, "self-test: --relink must point at a MHGUXX-Relink checkout\n");
         return 1;
     }
@@ -1483,7 +1552,7 @@ int self_test(AppState& state) {
     // Prefer the simple upstream hello-f1 example when present; otherwise use the first mod.
     int chosen = 0;
     for (size_t i = 0; i < state.mods.size(); ++i) {
-        if (fs::path(state.mods[i]).filename() == "hello-f1") {
+        if (fs::u8path(state.mods[i]).filename() == "hello-f1") {
             chosen = static_cast<int>(i);
             break;
         }
@@ -1494,6 +1563,8 @@ int self_test(AppState& state) {
         std::fprintf(stderr, "self-test: selected mod has no readable mod.ini: %s\n", state.mods[chosen].c_str());
         return 1;
     }
+    if (fs::is_regular_file(fs::u8path(state.mods[chosen]) / "locales" / "en.ini") &&
+        !state.locale.self_test(state.bridge, state.mods[chosen])) return 1;
     // Scratch space for self-test artifacts (always under .work; never /tmp).
     std::error_code ec;
     const fs::path selftest_dir = fs::current_path(ec) / ".work" / "workbench-selftest";
@@ -1598,7 +1669,7 @@ int self_test(AppState& state) {
         json bad_result;
         int bad_code = 0;
         std::string bad_error;
-        const bool fetched = fetch_explain_check(state, bad_mod.string(), bad_result, bad_code, bad_error);
+        const bool fetched = fetch_explain_check(state, bad_mod.u8string(), bad_result, bad_code, bad_error);
         fs::remove_all(bad_mod, ec);
         if (!fetched) {
             std::fprintf(stderr, "self-test: explain --check error path failed: %s\n", bad_error.c_str());
@@ -1634,7 +1705,7 @@ int self_test(AppState& state) {
     // Locale: report on the selected example (hello-f1 ships en/zh) + report/fill
     // ((dry-run) and explicit write) against a temporary copy so upstream is untouched.
     run_locale_report(state);
-    if (fs::is_directory(fs::path(state.mods[chosen]) / "locales", ec)) {
+    if (fs::is_directory(fs::u8path(state.mods[chosen]) / "locales", ec)) {
         if (!state.locale_ran || !state.locale_report.is_object() || !state.locale_report.value("ok", false) ||
             state.locale_report.value("key_count", 0) <= 0) {
             std::fprintf(stderr, "self-test: locale report failed: %s\n", state.locale_error.empty() ? "unexpected result" : state.locale_error.c_str());
@@ -1655,7 +1726,7 @@ int self_test(AppState& state) {
         json bad_report;
         int bad_code = 0;
         std::string bad_error;
-        if (!fetch_locale_report(state, loc_mod.string(), bad_report, bad_code, bad_error) ||
+        if (!fetch_locale_report(state, loc_mod.u8string(), bad_report, bad_code, bad_error) ||
             bad_report.value("ok", true) || bad_code == 0) {
             std::fprintf(stderr, "self-test: locale report error path failed (rc=%d): %s\n", bad_code, bad_error.c_str());
             return 1;
@@ -1663,7 +1734,7 @@ int self_test(AppState& state) {
         json dry;
         int dry_code = 0;
         std::string dry_error;
-        const bool dry_ok = fetch_locale_fill(state, loc_mod.string(), false, dry, dry_code, dry_error);
+        const bool dry_ok = fetch_locale_fill(state, loc_mod.u8string(), false, dry, dry_code, dry_error);
         const std::string after_dry = read_text_file(zh_path);
         if (!dry_ok || !dry.value("ok", false) || dry.value("changed", true) || dry.value("write", true) ||
             after_dry != before || !dry.contains("changes") || !dry["changes"].is_object() || !dry["changes"].contains("zh") ||
@@ -1675,7 +1746,7 @@ int self_test(AppState& state) {
         json written;
         int write_code = 0;
         std::string write_error;
-        const bool write_ok = fetch_locale_fill(state, loc_mod.string(), true, written, write_code, write_error);
+        const bool write_ok = fetch_locale_fill(state, loc_mod.u8string(), true, written, write_code, write_error);
         const std::string after_write = read_text_file(zh_path);
         if (!write_ok || !written.value("ok", false) || !written.value("changed", false) ||
             after_write == before || after_write.find("help.hello") == std::string::npos) {
@@ -1685,7 +1756,7 @@ int self_test(AppState& state) {
         json fixed;
         int fixed_code = 0;
         std::string fixed_error;
-        const bool fixed_ok = fetch_locale_report(state, loc_mod.string(), fixed, fixed_code, fixed_error);
+        const bool fixed_ok = fetch_locale_report(state, loc_mod.u8string(), fixed, fixed_code, fixed_error);
         fs::remove_all(loc_mod, ec);
         if (!fixed_ok || !fixed.value("ok", false)) {
             std::fprintf(stderr, "self-test: locale report after fill failed: %s\n", fixed_error.c_str());
@@ -1709,10 +1780,10 @@ int self_test(AppState& state) {
         std::fprintf(stderr, "self-test: deps failed: %s\n", cli_error_summary(state.deps_error).c_str());
         return 1;
     }
-    const std::string id = state.audit_result[0].value("id", fs::path(state.mods[chosen]).filename().string());
+    const std::string id = state.audit_result[0].value("id", fs::u8path(state.mods[chosen]).filename().u8string());
     const std::string risk = state.audit_result[0].value("risk", "?");
     // Keygen + signed pack/verify through the Workbench bridge into .work (never /tmp).
-    state.pack_keygen_dir = (selftest_dir / "keys").string();
+    state.pack_keygen_dir = (selftest_dir / "keys").u8string();
     run_keygen(state);
     if (state.status != "keygen OK" || !fs::is_regular_file(selftest_dir / "keys" / "ed25519.key", ec) ||
         !fs::is_regular_file(selftest_dir / "keys" / "ed25519.pub", ec)) {
@@ -1720,7 +1791,7 @@ int self_test(AppState& state) {
         return 1;
     }
     const fs::path out = selftest_dir / (id + ".rmod");
-    state.pack_out = out.string();
+    state.pack_out = out.u8string();
     run_pack(state, false);
     if (state.status != "pack OK" || !fs::is_regular_file(out, ec) || state.pack_output.find("signed=ed25519") == std::string::npos) {
         std::fprintf(stderr, "self-test: signed pack failed: %s\n", state.status.c_str());
@@ -1736,11 +1807,11 @@ int self_test(AppState& state) {
     // Install check into a fake game root under .work (cleaned up below).
     const fs::path fake_game = selftest_dir / "game";
     fs::create_directories(fake_game, ec);
-    state.game_dir = fake_game.string();
+    state.game_dir = fake_game.u8string();
     state.overwrite_installed = true;
     install_mod(state);
     if (state.status != "installed to runtime_mods" ||
-        !fs::is_regular_file(fake_game / "runtime_mods" / fs::path(state.mods[chosen]).filename() / "mod.ini", ec)) {
+        !fs::is_regular_file(fake_game / "runtime_mods" / fs::u8path(state.mods[chosen]).filename() / "mod.ini", ec)) {
         std::fprintf(stderr, "self-test: install failed: %s\n", state.status.c_str());
         return 1;
     }
@@ -1751,13 +1822,13 @@ int self_test(AppState& state) {
     fs::create_directories(launch_log.parent_path(), ec);
     std::string launch_error;
     if (!rmwb::launch_detached(rmwb::default_python(), {"-c", "print('workbench-launch-ok')"},
-                               fs::current_path(ec).string(), launch_log.string(), launch_error)) {
+                               fs::current_path(ec).u8string(), launch_log.u8string(), launch_error)) {
         std::fprintf(stderr, "self-test: launch failed: %s\n", launch_error.c_str());
         return 1;
     }
     bool launched = false;
     for (int attempt = 0; attempt < 40 && !launched; ++attempt) {
-        std::string tail = rmwb::read_file_tail(launch_log.string(), 4096);
+        std::string tail = rmwb::read_file_tail(launch_log.u8string(), 4096);
         if (tail.find("workbench-launch-ok") != std::string::npos) launched = true;
 #ifdef _WIN32
         Sleep(50);
@@ -1776,7 +1847,7 @@ int self_test(AppState& state) {
     state.builder_native_id = "5301";
     state.builder_name = "Builder Item";
     state.builder_description = "self-test item";
-    state.builder_dest = (selftest_dir / "builder").string();
+    state.builder_dest = (selftest_dir / "builder").u8string();
     state.builder_content_key.clear();
     state.builder_icon_type = "20";
     state.builder_rarity = "2";
@@ -1803,7 +1874,7 @@ int self_test(AppState& state) {
             std::fprintf(stderr, "self-test: ports check failed: %s\n", state.status.c_str());
             return 1;
         }
-        state.ports_hunts_out = (selftest_dir / "hunts.tsv").string();
+        state.ports_hunts_out = (selftest_dir / "hunts.tsv").u8string();
         run_ports_action(state, "render");
         if (state.status != "ports render OK" || !fs::is_regular_file(state.ports_hunts_out, ec)) {
             std::fprintf(stderr, "self-test: ports render failed: %s\n", state.status.c_str());
@@ -1971,7 +2042,7 @@ void draw_ports_tab(AppState& state) {
     ImGui::SetNextItemWidth(400);
     ImGui::InputTextWithHint("##ports-path", tr("MHGUXX-Monster-Ports checkout", "MHGUXX-Monster-Ports 检出路径"), &state.bridge.ports);
     ImGui::SameLine();
-    if (ImGui::SmallButton("##pick-ports")) pick_folder(state, DialogTarget::Ports);
+    if (ImGui::Button("...##pick-ports")) pick_folder(state, DialogTarget::Ports);
     ImGui::SameLine();
     if (ImGui::Button(tr("Load ports (registry list --json)", "加载移植列表 (registry list --json)"))) run_ports_list(state);
     ImGui::SameLine();
@@ -2000,7 +2071,7 @@ void draw_ports_tab(AppState& state) {
                 module_names.push_back(name);
                 std::error_code ec;
                 const bool buildable = state.bridge.ports.empty() ||
-                                       fs::is_regular_file(fs::path(state.bridge.ports) / "ports" / name / "recipe.py", ec);
+                                       fs::is_regular_file(fs::u8path(state.bridge.ports) / "ports" / name / "recipe.py", ec);
                 module_labels.push_back(buildable ? name : name + tr(" (no recipe)", "（无 recipe.py）"));
             }
         }
@@ -2165,15 +2236,15 @@ void draw_files_tab(AppState& state) {
     ImGui::SetNextItemWidth(380);
     ImGui::InputTextWithHint("##editor-exe", tr("External editor executable (empty = OS default app)", "外部编辑器可执行文件（留空=系统默认程序）"), &state.editor);
     ImGui::SameLine();
-    if (ImGui::SmallButton("##pick-editor")) pick_file_target(state, DialogTarget::Editor, state.editor);
+    if (ImGui::Button("...##pick-editor")) pick_file_target(state, DialogTarget::Editor, state.editor);
     ImGui::SameLine();
     if (ImGui::Button(tr("Open in editor", "用编辑器打开"))) {
-        if (!state.selected_file.empty()) open_editor(state, fs::path(state.mods[state.selected]) / state.selected_file);
+        if (!state.selected_file.empty()) open_editor(state, fs::u8path(state.mods[state.selected]) / fs::u8path(state.selected_file));
     }
     ImGui::SameLine();
     if (ImGui::Button(tr("Refresh files", "刷新文件"))) scan_mod_files(state);
     ImGui::SameLine();
-    if (ImGui::Button(tr("Open folder", "打开目录"))) open_path(state, state.mods[state.selected], "mod folder");
+    if (ImGui::Button(tr("Open folder", "打开目录"))) open_path(state, fs::u8path(state.mods[state.selected]), "mod folder");
     ImGui::TextDisabled("%s", tr("built-in editor: edit/save text files (explicit Save only); external editor optional (--editor / RM_WORKBENCH_EDITOR)",
                                  "内置编辑器：可编辑/保存文本文件（仅点击保存才写文件）；外部编辑器可选（--editor / RM_WORKBENCH_EDITOR）"));
     ImGui::Separator();
@@ -2192,7 +2263,7 @@ void draw_files_tab(AppState& state) {
     if (state.selected_file.empty()) {
         ImGui::TextDisabled("%s", tr("Select a file on the left.", "请在左侧选择文件。"));
     } else {
-        ImGui::TextDisabled("%s%s", (fs::path(state.mods[state.selected]) / state.selected_file).string().c_str(),
+        ImGui::TextDisabled("%s%s", (fs::u8path(state.mods[state.selected]) / fs::u8path(state.selected_file)).u8string().c_str(),
                             state.file_modified ? tr("  [modified]", "  [已修改]") : "");
         ImGui::SameLine();
         if (state.file_editable) {
@@ -2230,7 +2301,7 @@ void draw_manifest_tab(AppState& state) {
     ImGui::SameLine();
     if (ImGui::Button(tr("Reload file", "重新读取"))) load_manifest(state);
     ImGui::SameLine();
-    if (ImGui::Button(tr("Open folder", "打开目录"))) open_path(state, state.mods[state.selected], "mod folder");
+    if (ImGui::Button(tr("Open folder", "打开目录"))) open_path(state, fs::u8path(state.mods[state.selected]), "mod folder");
     ImGui::SameLine();
     ImGui::TextDisabled("%s", tr("edit mod.ini; Save writes file | F5 reload | Ctrl+S save | Ctrl+Enter check | Ctrl+Shift+Enter inspect | Ctrl+Shift+A audit",
                                  "编辑 mod.ini；保存才写文件 | F5 重载 | Ctrl+S 保存（源码页保存当前文件） | Ctrl+T 主题 | Ctrl+Enter 检查 | Ctrl+Shift+Enter 体检 | Ctrl+Shift+A 审计"));
@@ -2272,6 +2343,13 @@ void draw_check_tab(AppState& state) {
             }
             if (entry.contains("warnings") && entry["warnings"].is_array()) {
                 for (const auto& warn : entry["warnings"]) ImGui::BulletText("warning: %s", warn.get<std::string>().c_str());
+            }
+            if (entry.contains("hints") && !entry["hints"].empty()) {
+                ImGui::SeparatorText(tr("Suggested fixes", "修复建议"));
+                for (const auto& hint : entry["hints"]) {
+                    ImGui::TextWrapped("[%s] %s", hint.value("id", "").c_str(),
+                                       hint.value(g_cjk ? "fix" : "fix_en", "").c_str());
+                }
             }
         }
     }
@@ -2426,12 +2504,12 @@ void draw_pack_tab(AppState& state) {
     ImGui::SetNextItemWidth(400);
     ImGui::InputTextWithHint("##pack-key", tr("Signing key (ed25519.key PEM; optional)", "签名私钥 (ed25519.key PEM；可选)"), &state.pack_key);
     ImGui::SameLine();
-    if (ImGui::SmallButton("##pick-key")) pick_file_target(state, DialogTarget::PackKey, state.pack_key);
+    if (ImGui::Button("...##pick-key")) pick_file_target(state, DialogTarget::PackKey, state.pack_key);
     ImGui::SameLine();
     ImGui::SetNextItemWidth(280);
     ImGui::InputTextWithHint("##pack-pub", tr("Public key for verify (optional)", "验签公钥（可选）"), &state.pack_pub);
     ImGui::SameLine();
-    if (ImGui::SmallButton("##pick-pub")) pick_file_target(state, DialogTarget::PackPub, state.pack_pub);
+    if (ImGui::Button("...##pick-pub")) pick_file_target(state, DialogTarget::PackPub, state.pack_pub);
 
     ImGui::SetNextItemWidth(280);
     ImGui::InputTextWithHint("##keygen-dir", tr("Keygen output directory", "密钥生成输出目录"), &state.pack_keygen_dir);
@@ -2457,7 +2535,7 @@ void draw_run_tab(AppState& state) {
     ImGui::SetNextItemWidth(520);
     ImGui::InputTextWithHint("##relink-exe", tr("Relink executable (mhguxx-relink / .exe)", "Relink 可执行文件 (mhguxx-relink / .exe)"), &state.relink_exe);
     ImGui::SameLine();
-    if (ImGui::SmallButton("##pick-exe")) pick_executable(state);
+    if (ImGui::Button("...##pick-exe")) pick_executable(state);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Choose Relink executable", "选择 Relink 可执行文件"));
     ImGui::SameLine();
     if (ImGui::Button(tr("Launch Relink", "启动 Relink"))) {
@@ -2468,19 +2546,24 @@ void draw_run_tab(AppState& state) {
     ImGui::TextDisabled("%s", tr("uses .work/workbench-logs/ (never /tmp); no save edits", "日志写 .work/workbench-logs/（不用 /tmp）；不改存档"));
 
     ImGui::SetNextItemWidth(520);
-    ImGui::InputTextWithHint("##game-dir", tr("Game root (contains data/ and runtime_mods/)", "游戏根目录（含 data/ 与 runtime_mods/）"), &state.game_dir);
+    if (ImGui::InputTextWithHint("##game-dir", tr("Game root (contains data/ and runtime_mods/)", "游戏根目录（含 data/ 与 runtime_mods/）"), &state.game_dir)) {
+        state.overwrite_installed = false;
+        state.install_backup.clear();
+    }
     ImGui::SameLine();
-    if (ImGui::SmallButton("##pick-game")) pick_folder(state, DialogTarget::GameDir);
+    if (ImGui::Button("...##pick-game")) pick_folder(state, DialogTarget::GameDir);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Choose game root folder", "选择游戏根目录"));
     ImGui::SameLine();
-    if (ImGui::Button(tr("Open game folder", "打开游戏目录"))) open_path(state, state.game_dir, "game folder");
+    if (ImGui::Button(tr("Open game folder", "打开游戏目录"))) open_path(state, fs::u8path(state.game_dir), "game folder");
     ImGui::Separator();
 
     ImGui::Checkbox(tr("Overwrite installed mod", "覆盖已安装模组"), &state.overwrite_installed);
     ImGui::SameLine();
     if (ImGui::Button(tr("Install selected mod -> runtime_mods", "安装当前模组到 runtime_mods"))) install_mod(state);
-    ImGui::SameLine();
-    ImGui::TextDisabled("%s", tr("copies the mod folder into <game>/runtime_mods/<id>; restart Relink to load", "复制到 <游戏>/runtime_mods/<id>；重启 Relink 生效"));
+    ImGui::TextWrapped("%s", tr("Restart Relink to load. Replaced mods are kept outside runtime_mods.",
+                                "重启 Relink 生效。覆盖安装会将旧目录保留在 runtime_mods 之外。"));
+    if (!state.install_backup.empty())
+        ImGui::TextWrapped("%s  %s", tr("Previous mod", "旧模组备份"), state.install_backup.c_str());
     ImGui::Separator();
 
     ImGui::TextDisabled("%s", tr("Last launch log:", "最近启动日志:"));
@@ -2489,9 +2572,9 @@ void draw_run_tab(AppState& state) {
     ImGui::SameLine();
     if (ImGui::Button(tr("Refresh log", "刷新日志"))) refresh_run_log(state);
     ImGui::SameLine();
-    if (ImGui::Button(tr("Open log file", "打开日志文件")) && !state.run_log_path.empty()) open_path(state, state.run_log_path, "log file");
+    if (ImGui::Button(tr("Open log file", "打开日志文件")) && !state.run_log_path.empty()) open_path(state, fs::u8path(state.run_log_path), "log file");
     ImGui::SameLine();
-    if (ImGui::Button(tr("Open mod folder", "打开模组目录")) && state.selected >= 0) open_path(state, state.mods[state.selected], "mod folder");
+    if (ImGui::Button(tr("Open mod folder", "打开模组目录")) && state.selected >= 0) open_path(state, fs::u8path(state.mods[state.selected]), "mod folder");
     ImGui::SameLine();
     ImGui::Checkbox(tr("Auto refresh (0.75s)", "自动刷新 (0.75s)"), &state.auto_refresh_log);
     if (state.auto_refresh_log && !state.run_log_path.empty() && ImGui::GetTime() - state.last_log_refresh > 0.75) {
@@ -2591,7 +2674,7 @@ void draw_builder_tab(AppState& state) {
         ImGui::InputText(tr("Price", "价格"), &state.builder_price);
         ImGui::SameLine();
         ImGui::SetNextItemWidth(120);
-        ImGui::InputText(tr("Defense", "防御"), &state.builder_defense);
+        ImGui::InputText(tr("Defense (0..255)", "防御 (0..255)"), &state.builder_defense);
     } else {
         static const char* weapon_kinds[] = {"gs", "ls", "sns", "db", "hammer", "hh", "lance", "gl", "sa", "cb", "ig", "lbg", "hbg", "bow"};
         int kind_index = 0;
@@ -2603,8 +2686,7 @@ void draw_builder_tab(AppState& state) {
         ImGui::InputText(tr("Attack", "攻击"), &state.builder_attack);
         ImGui::SameLine();
         ImGui::SetNextItemWidth(120);
-        ImGui::InputText(tr("Kire type", "斩味类型"), &state.builder_kire_type);
-        ImGui::SameLine();
+        ImGui::InputText(tr("Kire type (0..163)", "斩味类型 (0..163)"), &state.builder_kire_type);
         ImGui::SetNextItemWidth(110);
         ImGui::InputText(tr("Model ID", "模型 ID"), &state.builder_model_id);
         ImGui::SameLine();
@@ -2612,7 +2694,7 @@ void draw_builder_tab(AppState& state) {
         ImGui::InputText(tr("Price", "价格"), &state.builder_price);
         ImGui::SameLine();
         ImGui::SetNextItemWidth(90);
-        ImGui::InputText(tr("Rarity", "稀有度"), &state.builder_rarity);
+        ImGui::InputText(tr("Rarity (1..11)", "稀有度 (1..11)"), &state.builder_rarity);
     }
     ImGui::Separator();
     if (ImGui::Button(tr("Generate content mod", "生成内容模组"))) run_content_builder(state);
@@ -2774,13 +2856,32 @@ void draw_diagnostics_tab(AppState& state) {
     if (ImGui::Button(tr("Fill dry-run", "补全预览（dry-run）"))) run_locale_fill(state, false);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Plan missing locale keys from the reference language; writes nothing", "预览从参考语言补齐缺失键的计划；不写文件"));
     ImGui::SameLine();
-    if (ImGui::Button(tr("Fill missing keys (write)", "补全缺失键（写入）"))) run_locale_fill(state, true);
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("%s", tr("EXPLICIT WRITE: append missing keys from the reference locale into existing locales/*.ini, then re-run the report",
-                                   "显式写入：把参考语言缺失的键追加到现有 locales/*.ini，随后自动重跑报告"));
+    const size_t additions = diagnostic_additions(state);
+    const bool dirty = state.file_modified && state.selected_file.rfind("locales/", 0) == 0;
+    const char* popup = tr("Confirm missing keys", "确认补全缺失键");
+    ImGui::BeginDisabled(!additions || dirty);
+    if (ImGui::Button(tr("Fill missing keys (write)", "补全缺失键（写入）"))) ImGui::OpenPopup(popup);
+    ImGui::EndDisabled();
+    if (ImGui::BeginPopupModal(popup, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::PushTextWrapPos(460);
+        ImGui::TextWrapped("%s", mod.c_str());
+        ImGui::TextWrapped(tr("Copy %zu missing value(s) from en.ini to existing languages? Review and translate them afterwards.",
+                              "从 en.ini 向现有语言文件补齐 %zu 个值。写入后仍需翻译。"), additions);
+        ImGui::PopTextWrapPos();
+        if (ImGui::Button(tr("Cancel", "取消"))) ImGui::CloseCurrentPopup();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!additions || dirty);
+        if (ImGui::Button(tr("Write files", "确认写入"))) {
+            run_locale_fill(state, true);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndDisabled();
+        ImGui::EndPopup();
     }
-    ImGui::SameLine();
-    ImGui::TextDisabled("%s", tr("dry-run never writes; write modifies locales/*.ini", "dry-run 不写文件；写入会修改 locales/*.ini"));
+    ImGui::TextWrapped("%s", dirty
+        ? tr("Save or reload your locale edits in Files first.", "请先在源码页保存或重读语言文件。")
+        : tr("Preview before writing. Use Locales for other reference languages or new files.",
+             "请先预览后再确认写入。切换参考语言或新建语言文件请使用本地化页。"));
     if (state.locale_fill_ran) {
         if (!state.locale_fill_result.is_object()) {
             ImGui::TextColored(diag_error_color(state), "%s", state.locale_fill_write ? tr("locale fill (write) failed; see log.", "本地化补全（写入）失败，见日志。")
@@ -3068,6 +3169,37 @@ void apply_theme(AppState& state) {
     style.FrameRounding = 3.0f;
 }
 
+void draw_creation_pages(AppState& state) {
+    if (!ImGui::BeginTabBar("builder-pages")) return;
+    auto pick_dest = [&] { pick_folder(state, DialogTarget::BuilderDest); };
+    auto pick_spec = [&] { pick_file_target(state, DialogTarget::BatchSpec, state.create.spec); };
+    bool created = false;
+    if (ImGui::BeginTabItem(tr("Single entry", "单条内容"))) {
+        draw_builder_tab(state);
+        ImGui::EndTabItem();
+    }
+    if (ImGui::BeginTabItem(tr("Templates", "模板"), nullptr,
+                            state.open_builder == "templates" ? ImGuiTabItemFlags_SetSelected : 0)) {
+        state.open_builder.clear();
+        created = state.create.draw_templates(state.bridge, state.builder_dest, tr, pick_dest);
+        ImGui::EndTabItem();
+    }
+    if (ImGui::BeginTabItem(tr("JSON batch", "JSON 批量构建"), nullptr,
+                            state.open_builder == "batch" ? ImGuiTabItemFlags_SetSelected : 0)) {
+        state.open_builder.clear();
+        created = state.create.draw_batch(state.bridge, state.builder_dest, tr, pick_dest, pick_spec);
+        ImGui::EndTabItem();
+    }
+    ImGui::EndTabBar();
+    if (created) state.status = "created " + state.create.created;
+    if (!state.create.created.empty() && ImGui::Button(tr("Open created folder", "打开新模组目录")))
+        open_path(state, fs::u8path(state.create.created), "created mod");
+    if (!state.create.log.empty()) {
+        append_log(state, state.create.log);
+        state.create.log.clear();
+    }
+}
+
 void draw_ui(AppState& state) {
     ImGuiIO& io = ImGui::GetIO();
     if (ImGui::IsKeyPressed(ImGuiKey_F5, false)) {
@@ -3076,7 +3208,7 @@ void draw_ui(AppState& state) {
     }
     if (io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_S, false) && state.selected >= 0) {
         if (state.active_tab == 4 && !state.selected_file.empty() && state.file_editable) save_file(state);
-        else save_manifest(state);
+        else if (state.active_tab == 0) save_manifest(state);
     }
     if (io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_T, false)) {
         state.light_theme = !state.light_theme;
@@ -3098,13 +3230,13 @@ void draw_ui(AppState& state) {
     ImGui::SetNextItemWidth(300);
     ImGui::InputTextWithHint("##relink-path", "MHGUXX-Relink checkout", &state.bridge.relink);
     ImGui::SameLine();
-    if (ImGui::SmallButton("##pick-relink")) pick_folder(state, DialogTarget::Relink);
+    if (ImGui::Button("...##pick-relink")) pick_folder(state, DialogTarget::Relink);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Choose MHGUXX-Relink folder", "选择 MHGUXX-Relink 目录"));
     ImGui::SameLine();
     ImGui::SetNextItemWidth(260);
     ImGui::InputTextWithHint("##workspace-path", tr("workspace / runtime_mods / mod folder", "工作区 / runtime_mods / 模组目录"), &state.workspace);
     ImGui::SameLine();
-    if (ImGui::SmallButton("##pick-workspace")) pick_folder(state, DialogTarget::Workspace);
+    if (ImGui::Button("...##pick-workspace")) pick_folder(state, DialogTarget::Workspace);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Choose workspace folder", "选择工作区目录"));
     ImGui::SameLine();
     if (ImGui::Button(tr("Reload", "重新加载"))) {
@@ -3160,6 +3292,16 @@ void draw_ui(AppState& state) {
             draw_check_tab(state);
             ImGui::EndTabItem();
         }
+        if (ImGui::BeginTabItem(tr("Load plan", "加载计划"), nullptr, tab_flags(11))) {
+            state.open_deps = false;
+            state.active_tab = 11;
+            state.deps.draw(state.bridge, state.mods, tr);
+            if (!state.deps.log.empty()) {
+                append_log(state, state.deps.log);
+                state.deps.log.clear();
+            }
+            ImGui::EndTabItem();
+        }
         if (ImGui::BeginTabItem(tr("Audit", "审计"), nullptr, tab_flags(2))) {
             state.active_tab = 2;
             draw_audit_tab(state);
@@ -3175,9 +3317,29 @@ void draw_ui(AppState& state) {
             draw_files_tab(state);
             ImGui::EndTabItem();
         }
+        if (ImGui::BeginTabItem(tr("Locales", "本地化"), nullptr, tab_flags(12))) {
+            state.active_tab = 12;
+            state.open_locale = false;
+            if (state.selected < 0) {
+                ImGui::TextWrapped("%s", tr("Select a mod first.", "请先选择一个模组。"));
+            } else {
+                const bool dirty = state.file_modified && state.selected_file.rfind("locales/", 0) == 0;
+                if (state.locale.draw(state.bridge, state.mods[state.selected], dirty, tr)) {
+                    reset_diagnostics(state);
+                    scan_mod_files(state, true);
+                    state.check_ran = state.audit_ran = state.inspect_ran = state.pack_ran = false;
+                    state.status = tr("Languages updated", "语言文件已更新");
+                }
+                if (!state.locale.log.empty()) {
+                    append_log(state, state.locale.log);
+                    state.locale.log.clear();
+                }
+            }
+            ImGui::EndTabItem();
+        }
         if (ImGui::BeginTabItem(tr("Builder", "构建"), nullptr, tab_flags(5))) {
             state.active_tab = 5;
-            draw_builder_tab(state);
+            draw_creation_pages(state);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem(tr("Pack", "打包"), nullptr, tab_flags(6))) {
@@ -3211,11 +3373,12 @@ void draw_ui(AppState& state) {
     ImGui::EndChild();
 
     ImGui::BeginChild("log", ImVec2(0, bottom_h), true);
-    ImGui::SeparatorText(tr("Log", "日志"));
+    ImGui::TextUnformatted(tr("Log", "日志"));
     ImGui::SameLine();
     if (ImGui::SmallButton(tr("Clear", "清空"))) state.log.clear();
     ImGui::SameLine();
     ImGui::TextDisabled("rmtool: %s | relink: %s", state.bridge.rmtool_root.c_str(), state.bridge.relink.c_str());
+    ImGui::Separator();
     ImGui::BeginChild("log-scroll", ImVec2(0, 0), false);
     ImGui::TextUnformatted(state.log.c_str());
     if (state.scroll_log) {
@@ -3245,8 +3408,16 @@ void print_usage() {
         "  --cjk-font PATH      TTF/OTF font for CJK glyphs (default: auto-detect Noto CJK / MS YaHei)\n"
         "  --no-cjk-font        keep the default ASCII font (English UI labels)\n"
         "  --select MOD|N       start with the given mod (directory name or 0-based index)\n"
-        "  --tab NAME|N         start on a detail tab: manifest check audit inspect files builder pack catalog ports run diagnostics (or 0..10)\n"
+        "  --tab NAME|N         start on a detail tab: manifest check audit inspect files builder pack catalog ports run diagnostics load-plan locales (or 0..12)\n"
         "  --self-test          headless check of catalog + checks + audit + diagnostics (explain/locale/deps) + pack/install/launch/builder (no window; for CI)\n"
+        "  --self-test-authoring  read-only template and dependency checks\n"
+        "  --load-plan          check all scanned mods (alias: --deps-report)\n"
+        "  --check-report       open Check and validate the selected mod\n"
+        "  --templates          open the template gallery\n"
+        "  --batch SPEC         preview a batch specification without writing a mod\n"
+        "  --self-test-locale   headless read-only locale report + preview (requires locales/en.ini)\n"
+        "  --self-test-install  exercise install guards and rollback in an isolated .work fixture\n"
+        "  --locale-report      open Locales and run a read-only report on startup\n"
         "  --frames N           render N frames then exit (0 = until closed)\n"
         "  --screenshot PATH    save the last rendered frame as BMP (implies --frames 3 unless set)\n"
         "  --help               show this help\n");
@@ -3255,19 +3426,35 @@ void print_usage() {
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    // main() receives ANSI argv on Windows, while SDL and rmtool use UTF-8.
+    int wide_argc = 0;
+    auto wide_args = CommandLineToArgvW(GetCommandLineW(), &wide_argc);
+    if (!wide_args) return 2;
+    std::vector<std::string> utf8_args;
+    std::vector<char*> pointers;
+    for (int i = 0; i < wide_argc; ++i) utf8_args.push_back(fs::path(wide_args[i]).u8string());
+    LocalFree(wide_args);
+    for (auto& value : utf8_args) pointers.push_back(value.data());
+    argv = pointers.data();
+    argc = wide_argc;
+#endif
     AppState state;
     state.bridge.rmtool_root = rmwb::default_rmtool_root();
     state.bridge.python = rmwb::default_python();
-    if (const char* env = std::getenv("MHGUXX_RELINK")) state.bridge.relink = env;
-    if (const char* env = std::getenv("MHGUXX_MONSTER_PORTS")) state.bridge.ports = env;
-    if (const char* env = std::getenv("RM_WORKBENCH_EDITOR")) state.editor = env;
+    state.bridge.relink = rmwb::env_value("MHGUXX_RELINK");
+    state.bridge.ports = rmwb::env_value("MHGUXX_MONSTER_PORTS");
+    state.editor = rmwb::env_value("RM_WORKBENCH_EDITOR");
     if (state.bridge.relink.empty() && !state.bridge.rmtool_root.empty()) {
-        fs::path sibling = fs::path(state.bridge.rmtool_root).parent_path() / "MHGUXX-Relink";
+        fs::path sibling = fs::u8path(state.bridge.rmtool_root).parent_path() / "MHGUXX-Relink";
         std::error_code ec;
-        if (fs::is_directory(sibling, ec)) state.bridge.relink = sibling.string();
+        if (fs::is_directory(sibling, ec)) state.bridge.relink = sibling.u8string();
     }
-    state.workspace = fs::current_path().string();
+    state.workspace = fs::current_path().u8string();
     bool self_test_mode = false;
+    bool test_locale = false;
+    bool test_install = false;
+    bool test_authoring = false;
     bool no_cjk_font = false;
     int frames = 0;
     std::string screenshot_path;
@@ -3287,6 +3474,28 @@ int main(int argc, char** argv) {
             return 0;
         } else if (arg == "--self-test") {
             self_test_mode = true;
+        } else if (arg == "--self-test-authoring") {
+            test_authoring = true;
+        } else if (arg == "--deps-report" || arg == "--load-plan") {
+            state.open_deps = true;
+            state.pending_tab = 11;
+        } else if (arg == "--check-report") {
+            state.open_check = true;
+            state.pending_tab = 1;
+        } else if (arg == "--templates") {
+            state.pending_tab = 5;
+            state.open_builder = "templates";
+        } else if (arg == "--batch") {
+            if (!next(state.create.spec)) return 2;
+            state.pending_tab = 5;
+            state.open_builder = "batch";
+        } else if (arg == "--self-test-locale") {
+            test_locale = true;
+        } else if (arg == "--self-test-install") {
+            test_install = true;
+        } else if (arg == "--locale-report") {
+            state.open_locale = true;
+            state.pending_tab = 12;
         } else if (arg == "--relink") {
             if (!next(state.bridge.relink)) return 2;
         } else if (arg == "--ports") {
@@ -3334,13 +3543,15 @@ int main(int argc, char** argv) {
             else if (key == "ports" || key == "移植工具") index = 8;
             else if (key == "run" || key == "运行") index = 9;
             else if (key == "diagnostics" || key == "diag" || key == "诊断") index = 10;
+            else if (key == "load-plan" || key == "dependencies" || key == "加载计划") index = 11;
+            else if (key == "locales" || key == "locale" || key == "本地化") index = 12;
             else if (!key.empty() && std::all_of(key.begin(), key.end(), [](unsigned char c) { return std::isdigit(c); })) {
                 const int parsed = std::atoi(key.c_str());
-                if (parsed >= 0 && parsed <= 10) index = parsed;
+                if (parsed >= 0 && parsed <= 12) index = parsed;
             }
             if (index < 0) {
                 std::fprintf(stderr,
-                             "rmworkbench: --tab expects 0..10 or manifest/check/audit/inspect/files/builder/pack/catalog/ports/run/diagnostics\n");
+                             "rmworkbench: --tab expects 0..12 or manifest/check/audit/inspect/files/builder/pack/catalog/ports/run/diagnostics/load-plan/locales\n");
                 return 2;
             }
             state.active_tab = index;
@@ -3357,7 +3568,21 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (test_install) return rmwb::test_install();
     auto_detect_launch_paths(state);
+    if (test_authoring) {
+        scan_mods(state);
+        return state.create.self_test(state.bridge) && state.deps.self_test(state.bridge, state.mods) ? 0 : 1;
+    }
+    if (test_locale) {
+        scan_mods(state);
+        if (state.selected < 0) {
+            std::fprintf(stderr, "locale self-test: no mod.ini under %s\n", state.workspace.c_str());
+            return 1;
+        }
+        select_locale_mod(state);
+        return state.locale.self_test(state.bridge, state.mods[state.selected]) ? 0 : 1;
+    }
     if (self_test_mode) return self_test(state);
     if (!screenshot_path.empty() && frames <= 0) frames = 3;
 
@@ -3390,7 +3615,7 @@ int main(int argc, char** argv) {
     {
         std::string font_path = state.cjk_font;
         std::error_code ec;
-        if (!font_path.empty() && !fs::is_regular_file(font_path, ec)) font_path.clear();
+        if (!font_path.empty() && !fs::is_regular_file(fs::u8path(font_path), ec)) font_path.clear();
         if (font_path.empty() && !no_cjk_font) font_path = pick_cjk_font();
         if (!font_path.empty()) {
             if (io.Fonts->AddFontFromFileTTF(font_path.c_str(), 17.0f, nullptr, io.Fonts->GetGlyphRangesChineseFull()) != nullptr) {
@@ -3429,7 +3654,7 @@ int main(int argc, char** argv) {
         }
         if (match < 0) {
             for (int i = 0; i < static_cast<int>(state.mods.size()); ++i) {
-                if (fs::path(state.mods[i]).filename().string() == initial_select || relative_label(state, state.mods[i]) == initial_select) {
+                if (fs::u8path(state.mods[i]).filename().u8string() == initial_select || relative_label(state, state.mods[i]) == initial_select) {
                     match = i;
                     break;
                 }
@@ -3444,11 +3669,17 @@ int main(int argc, char** argv) {
     }
     if (!state.bridge.relink.empty()) {
         std::error_code ec;
-        if (fs::is_directory(state.bridge.relink, ec)) ensure_catalog(state);
+        if (fs::is_directory(fs::u8path(state.bridge.relink), ec)) ensure_catalog(state);
+    }
+    if (state.open_deps) state.deps.report(state.bridge, state.mods);
+    if (state.open_check && state.selected >= 0) run_check(state);
+    if (state.open_locale && state.selected >= 0) {
+        if (initial_select.empty()) select_locale_mod(state);
+        state.locale.report(state.bridge, state.mods[state.selected]);
     }
     if (!state.bridge.ports.empty()) {
         std::error_code ec;
-        if (fs::is_directory(state.bridge.ports, ec)) run_ports_list(state);
+        if (fs::is_directory(fs::u8path(state.bridge.ports), ec)) run_ports_list(state);
     }
 
     bool done = false;
@@ -3460,7 +3691,12 @@ int main(int argc, char** argv) {
             if (event.type == SDL_EVENT_QUIT) done = true;
             if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && event.window.windowID == SDL_GetWindowID(window)) done = true;
         }
-        if (frames > 0 && frame >= frames) done = true;
+        if (done || (frames > 0 && frame >= frames)) break;
+        {
+            std::lock_guard<std::mutex> guard(dialog_mutex);
+            for (const auto& item : dialog_results) apply_selection(state, item.first, item.second);
+            dialog_results.clear();
+        }
         ImGui_ImplSDLRenderer3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();

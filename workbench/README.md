@@ -1,17 +1,36 @@
-# RM Workbench（M2 + M3）
+# RM Workbench
 
 `rmworkbench` 是 MHGUXX-Relink **Runtime Mods（RM API）** 作者的桌面工作台，C++17 + Dear ImGui 1.92.8 + SDL3（SDL_Renderer3；跨平台：Linux / Windows）。它不复制 SDK 规则，所有目录/检查/体检/诊断逻辑通过 `python -m rmtool ... --json` 调用本仓库的 Python CLI。
 
-## 功能（M2 + M3）
+## 创作流程 · Authoring
+
+1. 指定可信的 Relink 源码目录和自己的工作区，点击「重新加载」。在「构建」里选择「模板」「单条内容」或「JSON 批量构建」。输出目录默认是当前目录下的 `rmtool-out`。生成后切到输出目录再重新加载。
+2. 「加载计划」用 `rmtool load-plan` 检查整个工作区的模组，按编号显示预计顺序。「诊断」中的 `rmtool deps` 从选中的单个模组出发，检查它及同级目录中的依赖。切换到「检查」查看单个模组的 SDK 诊断和修复建议。预检只读磁盘上的文件，编辑后先保存。
+3. 「本地化」可预览将补齐或替换的键。用「运行」页安装前请检查来源和目录，并仅加载可信模组。
+
+Select a trusted Relink checkout. Open Builder to choose a template, a single entry or a JSON batch. Reload the output folder to see new mods. Load plan (`rmtool load-plan`) checks the scanned workspace. Diagnostics (`rmtool deps`) traces the selected mod and its sibling dependencies. Check shows per-mod SDK diagnostics and matching fixes. Review the Locales preview before writing.
+
+| 启动参数 / Flag | 用途 / Action |
+| --- | --- |
+| `--templates` | 打开模板列表 / Browse SDK templates |
+| `--batch examples/workshop-kit.json` | 预览清单 / Preview the specification without building |
+| `--load-plan` / `--deps-report` | 检查工作区依赖 / Check workspace dependencies |
+| `--check-report` | 检查选中模组 / Validate the selected mod |
+| `--self-test-authoring` | 只读测试模板和依赖 / Headless template and dependency checks |
+
+详见[创作指南 / Authoring guide](../docs/AUTHORING.md)。
+
+## 功能
 
 - **项目/Mod 列表**：扫描 Workspace 下的 `mod.ini`（单个 mod 目录、`runtime_mods/` 或 Relink `examples/` 均可），显示 `id [kind] - name`。
 - **Manifest 标签页**：查看/编辑 `mod.ini`，`Save mod.ini` 写回文件（纯文本编辑；保存后建议重新 Check）。
 - **Check 标签页**：运行 `rmtool check --json`，按目标显示 errors/warnings 与原始 `rmod_check` 输出。
+- **本地化（Locales）标签页**：选定参考语言和目标语言，检查 `locales/*.ini`，预览缺失键，确认后写入。详见[补齐语言文件](#补齐语言文件)。
 - **Audit 标签页**：运行 `rmtool audit --json`，显示风险等级（high/medium/low）、errors/warnings、按严重度/类别分组的命中位置（`file:line`）与文件列表；只读、不阻止加载。
 - **Inspect 标签页**：运行 `rmtool inspect --json`，显示 Lua 入口、WASM imports/exports（含未知导入）、Native 格式/符号检查、AOT 提示与错误/警告。
-- **诊断（Diagnostics）标签页（M3，11 个标签页之一）**：选中 mod 后打开/切换 mod 时自动清空并刷新（`Refresh all diagnostics` 可手动重跑）；三个分区：
+- **诊断（Diagnostics）标签页（M3）**：选中 mod 后打开/切换 mod 时自动清空并刷新（`Refresh all diagnostics` 可手动重跑）；三个分区：
   - **Explain check**：`rmtool explain --check <mod> --json`（退出码 1 仍返回有效 JSON）；逐条显示 error/warning 消息、主题 `[id] title`、`cause` / `fix` / `see`；若某主题缺 `cause`/`fix`，回退调用 `rmtool explain <id> --json` 补齐（本会话缓存），仍缺则只显示标题；无匹配主题显示 `(no topic match)`；同时显示 `returncode` 与 0 错误/警告状态。
-  - **Locale report**：`rmtool locale report <mod> --json`（有缺键/空值/缺失语言时退出码 1，仍解析 JSON；缺 `locales/` 或 CLI 错误时显示友好错误摘要）；显示参考语言、已存在语言、键数，逐语言 `missing` / `extra` / `empty` / `duplicates` / `parse_errors`（或 `(clean)`）、缺失语言、errors/warnings。按钮：**Fill dry-run**（`locale fill <mod> --json`，只显示将补键，不写文件）；**Fill missing keys (write)**（`locale fill <mod> --write --json`，**显式写入**现有 `locales/*.ini`，显示结果后自动重跑 report）。不传 `--create`（缺失语言文件请用 CLI `locale fill ... --create`）；写入只追加参考语言缺失键并带 TODO 注释，不翻译。
+  - **Locale report** 使用 `rmtool locale report <mod> --json`。显示参考语言、缺失或多余的键、空值、重复、解析错误与警告。点击 **Fill dry-run** 预览从 `en.ini` 补齐到现有语言的键。确认 **Fill missing keys (write)** 的写入弹窗后，工作台会再次比对预览。计划发生变化、源码页有未保存的语言文件或没有新增键时均不会写入。成功后自动刷新报告。
   - **Deps**：`rmtool deps <mod> --json`（依赖/版本范围/冲突/load_order 分析；退出码 1 仍为有效 JSON）；显示分析的模组及版本、加载顺序、顺序约束（after/before）、依赖边（`OK` / `MISSING` / `UNSAT`，可选依赖、已装版本、issue）、冲突（`CONFLICT`）、issues（error/warning）、cycles 及 errors/warnings 摘要。若 `rmtool deps` 尚未接入 CLI，面板显示 `deps command unavailable...` 及 `rmtool: error: ...` 摘要，不崩溃。
 - **源码（Files）标签页**：列出 mod 目录内 `.lua/.ini/.json/.md/.c/.h/.rs/.toml/.txt` 等文件（深度≤2；跳过 target/build/data 等）；**内置轻量编辑器**：文本文件（≤96KB）可直接编辑（`InputTextMultiline`），`Save file` 显式保存、`Reload file` 重读、`[已修改]` 标记；二进制/超限只读预览。可选外部编辑器（`--editor` / `RM_WORKBENCH_EDITOR`，留空则系统默认程序打开）；`Refresh files` / `Open folder`。切换文件时未保存修改会丢弃并记日志。
 - **构建（Builder）标签页（M3）**：选择 `item`/`armor`/`weapon`，填写 Mod ID、原生 ID、名称、描述、输出目录与内容键，以及按类型字段（item: icon/rarity/sell/max carry；armor: part/model/price/defense；weapon: kind/attack/kire/model/price/rarity）；点击 **Generate content mod** 调 `rmtool content new` 生成完整 Lua 内容模组（`mod.ini`、`main.lua`、`lib/`、`README.md`）并自动 `rmod_check`；显示输出，`Open output folder` 打开输出目录。
@@ -24,7 +43,7 @@
   - `menu` / `map-port` 仍通过下方自定义命令（`menu ...`、`map-port ...`、`run <tool> ...`）；自定义命令按 shell 风格引号拆分后原样透传（相对路径相对 Monster-Ports 根目录；首 token 仅允许 `info/list/check/render/reserve/build/menu/map-port/run`）。输出显示在页内。
 - **Run 标签页（本地运行回路）**：
   - `Relink executable` / `Game root`（默认自动探测 `<relink>/build/mhguxx-relink[.exe]` 与其目录；可用 `--relink-exe`/`--game-dir` 覆盖，`...` 选文件/目录）。
-  - **Install selected mod → runtime_mods**：把当前 mod 目录复制到 `<game>/runtime_mods/<id>`（已存在需勾选 `Overwrite installed mod`；不自动改存档/不写 `enabled.txt`）；重启 Relink 生效。
+  - **Install selected mod → runtime_mods**：把当前模组复制到 `<game>/runtime_mods/<源目录名>`。同路径、父子嵌套、链接或目录联接、缺少常规 `mod.ini` 的已有目标会被拒绝。覆盖前需勾选 `Overwrite installed mod`。先在游戏根目录暂存完整副本，再切换目录。切换失败时尝试回退，日志会提示无法恢复的备份路径。覆盖成功后，旧版保留在 `<game>/.rmworkbench-install-*/previous/<源目录名>/`，可按运行页和日志显示的路径找回。安装不改存档或 `enabled.txt`，重启 Relink 生效。
   - **Launch Relink**：detached 启动 exe（cwd=game root），stdout/stderr 重定向到 `.work/workbench-logs/relink-YYYYMMDD-HHMMSS.log`（不写 `/tmp`）；**Refresh log** 读尾部（最多 16KB）显示在 Run 页；**Auto refresh (0.75s)** 自动轮询（默认开）并高亮错误（红）/警告/hint（黄）行（最多 400 行）；**Open log file** / **Open game folder** 用系统默认程序打开。
   - Manifest/Ports/Run 页提供 **Open folder / Open mod folder**（`SDL_OpenURL file://…`，系统文件管理器/默认程序）。
 - **文件夹选择**：Relink / Workspace / Ports / Game root 路径旁 `...` 调 SDL3 原生目录选择；Relink exe 用原生文件选择（取消/不可用不影响已有路径）。
@@ -32,9 +51,40 @@
 - **主题**：默认深色；`--theme dark|light` 或顶栏 `主题` 按钮 / `Ctrl+T` 切换深/浅色（浅色截图见 `docs/evidence/2026-12-29-m2-workbench-light.png`）。
 - **日志条**：显示命令结果/错误；`Reload` 重新扫描 Workspace 并刷新 catalog。`--ports` 启动自动加载 registry 也会记日志。
 - **键盘快捷键**：`F5` 重载 Workspace + Catalog；`Ctrl+S` 保存（清单页保存 `mod.ini`，源码页保存当前文件）；`Ctrl+T` 切换深/浅主题；`Ctrl+Enter` Check；`Ctrl+Shift+Enter` Inspect；`Ctrl+Shift+A` Audit（需选中 mod；输入框聚焦时也能触发）。
-- **`--tab NAME|N` / `--select MOD|N`**：启动时直达指定详情页（`manifest`/`check`/`audit`/`inspect`/`files`/`builder`/`pack`/`catalog`/`ports`/`run`/`diagnostics` 或 `0..10`）与模组（目录名或 0 起始序号）；用于截图/回归/演示。诊断页可配合 `--tab diagnostics --select hello-f1` 无交互自动运行并显示三项结果。
+- **`--tab NAME|N` / `--select MOD|N`**：启动时直达指定详情页（`manifest`/`check`/`audit`/`inspect`/`files`/`builder`/`pack`/`catalog`/`ports`/`run`/`diagnostics`/`load-plan`/`locales` 或 `0..12`）与模组（目录名或 0 起始序号）；用于截图/回归/演示。诊断页可配合 `--tab diagnostics --select hello-f1` 无交互自动运行并显示三项结果。
 - **`--self-test`**：无窗口自检，顺序为 catalog + inspect + check + audit + api 检索 + **诊断**（`explain --check` 干净路径 + `.work/workbench-selftest/explain-bad` 的非零退出/有效 JSON/主题 `cause`+`fix` 路径；`locale report` 干净路径 + 临时副本的缺键 report/干跑/`--write`/复检，绝不改上游 examples；`deps` 已接入 CLI 时要求干净 `deps=ok`，未接入时打印 `deps=pending` 提示但不失败）+ keygen + **signed pack/verify**（需要 `cryptography`）+ install 到假游戏根 + detached launch/日志捕获 + **Builder 生成 item 模组**；另含纯函数断言：catalog snippet 生成（hooks/events/lua_api/wasm_imports/manifest/exports/content_fields）与 Ports build 表单命令/引号/空字段逻辑。传 `--ports` 时另测 ports list + check + render hunts.tsv + 自定义 ports 命令 `list`。输出形如 `... api_matches=12 explain=ok locale=ok deps=ok ports=6 ports_check=ok ports_render=ok ports_cmd=ok`（未接 deps CLI 时为 `deps=pending`）；临时文件全部在 `.work/workbench-selftest/` 后清理，不写 `/tmp`。
 - **`--screenshot PATH`**：保存最后渲染帧 BMP（隐含 `--frames 3`；用于文档/回归截图；不写 `/tmp`）。保存后可用图像工具转 PNG。
+- **`--self-test-install`**：在 `.work/` 独立夹具中验证同目录、双向嵌套、覆盖保护、备份与交换失败回退。无需游戏目录或 Relink 源码。
+
+### Installation and rollback
+
+The **Run** tab stages the selected mod before installing it into `<game>/runtime_mods/<source-folder>`. Source and destination must be separate directories. Linked files, redirected install targets and existing targets without a regular `mod.ini` are rejected. **Overwrite installed mod** applies to one attempt. The previous folder is retained at `<game>/.rmworkbench-install-*/previous/<source-folder>/`. If switching fails, Workbench attempts to restore it and logs the backup path if recovery fails. Restart Relink to load the change. The installer leaves save files and `enabled.txt` untouched.
+
+Run `rmworkbench --self-test-install` for isolated path and rollback checks in `.work/`. No game installation or Relink checkout is needed.
+
+## 补齐语言文件
+
+1. 选择模组，在「本地化」页选参考语言，默认 `en`。点击「检查语言文件」查看各语言的键数、缺失、多余、空值、重复与解析错误。悬停在非零问题数上可查看对应键名或错误行。报告覆盖已有文件，勾选目标语言后也会列出缺失的目标文件。
+2. 默认仅向已有的其他语言补齐缺失键。勾选目标语言可缩小范围。需要新增语言时同时勾选「新建缺失的语言文件」。需要用参考值替换已有空值时开启「替换已有空值」。已翻译的非空值保留。
+3. 点击「预览补齐」，逐语言核对文件和键名。请先保存或重读源码页中尚未保存的语言文件。点击「写入预览内容」后再点「确认写入」，工作台会重新预览。改动清单有变化时需重新确认。刷新模组或修改选项后，旧预览失效。
+4. 写入后会刷新报告。在源码页逐项翻译补齐的参考文本。键完整只代表结构检查通过，无法判断翻译质量。
+
+### Locales
+
+Select a reference language (default `en`) and run **Run report** to inspect all language files. Hover over issue counts for details. **Preview fill** lists the proposed keys without writing. By default it targets existing languages other than the reference. Select specific languages to narrow the scope, enable **Create missing files** to add languages, or opt into **Replace empty values**. Nonempty translations are preserved.
+
+In **Diagnostics**, use **Fill dry-run** and confirm **Fill missing keys (write)** to copy missing English keys to existing languages. In **Locales**, save or reload pending locale edits in **Files** before choosing **Apply preview…** and confirming **Write files**. A changed plan requires another review. Translate the copied text in **Files** after the report refreshes.
+
+The following two commands require a mod with `mod.ini` and `locales/en.ini`. Neither command writes translations or requires a Relink checkout. With multiple mods, the localized `hello-f1` example is preferred.
+
+```bash
+# 仅检查本地化桥接，预览向 ja 添加缺失键及替换空值
+# Headless report and dry-run for ja, including creation and empty-value replacement
+./build-workbench/rmworkbench --self-test-locale --workspace /path/to/mod
+
+# 打开本地化页并运行只读报告 / Open the Locales tab with a report
+./build-workbench/rmworkbench --locale-report --workspace /path/to/mod
+```
 
 ## 构建
 
@@ -76,14 +126,13 @@ ImGui 1.92.8（核心 + SDL3 + SDLRenderer3 后端 + `imgui_stdlib`）与 nlohma
 
 - `--relink` 也可用 `MHGUXX_RELINK`，`--workspace` 默认当前目录；`--rmtool-root` 默认编译期源码目录，也可用 `RMTOOL_HOME`；`--python` 默认 `python3`（Linux）/`python`（Windows），也可用 `RMTOOL_PYTHON`。`--ports` 也可用 `MHGUXX_MONSTER_PORTS`；启动时若该路径有效会自动执行一次 `ports list`（仅只读）。
 - 截图/回归：`SDL_VIDEODRIVER=offscreen SDL_RENDER_DRIVER=software ./rmworkbench --screenshot shot.bmp --frames 3 --relink ... --workspace ... [--tab diagnostics --select hello-f1]`（Linux；诊断页自动运行，`--frames 3` 取第三帧即可看到结果；建议 `--frames 5` 更稳）。
-- **不会写 `imgui.ini`**（`io.IniFilename = nullptr`），不写 `/tmp`；仅在你点击 Save / Pack / Install / Launch / Fill missing keys (write) / Run build 时写对应文件（`mod.ini` / `.rmod` / game `runtime_mods` / `.work/workbench-logs` / `locales/*.ini` / `--out` 目录由 Monster-Ports 写入）；不执行 mod 代码（WASM/Native 仅静态读取）。
-- 诊断页的 Explain/Locale report/Deps 默认只读；唯一会修改工作区文件的诊断动作是 **Fill missing keys (write)**（写入 `locales/*.ini`，有明确按钮与 tooltip）；`Fill dry-run` 不写文件。
+- **不会写 `imgui.ini`**（`io.IniFilename = nullptr`）。本地化报告和预览只读，确认后才会修改语言文件。保存、生成、打包、安装、启动和自检等操作会按相应功能写入文件。工作台对 WASM 和 Native 仅做静态读取。
 
-## 已知限制（M2 + M3）
+## 已知限制
 
 - **诊断页**一次只针对当前选中 mod；Explain 仅封装 `rmtool explain --check`（主题浏览/单条查询请用 CLI `rmtool explain --list` / `rmtool explain <text>`）；跨 mod 批量诊断未做。
-- **Locale fill** 不创建缺失语言文件（未传 `--create`，缺失语言文件由 report 列为错误；需要时用 CLI `locale fill MOD --create --write`）；写入内容为参考语言文本 + TODO 注释，不自动翻译；写入后不会自动备份（git 可追踪）；`Fill missing keys (write)` 无二次确认对话框，点击即写。
-- **Deps** 依赖 `rmtool deps` CLI（现已接入；若在缺少该子命令的 CLI 下，面板显示错误摘要、`--self-test` 输出 `deps=pending` 且不失败；接入后自检要求选中 mod 的 deps 报告 `ok=true`，否则失败）。deps 只分析目标 mod 及其同级 siblings 依赖闭包，不做跨目录/已安装 runtime_mods 的图分析。
+- **Locale fill** 在诊断页只补齐已有语言文件中的缺失键。新建语言文件、更改参考语言或替换空值请使用「本地化」页。两处写入都需要预览和确认。填入的是参考文本，需要后续翻译。
+- **Deps** 在诊断页只分析选中模组及同级依赖。需要检查整个工作区时，请使用「加载计划」。旧版 CLI 缺少 `deps` 时，诊断页提示命令不可用，自检显示 `deps=pending`。
 - **API Copy snippet** 只复制到剪贴板，不直接插入文件/编辑器；lua_api 分节条目是 `rmtool catalog` 中的名称（通常不带 `rm.` 前缀），因此生成 `-- TODO: rm support for <entry>`，仅当条目本身以 `rm.` 开头时原样复制；manifest 复制 `sample` 样例值而非整行 `key = sample`；hooks/events 生成的是最小模板（含 TODO 占位），运行前需自行补全逻辑。
 - **Ports build 表单**只覆盖 `build`（`menu`/`map-port` 仍用自定义命令）；不做本地 `04_assets`/工具链/NDK 预校验（由 `build_port.py` 报错并显示输出）；`Out` 必须是新目录；相对路径相对 Monster-Ports 根目录；`--sdk` 需包含 `mod_native.h`（本机 Relink 为 `<relink>/runtime`）；`--root` 需本地 4G/GU 资源布局；仅登记而无 `ports/<module>/recipe.py` 的模块会被 `build_port.py` 以 `invalid choice` 拒绝（表单下拉已标注 `(no recipe)`）；未实际运行构建（自检仅验证命令生成与既有 ports 调用；真实构建需本机资源与工具链）。
 - **M3 构建器**目前 Workbench 表单覆盖 item/armor/weapon 的基础单级字段（`rmtool content new` 在 CLI 侧新增的本地化/多级武器/多级防御等参数尚未暴露到表单；用 CLI 或后续版本）。
