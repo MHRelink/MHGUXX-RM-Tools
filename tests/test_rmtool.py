@@ -2194,5 +2194,369 @@ class ReleaseCiCliTest(unittest.TestCase):
         self.assertIn("--mod-path", proc.stderr)
 
 
+class CoexistCliTest(unittest.TestCase):
+    """CLI tests for the M4 optional read-only ``coexist`` subcommand.
+
+    Pure temp fixtures (no game data, no Forge code, no real Relink checkout).
+    The subcommand must not require ``--relink`` or write anything.
+    """
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="rmtool-cli-coexist-", dir=str(TMP_ROOT))
+        self.tmp = Path(self._tmp.name)
+        self.env = os.environ.copy()
+        for name in ("MHGUXX_RELINK", "MHGUXX_MONSTER_PORTS", "RMTOOL_TEST_REAL_RELINK"):
+            self.env.pop(name, None)
+        self.env["PYTHONUTF8"] = "1"
+        pythonpath = self.env.get("PYTHONPATH", "")
+        if str(REPO) not in pythonpath.split(os.pathsep):
+            self.env["PYTHONPATH"] = str(REPO) + (os.pathsep + pythonpath if pythonpath else "")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    # ------------------------------------------------------------------ helpers
+
+    def run_cli(
+        self, *args: str, cwd: Path | None = None, env: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, "-m", "rmtool", *args],
+            cwd=str(cwd or REPO),
+            env=self.env if env is None else env,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+
+    def write_mod(self, root: Path, folder: str, *, kind: str = "lua") -> Path:
+        mod = root / folder
+        mod.mkdir(parents=True, exist_ok=True)
+        (mod / "mod.ini").write_text(
+            f"[mod]\nid = {folder.rsplit('/', 1)[-1]}\nversion = 1.0.0\nkind = {kind}\n",
+            encoding="utf-8",
+        )
+        return mod
+
+    def write_file(self, path: Path, data: bytes | str = b"fake") -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(data, bytes):
+            path.write_bytes(data)
+        else:
+            path.write_text(data, encoding="utf-8")
+        return path
+
+    def snapshot(self, root: Path) -> list[tuple[str, int, int, int]]:
+        rows: list[tuple[str, int, int, int]] = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames.sort()
+            filenames.sort()
+            for name in dirnames + filenames:
+                path = Path(dirpath) / name
+                info = path.lstat()
+                rows.append((path.relative_to(root).as_posix(), info.st_mode, info.st_size, info.st_mtime_ns))
+        return rows
+
+    # ------------------------------------------------------------------ help / dispatch
+
+    def test_coexist_help_and_top_level_listing(self) -> None:
+        proc = self.run_cli("coexist", "--help")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        for needle in (
+            "usage: rmtool coexist [-h] [--json] [PATH ...]",
+            "PATH",
+            "--json",
+            "Read-only",
+            "Forge",
+            "mod.ini",
+            ".nro",
+            "recomplauncher.json",
+            "never writes",
+            "validates Forge",
+            "rmtool check",
+            "audit",
+            "deps",
+            "FORGE-COEXISTENCE",
+            "default: current directory",
+            "when the scan completes",
+            "for missing/invalid/unreadable roots",
+        ):
+            self.assertIn(needle, proc.stdout, needle)
+        proc = self.run_cli("--help")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("coexist", proc.stdout)
+        self.assertIn("read-only scan for Forge artifacts and RM mods", proc.stdout)
+        # A typo'd command is still rejected by argparse.
+        proc = self.run_cli("coexistx")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("invalid choice", proc.stderr)
+
+    # ------------------------------------------------------------------ scan results / exit 0
+
+    def test_coexist_mixed_json_human_and_option_order(self) -> None:
+        game = self.tmp / "game"
+        self.write_mod(game, "runtime_mods/hello-f1", kind="lua")
+        self.write_file(game / "mods" / "ForgeBench" / "romfs" / "nativeNX" / "plugins" / "forgebench.nro", b"\x7fNRO0 fake")
+        self.write_file(game / "mods" / "nativeNX" / "plugins" / "loose.nro", b"\x7fNRO0 fake")
+        self.write_file(game / "recomplauncher.json", "{}\n")
+
+        proc = self.run_cli("coexist", str(game), "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        payload = json.loads(proc.stdout)
+        self.assertEqual(
+            list(payload.keys()),
+            ["tool", "command", "ok", "roots", "rm", "forge", "both_present", "warnings", "errors"],
+        )
+        self.assertEqual(payload["tool"], "rmtool 0.1.0")
+        self.assertEqual(payload["command"], "coexist")
+        self.assertIs(payload["ok"], True)
+        self.assertEqual(payload["roots"], [str(game.resolve())])
+        self.assertEqual(list(payload["rm"].keys()), ["count", "mods", "dirs"])
+        self.assertEqual(payload["rm"]["count"], 1)
+        self.assertEqual(payload["rm"]["mods"][0]["id"], "hello-f1")
+        self.assertEqual(payload["rm"]["mods"][0]["kind"], "lua")
+        self.assertEqual(payload["rm"]["dirs"], [str((game / "runtime_mods").resolve())])
+        self.assertEqual(list(payload["forge"].keys()), ["count", "artifacts", "dirs"])
+        self.assertEqual(payload["forge"]["count"], 6)  # 2 nro + mods-dir + 2 plugins-dir + launcher
+        self.assertEqual(
+            [artifact["type"] for artifact in payload["forge"]["artifacts"]],
+            ["nro", "nro", "mods-dir", "plugins-dir", "plugins-dir", "launcher-metadata"],
+        )
+        self.assertIs(payload["both_present"], True)
+        self.assertEqual(len(payload["warnings"]), 4)
+        self.assertIn("launcher metadata detected", payload["warnings"][0])
+        self.assertIn("both Runtime Mods (1) and Forge artifacts (5) detected", payload["warnings"][1])
+        self.assertIn("rm.OVERRIDE", payload["warnings"][2])
+        self.assertIn("read-only coexistence check only", payload["warnings"][3])
+        self.assertEqual(payload["errors"], [])
+
+        # --json may come before or after PATH; both produce the same report.
+        proc_before = self.run_cli("coexist", "--json", str(game))
+        self.assertEqual(proc_before.returncode, 0, proc_before.stderr)
+        self.assertEqual(json.loads(proc_before.stdout), payload)
+
+        proc = self.run_cli("coexist", str(game))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        for needle in (
+            "coexist: read-only Forge/RM coexistence scan",
+            "roots: " + str(game.resolve()),
+            "RM mods: 1",
+            "  - hello-f1  kind=lua  ",
+            "Forge artifacts: 6",
+            "both_present: yes",
+            "warnings:",
+            "launcher metadata detected",
+            "both Runtime Mods (1) and Forge artifacts (5) detected",
+            "review conflicts manually",
+            "rm.OVERRIDE",
+            "Read-only: detects artifacts only; never writes, loads, executes or validates Forge",
+            "只读检测：不修改、不加载、不验证 Forge",
+            "rmtool check MOD_DIR | rmtool audit MOD_DIR | rmtool deps ROOT",
+            "MHGUXX-Relink docs/FORGE-COEXISTENCE.md",
+            "  - Both present: review conflicts manually",
+            "coexist: OK (read-only scan; warnings do not fail; both_present is informational)",
+        ):
+            self.assertIn(needle, proc.stdout, needle)
+
+    def test_coexist_rm_only_forge_only_multi_root_and_empty(self) -> None:
+        rm_root = self.tmp / "rm-game"
+        self.write_mod(rm_root, "runtime_mods/demo", kind="lua")
+        legacy_root = self.tmp / "legacy"
+        self.write_file(
+            legacy_root / "mods" / "ForgeBench" / "romfs" / "nativeNX" / "plugins" / "forgebench.nro",
+            b"\x7fNRO0 fake",
+        )
+        empty = self.tmp / "empty"
+        empty.mkdir()
+
+        # RM-only: exit 0, no warnings, both_present false.
+        proc = self.run_cli("coexist", str(rm_root), "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        payload = json.loads(proc.stdout)
+        self.assertIs(payload["ok"], True)
+        self.assertIs(payload["both_present"], False)
+        self.assertEqual(payload["rm"]["count"], 1)
+        self.assertEqual(payload["forge"]["count"], 0)
+        self.assertEqual(payload["warnings"], [])
+        self.assertEqual(payload["errors"], [])
+        proc = self.run_cli("coexist", str(rm_root))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Forge artifacts: 0", proc.stdout)
+        self.assertIn("both_present: no", proc.stdout)
+        self.assertIn("warnings: none", proc.stdout)
+        self.assertIn("coexist: OK", proc.stdout)
+
+        # Forge-only: exit 0, no warnings, both_present false.
+        proc = self.run_cli("coexist", str(legacy_root), "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        payload = json.loads(proc.stdout)
+        self.assertIs(payload["ok"], True)
+        self.assertIs(payload["both_present"], False)
+        self.assertEqual(payload["rm"]["count"], 0)
+        self.assertEqual(payload["forge"]["count"], 3)  # nro + mods-dir + plugins-dir
+        self.assertEqual(payload["warnings"], [])
+        proc = self.run_cli("coexist", str(legacy_root))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("RM mods: 0", proc.stdout)
+        self.assertIn("both_present: no", proc.stdout)
+        self.assertIn("warnings: none", proc.stdout)
+
+        # Multiple roots: both present -> exit 0 (informational), warnings only.
+        proc = self.run_cli("coexist", str(rm_root), str(legacy_root), "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        payload = json.loads(proc.stdout)
+        self.assertIs(payload["ok"], True)
+        self.assertIs(payload["both_present"], True)
+        self.assertEqual(payload["roots"], [str(rm_root.resolve()), str(legacy_root.resolve())])
+        self.assertEqual(payload["rm"]["count"], 1)
+        self.assertEqual(payload["forge"]["count"], 3)
+        self.assertEqual(len(payload["warnings"]), 3)
+        self.assertIn("both Runtime Mods (1) and Forge artifacts (3) detected", payload["warnings"][0])
+        self.assertEqual(payload["errors"], [])
+        proc = self.run_cli("coexist", str(rm_root), str(legacy_root))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("both_present: yes", proc.stdout)
+        self.assertIn("warnings:", proc.stdout)
+        self.assertIn("coexist: OK", proc.stdout)
+
+        # Empty directory: scan completes with 0/0 and an informational warning, exit 0.
+        proc = self.run_cli("coexist", str(empty), "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        payload = json.loads(proc.stdout)
+        self.assertIs(payload["ok"], True)
+        self.assertEqual(payload["rm"], {"count": 0, "mods": [], "dirs": []})
+        self.assertEqual(payload["forge"], {"count": 0, "artifacts": [], "dirs": []})
+        self.assertIs(payload["both_present"], False)
+        self.assertEqual(
+            payload["warnings"],
+            ["no Runtime Mods (mod.ini) or Forge plugin/mod artifacts detected under the scanned roots"],
+        )
+        proc = self.run_cli("coexist", str(empty))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("RM mods: 0", proc.stdout)
+        self.assertIn("no Runtime Mods (mod.ini) or Forge plugin/mod artifacts detected", proc.stdout)
+        self.assertIn("coexist: OK", proc.stdout)
+
+    # ------------------------------------------------------------------ fatal (exit 2)
+
+    def test_coexist_fatal_missing_file_and_json(self) -> None:
+        missing = self.tmp / "missing"
+        good = self.tmp / "good"
+        good.mkdir()
+        file_path = self.write_file(self.tmp / "not-a-dir.txt", "x\n")
+
+        # Human fatal: exit 2, error on stderr, nothing on stdout.
+        proc = self.run_cli("coexist", str(missing))
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stdout, "")
+        self.assertTrue(proc.stderr.startswith("rmtool: error: root not found: " + str(missing)), proc.stderr)
+
+        # JSON fatal: exit 2, stderr error line, schema-complete error report on stdout.
+        proc = self.run_cli("coexist", str(missing), "--json")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("rmtool: error: root not found: " + str(missing), proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(
+            list(payload.keys()),
+            ["tool", "command", "ok", "roots", "rm", "forge", "both_present", "warnings", "errors"],
+        )
+        self.assertIs(payload["ok"], False)
+        self.assertEqual(payload["roots"], [])
+        self.assertEqual(payload["rm"], {"count": 0, "mods": [], "dirs": []})
+        self.assertEqual(payload["forge"], {"count": 0, "artifacts": [], "dirs": []})
+        self.assertIs(payload["both_present"], False)
+        self.assertEqual(payload["warnings"], [])
+        self.assertEqual(payload["errors"], ["root not found: " + str(missing)])
+
+        # A file is not a directory -> fatal 2 (human and JSON).
+        proc = self.run_cli("coexist", str(file_path))
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("root is not a directory: " + str(file_path), proc.stderr)
+        proc = self.run_cli("coexist", "--json", str(file_path))
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("root is not a directory: " + str(file_path), proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertIs(payload["ok"], False)
+        self.assertEqual(payload["errors"], ["root is not a directory: " + str(file_path)])
+
+        # Multiple roots where one is missing: fatal 2; valid roots are still listed.
+        proc = self.run_cli("coexist", str(good), str(missing), "--json")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("rmtool: error: root not found: " + str(missing), proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertIs(payload["ok"], False)
+        self.assertEqual(payload["roots"], [str(good.resolve())])
+        self.assertEqual(payload["errors"], ["root not found: " + str(missing)])
+
+        # Empty PATH argument is invalid too.
+        proc = self.run_cli("coexist", "", "--json")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("empty root path", proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertIs(payload["ok"], False)
+        self.assertEqual(payload["errors"], ["empty root path"])
+
+    # ------------------------------------------------------------------ cwd / relative / symlinks / read-only
+
+    def test_coexist_default_relative_paths_and_no_relink_required(self) -> None:
+        work = self.tmp / "work"
+        game = work / "game"
+        self.write_mod(game, "runtime_mods/demo", kind="lua")
+
+        # No PATH -> current directory "."; a bogus MHGUXX_RELINK must not matter (no --relink).
+        env = {**self.env, "MHGUXX_RELINK": str(self.tmp / "no-such-relink")}
+        before = self.snapshot(game)
+        proc = self.run_cli("coexist", "--json", cwd=game, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["roots"], [str(game.resolve())])
+        self.assertEqual(payload["rm"]["count"], 1)
+        self.assertEqual(payload["rm"]["dirs"], [str((game / "runtime_mods").resolve())])
+        self.assertEqual(payload["forge"]["count"], 0)
+        self.assertIs(payload["both_present"], False)
+        self.assertEqual(payload["errors"], [])
+        self.assertEqual(self.snapshot(game), before, "coexist CLI modified the scanned tree")
+
+        proc = self.run_cli("coexist", cwd=game, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("roots: " + str(game.resolve()), proc.stdout)
+        self.assertIn("RM mods: 1", proc.stdout)
+        self.assertIn("Forge artifacts: 0", proc.stdout)
+        self.assertIn("both_present: no", proc.stdout)
+
+        # Relative PATH resolves against the current working directory.
+        proc = self.run_cli("coexist", "game", "--json", cwd=work)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["roots"], [str(game.resolve())])
+        self.assertEqual(payload["rm"]["count"], 1)
+        self.assertEqual(payload["warnings"], [])
+
+        # A symlink loop in the scanned tree is skipped (never followed, never hangs).
+        try:
+            os.symlink(str(game), str(game / "runtime_mods" / "loop"), target_is_directory=True)
+        except OSError:
+            pass  # symlinks unavailable (e.g. unprivileged Windows): loop assertion skipped
+        else:
+            proc = self.run_cli("coexist", "game", "--json", cwd=work)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["rm"]["count"], 1)  # real mod only, not via the loop
+            self.assertEqual(len(payload["warnings"]), 1)
+            self.assertIn("symlink", payload["warnings"][0])
+            self.assertIn("not followed", payload["warnings"][0])
+            self.assertIn(str(game.resolve() / "runtime_mods" / "loop"), payload["warnings"][0])
+            self.assertEqual(payload["errors"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

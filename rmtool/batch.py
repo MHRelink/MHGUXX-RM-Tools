@@ -1,10 +1,11 @@
-"""Build one Lua mod from a JSON list of declarations, publishing only on SDK success."""
+"""Build one Lua mod from a JSON list of item/armor/weapon/style declarations, publishing only on SDK success."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -17,6 +18,13 @@ from .relink import RelinkError, RelinkRepo
 _METADATA = {"mod_id", "mod_name", "author", "mod_description"}
 _MOD_TEXT_METADATA = ("mod_name", "author", "mod_description")
 _COMMON = {"type", "id", "name", "description", "name_locales", "description_locales", "content_key"}
+# Style entries have no native integer ID; ``_style_entry`` resolves their content key before
+# validating the remaining fields.  ``_STYLE_ALLOWED`` is what remains after ``id``/``key`` are
+# consumed (``key`` is a style-only alias for ``content_key``).
+_STYLE_FIELDS = {"base", "kinds", "art_slots", "arts", "style_id"}
+_STYLE_ALLOWED = (_COMMON - {"id"}) | _STYLE_FIELDS
+# A style ``id`` slug is lowercased into ``<mod-id-lower>:style/<slug>``; it never contains ':'.
+_STYLE_SLUG_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,47}")
 # The JSON field names follow the CLI. Reuse its scalar broadcast and per-level validation.
 _LEVEL_FIELDS = {
     "attack": "attacks", "defense": "defenses", "kire_type": "kire_types",
@@ -32,9 +40,23 @@ _FIELDS = {
 def add_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentParser:
     parser = subparsers.add_parser(
         "batch", help="build one Lua content mod from a JSON specification and check before publishing",
-        description='Example: {"mod_id":"kit","entries":[{"type":"item","id":5301,"name":"Seal"}]}',
+        description=(
+            'Example: {"mod_id": "kit", "entries": [{"type": "item", "id": 5301, "name": "Seal"}, '
+            '{"type": "style", "name": "Valor LS", "base": "valor", "kinds": ["ls"]}]}. '
+            "Entry types: item, armor, weapon, style. item/armor/weapon require an integer native id. "
+            "Style entries have no native id: content_key (or the key alias) gives a full namespace:path key; "
+            "a string id slug is lowercased and appended as <mod>:style/<slug>; omitting all three uses "
+            "<mod>:style/<n> (n is the 1-based style occurrence in entries), where <mod> is the lowercased mod id. "
+            "Style fields: "
+            "name/name_locales, description/description_locales, base (name or 0..5), kinds (alias, 7..21 or array), "
+            "art_slots (0..3), arts (ID or array, 0..65535), style_id (10..65535); base/kinds default to guild/gs "
+            '(pass null, "" or [] to omit them); optional fields accept null to omit.'
+        ),
     )
-    parser.add_argument("spec", metavar="SPEC", help="UTF-8 JSON file with mod_id and a nonempty entries array")
+    parser.add_argument(
+        "spec", metavar="SPEC",
+        help="UTF-8 JSON file with mod_id and a nonempty entries array (item/armor/weapon/style)",
+    )
     parser.add_argument("--out", required=True, metavar="DIR", help="parent directory of the new mod")
     parser.add_argument("--json", action="store_true", help="emit one JSON report including SDK diagnostics")
     return parser
@@ -70,6 +92,8 @@ def _validate_fields(obj: dict[str, Any], allowed: set[str], required: set[str])
                 if not isinstance(text, str) or "\x00" in text:
                     raise ContentError(f"{key} values must be strings without NUL")
                 text.encode("utf-8")
+        elif key in _STYLE_FIELDS:
+            _validate_style_value(key, value)
         elif key in _LEVEL_FIELDS and isinstance(value, list):
             if not value or any(type(number) is not int for number in value):
                 raise ContentError(f"{key} must be an integer or a nonempty integer array")
@@ -80,13 +104,98 @@ def _validate_fields(obj: dict[str, Any], allowed: set[str], required: set[str])
             raise ContentError(f"{key} must be an integer")
 
 
-def _entry(mod_id: str, raw: Any) -> Declaration:
+def _validate_style_value(key: str, value: Any) -> None:
+    """Type-check a style field; ``content.declaration`` validates names and ranges.
+
+    JSON values use native JSON types (numbers, strings, arrays, null).  ``null`` leaves an
+    optional field unset; ``base``/``kinds`` also accept an empty string (or an empty ``kinds``
+    array) to omit the ``guild``/``gs`` defaults, matching ``content new --base ""``/``--kinds ""``.
+    """
+    if value is None:
+        return
+    if key == "base":
+        if isinstance(value, bool) or not isinstance(value, (str, int)):
+            raise ContentError(
+                "base must be a style base name (guild, striker, alchemy, aerial, adept, valor), "
+                f"an integer 0..5, or null: {value!r}"
+            )
+    elif key == "kinds":
+        if isinstance(value, bool) or not isinstance(value, (str, int, list)):
+            raise ContentError(
+                f"kinds must be a hunter-kind alias, an integer 7..21, an array of those, or null: {value!r}"
+            )
+        if isinstance(value, list) and any(isinstance(item, bool) or not isinstance(item, (str, int)) for item in value):
+            raise ContentError(f"kinds array values must be hunter-kind aliases or integers 7..21: {value!r}")
+    elif key == "arts":
+        if isinstance(value, bool) or not isinstance(value, (int, list)):
+            raise ContentError(f"arts must be a Hunter Art ID 0..65535, an array of those, or null: {value!r}")
+        if isinstance(value, list) and any(type(item) is not int for item in value):
+            raise ContentError(f"arts array values must be integers 0..65535: {value!r}")
+    elif isinstance(value, bool) or not isinstance(value, int):
+        # art_slots / style_id
+        limit = "0..3" if key == "art_slots" else "10..65535"
+        raise ContentError(f"{key} must be an integer {limit} or null: {value!r}")
+
+
+def _style_entry(mod_id: str, row: dict[str, Any], style_index: int) -> Declaration:
+    """Build one static ``mhgu.style`` declaration from a batch entry.
+
+    Styles have no native integer row ID.  A style key comes from exactly one of:
+
+    * ``content_key``: full ``namespace:path`` key (same rule as item/armor/weapon);
+    * ``key``: style-only alias for ``content_key``;
+    * ``id``: a string slug lowercased into ``<mod-id-lower>:style/<slug>``;
+    * none of the above: deterministic default ``<mod-id-lower>:style/<n>`` where ``n`` is
+      the 1-based style occurrence in ``entries`` (regardless of mixed non-style entries).
+
+    A numeric ``id`` is rejected because it would be confused with a native row ID.
+    """
+    key_fields = [field for field in ("content_key", "key", "id") if field in row]
+    if len(key_fields) > 1:
+        raise ContentError("style entries accept only one of content_key, key or id")
+    slug: str | None = None
+    if "id" in row:
+        raw_id = row.pop("id")
+        if not isinstance(raw_id, str):
+            raise ContentError(
+                "style id must be a string key slug (styles have no native integer ID); use content_key or key "
+                "for an explicit key, or omit id for the default <mod-id-lower>:style/<n>"
+            )
+        if not _STYLE_SLUG_RE.fullmatch(raw_id):
+            raise ContentError(
+                "style id must be a key slug matching [A-Za-z0-9_][A-Za-z0-9._-]{0,47} "
+                "(lowercased into <mod-id-lower>:style/<slug>); use content_key or key for a full "
+                f"namespace:path key: {raw_id!r}"
+            )
+        slug = raw_id.lower()
+    elif "key" in row:
+        raw_key = row.pop("key")
+        if not isinstance(raw_key, str) or "\x00" in raw_key:
+            raise ContentError("key must be a string without NUL")
+        row["content_key"] = raw_key
+    _validate_fields(row, _STYLE_ALLOWED, {"type"})
+    if slug is not None and len(f"{mod_id.lower()}:style/{slug}") > 96:
+        raise ContentError(
+            "style id slug produces a content key longer than 96 bytes; use a shorter mod id or id slug, "
+            "or pass content_key/key explicitly"
+        )
+    if "content_key" not in row:
+        row["content_key"] = content.default_content_key(
+            mod_id, f"style/{slug}" if slug is not None else f"style/{style_index}"
+        )
+    row.pop("type")
+    return content.declaration(mod_id, ctype=content.STYLE_TYPE, native_id=None, **row)
+
+
+def _entry(mod_id: str, raw: Any, style_index: int = 1) -> Declaration:
     if not isinstance(raw, dict):
         raise ContentError("expected an object")
     row = raw.copy()
     kind = row.get("type")
-    if kind not in content.TYPES:
-        raise ContentError("type must be one of: " + ", ".join(content.TYPES))
+    if kind not in content.CONTENT_TYPES:
+        raise ContentError("type must be one of: " + ", ".join(content.CONTENT_TYPES))
+    if kind == content.STYLE_TYPE:
+        return _style_entry(mod_id, row, style_index)
     _validate_fields(row, _COMMON | _FIELDS[kind], {"type", "id"})
     row.pop("type")
     native_id = row.pop("id")
@@ -112,13 +221,18 @@ def read_spec(path: Path) -> tuple[dict[str, str], list[Declaration]]:
     keys: dict[tuple[str, str], int] = {}
     slots: dict[tuple[str, int, int | None], int] = {}
     armor: dict[int, int] = {}
+    styles = 0
     for i, raw in enumerate(rows):
         try:
-            entry = _entry(spec["mod_id"], raw)
-            slot = (entry.ctype, entry.native_id, entry.part)
+            if isinstance(raw, dict) and raw.get("type") == content.STYLE_TYPE:
+                styles += 1
+            entry = _entry(spec["mod_id"], raw, styles)
             key = (entry.ctype, entry.key)  # The SDK has a different registry per type.
-            if slot in slots:
-                raise ContentError(f"duplicate {entry.ctype} ID {entry.native_id} with entries[{slots[slot]}]")
+            if entry.ctype != content.STYLE_TYPE:
+                # Styles have no native integer row ID: only their content key is unique.
+                slot = (entry.ctype, entry.native_id, entry.part)
+                if slot in slots:
+                    raise ContentError(f"duplicate {entry.ctype} ID {entry.native_id} with entries[{slots[slot]}]")
             if key in keys:
                 raise ContentError(f"duplicate content_key {entry.key!r} with entries[{keys[key]}]")
             if entry.ctype == "armor":
@@ -127,7 +241,9 @@ def read_spec(path: Path) -> tuple[dict[str, str], list[Declaration]]:
                     raise ContentError(
                         f"armor series {entry.native_id} must share model_id, price, defense and shop with entries[{first}]"
                     )
-            keys[key] = slots[slot] = i
+            keys[key] = i
+            if entry.ctype != content.STYLE_TYPE:
+                slots[slot] = i
             entries.append(entry)
         except ContentError as exc:
             raise ContentError(f"entries[{i}]: {exc}") from exc

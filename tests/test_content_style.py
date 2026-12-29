@@ -1044,7 +1044,7 @@ class StyleBuilderTest(unittest.TestCase):
         self.assertNotIn("native =", self.main_lua("no-id-style"))
 
     def test_content_types_and_batch_safety(self) -> None:
-        # ``TYPES`` stays the batch/legacy set so unedited batch.py never KeyErrors on style.
+        # ``TYPES`` stays the legacy 3-wide set; ``content batch`` accepts the full ``CONTENT_TYPES``.
         self.assertEqual(TYPES, ("item", "armor", "weapon"))
         self.assertEqual(STYLE_TYPE, "style")
         self.assertEqual(CONTENT_TYPES, ("item", "armor", "weapon", "style"))
@@ -1055,9 +1055,18 @@ class StyleBuilderTest(unittest.TestCase):
             json.dumps({"mod_id": "kit", "entries": [{"type": "style", "name": "Batch Style"}]}),
             encoding="utf-8",
         )
+        metadata, entries = batch.read_spec(spec_path)
+        self.assertEqual(metadata["mod_id"], "kit")
+        self.assertEqual([(entry.ctype, entry.key, entry.native_id) for entry in entries],
+                         [(STYLE_TYPE, "kit:style/1", None)])
+        # Unknown batch types list every builder type.
+        spec_path.write_text(
+            json.dumps({"mod_id": "kit", "entries": [{"type": "banana", "name": "Bad"}]}),
+            encoding="utf-8",
+        )
         with self.assertRaises(ContentError) as ctx:
             batch.read_spec(spec_path)
-        self.assertIn("type must be one of: item, armor, weapon", str(ctx.exception))
+        self.assertIn("type must be one of: item, armor, weapon, style", str(ctx.exception))
         # Unknown type still lists all single-entry builder types.
         message = self.assert_content_error("--type must be one of: item, armor, weapon, style", mod_id="bad-type", ctype="banana")
         self.assertIn("style", message)

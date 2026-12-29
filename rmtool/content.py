@@ -82,10 +82,9 @@ from pathlib import Path
 
 from .relink import RelinkRepo
 
-#: Types handled by ``content batch`` and the original ``content new`` slice.
-#: ``batch.py`` indexes its per-type field table by these names, so ``style`` is
-#: deliberately kept out of ``TYPES`` (a batch entry with type style is rejected
-#: cleanly as unsupported instead of raising a KeyError).
+#: Native content types shared by the legacy field tables (``item``/``armor``/``weapon``).
+#: Kept three-wide for callers that index native-ID fields by these names; ``content batch``
+#: now accepts :data:`CONTENT_TYPES` and handles ``style`` entries separately (no native ID).
 TYPES = ("item", "armor", "weapon")
 
 #: Content type for static ``mhgu.style`` declarations.

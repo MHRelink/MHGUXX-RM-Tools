@@ -159,6 +159,12 @@ struct AppState {
     bool release_index_ok = false;
     std::string release_index_dir;
     std::string release_index_path;
+    // Optional signing options (editable; persist across mod switches):
+    // `--sign-key` (empty = unsigned) and `--sig-out` (empty = CLI default
+    // <out>/index.json.sig).  The Pack tab's pack_key is copied explicitly via
+    // the "Use Pack key" button, never reused implicitly.
+    std::string release_index_sign_key;
+    std::string release_index_sig_out;
     std::string release_index_output;
     std::string release_index_log;
     bool release_install_force = false;
@@ -166,6 +172,13 @@ struct AppState {
     bool release_install_ok = false;
     bool release_install_dry_run = true;
     std::string release_install_index;
+    // Optional `--index-sig` (empty = use an existing sibling <index>.sig
+    // automatically only when Pack public key is set; otherwise no flag).
+    std::string release_install_sig;
+    // Last signature path copied into release_install_sig after a signed index
+    // build, so a later unsigned rebuild (--force removes the stale signature)
+    // can clear the auto-filled value without touching user-typed input.
+    std::string release_install_sig_prefill;
     std::string release_install_target;
     std::string release_install_output;
     std::string release_install_log;
@@ -264,7 +277,22 @@ void reset_diagnostics(AppState& state);
 void reset_release(AppState& state);
 std::string release_summary(const AppState& state);  // defined with the Release tab UI
 
-enum class DialogTarget { Relink = 0, Workspace = 1, Ports = 2, Executable = 3, GameDir = 4, Editor = 5, PackKey = 6, PackPub = 7, BuilderDest, BatchSpec, CiRepo };
+enum class DialogTarget {
+    Relink = 0,
+    Workspace = 1,
+    Ports = 2,
+    Executable = 3,
+    GameDir = 4,
+    Editor = 5,
+    PackKey = 6,
+    PackPub = 7,
+    BuilderDest,
+    BatchSpec,
+    CiRepo,
+    ReleaseSignKey,
+    ReleaseIndexSig,
+    ReleaseSigOut,
+};
 SDL_Window* g_window = nullptr;
 
 // SDL may deliver native file selections from a worker thread. Apply them
@@ -298,6 +326,9 @@ void apply_selection(AppState& state, DialogTarget target, const std::string& ch
     else if (target == DialogTarget::PackKey) state.pack_key = chosen;
     else if (target == DialogTarget::PackPub) state.pack_pub = chosen;
     else if (target == DialogTarget::CiRepo) state.release_ci_repo = chosen;
+    else if (target == DialogTarget::ReleaseSignKey) state.release_index_sign_key = chosen;
+    else if (target == DialogTarget::ReleaseIndexSig) state.release_install_sig = chosen;
+    else if (target == DialogTarget::ReleaseSigOut) state.release_index_sig_out = chosen;
     state.status = "path selected";
 }
 
@@ -318,6 +349,12 @@ void pick_file_target(AppState&, DialogTarget target, const std::string& initial
     if (!g_window) return;
     SDL_ShowOpenFileDialog(folder_dialog_cb, reinterpret_cast<void*>(static_cast<intptr_t>(target)), g_window,
                            nullptr, 0, initial.empty() ? nullptr : initial.c_str(), false);
+}
+
+void pick_save_target(AppState&, DialogTarget target, const std::string& initial) {
+    if (!g_window) return;
+    SDL_ShowSaveFileDialog(folder_dialog_cb, reinterpret_cast<void*>(static_cast<intptr_t>(target)), g_window,
+                           nullptr, 0, initial.empty() ? nullptr : initial.c_str());
 }
 
 void pick_executable(AppState& state) {
@@ -1309,8 +1346,10 @@ void reset_release(AppState& state) {
     state.release_exit_code = -1;
     // Distribution/CI results are tied to the current pack_out/mod/game root;
     // drop them on a mod switch, reload or save.  Editable fields (force
-    // checkboxes, index override, CI repo/ref) and the "last preview" CI YAML
-    // stay so the user does not lose typed input.
+    // checkboxes, index override, signing key/sig-out/index-sig, CI repo/ref)
+    // and the "last preview" CI YAML stay so the user does not lose typed input;
+    // the signature-prefill tracker also stays so a signed index's auto-filled
+    // Index signature can still be cleared by a later unsigned rebuild.
     state.release_index_ran = false;
     state.release_index_ok = false;
     state.release_index_dir.clear();
@@ -1818,12 +1857,157 @@ std::string cli_json_error(const json& payload, const std::string& output, const
     return summary.empty() ? fallback : summary;
 }
 
-// `rmtool index <out dir> --relink <relink> [--pub PUB] [--force] --json`
-std::vector<std::string> build_index_args(const std::string& out_dir, const std::string& relink, const std::string& pub, bool force) {
+// Default detached Ed25519 index signature path for an index file: <index>.sig
+// (same as the CLI's --sig-out default; also what `install --index-sig` expects).
+std::string derived_signature_path(const std::string& index_path) {
+    const std::string raw = trim_copy(index_path);
+    if (raw.empty()) return {};
+    return fs::u8path(raw + ".sig").lexically_normal().u8string();
+}
+
+// Index-section default signature output: <out dir>/index.json.sig, shown as
+// the placeholder of the empty "Signature output" field.
+std::string derived_index_sig_path(const std::string& out_dir) {
+    return derived_signature_path(derived_index_path(out_dir));
+}
+
+// Effective `--index-sig` for install-from-index.  An explicit field wins and
+// resolves relative to cwd.  When the field is empty, an existing sibling
+// <index>.sig is used only if a public key is set to verify it (the CLI rejects
+// `--index-sig` without `--pub`); otherwise no flag is passed (unsigned index).
+std::string resolve_install_sig(const std::string& sig_field, const std::string& index_path, const std::string& pub,
+                                bool sibling_exists, const std::string& cwd) {
+    const std::string raw = trim_copy(sig_field);
+    if (!raw.empty()) {
+        fs::path p = fs::u8path(raw);
+        if (p.is_relative()) p = fs::u8path(cwd) / p;
+        return p.lexically_normal().u8string();
+    }
+    if (sibling_exists && !trim_copy(pub).empty() && !trim_copy(index_path).empty()) {
+        return derived_signature_path(index_path);
+    }
+    return {};
+}
+
+// Client-side guard mirroring the CLI's `--sig-out requires --sign-key` fatal:
+// reject before spawning when a signature output is set without a signing key.
+std::string index_sign_options_error(const std::string& sign_key, const std::string& sig_out) {
+    if (trim_copy(sig_out).empty()) return {};
+    if (trim_copy(sign_key).empty()) {
+        return "--sig-out requires --sign-key: enter a Signing key (ed25519.key PEM) or clear Signature output";
+    }
+    return {};
+}
+
+// Client-side guard mirroring the CLI's `--index-sig requires --pub` fatal:
+// never spawn `rmtool install --index-sig ...` when the Pack public key is empty.
+std::string install_sig_validation_error(const std::string& sig_path, const std::string& pub) {
+    if (trim_copy(sig_path).empty()) return {};
+    if (!trim_copy(pub).empty()) return {};
+    return "--index-sig requires --pub: set the Pack public key (Public key for verify) to verify the index signature, or clear Index signature";
+}
+
+// After a successful `rmtool index` run, sync the Install section's
+// `Index signature` field from the reported signature path.  Prefill when the
+// field is empty or still holds our previous auto-fill; clear our auto-fill when
+// the index was built unsigned (with --force the CLI removes the stale sibling
+// signature); never overwrite a path the user typed themselves.
+void apply_index_signature_prefill(std::string& install_sig, std::string& prefill, const std::string& sig_path) {
+    const std::string current = trim_copy(install_sig);
+    if (!sig_path.empty()) {
+        if (current.empty() || current == prefill) {
+            install_sig = sig_path;
+            prefill = sig_path;
+        } else {
+            prefill.clear();  // user-typed value wins; stop tracking the old auto-fill
+        }
+    } else {
+        if (!prefill.empty() && current == prefill) install_sig.clear();
+        prefill.clear();
+    }
+}
+
+// Format an optional signature object from an index/install --json payload:
+// "none" when absent/null, otherwise "<path> (<alg>, <state>)" (matches the CLI
+// human summaries: "signed" for index, "verified" for install).
+std::string signature_display(const json& payload, const char* key, const char* state_word) {
+    // json_field() returns an empty *object* for a missing key, so check
+    // contains() first: an older CLI without the field must display "none".
+    if (!payload.is_object() || !payload.contains(key)) return "none";
+    const json& signature = payload[key];
+    if (!signature.is_object()) return "none";
+    const std::string path = json_string(signature, "path");
+    const std::string alg = json_string(signature, "alg", "ed25519");
+    return (path.empty() ? std::string("?") : path) + " (" + (alg.empty() ? std::string("ed25519") : alg) + ", " + state_word + ")";
+}
+
+std::string index_signature_display(const json& payload) {
+    return signature_display(payload, "signature", "signed");
+}
+
+std::string install_index_signature_display(const json& payload) {
+    return signature_display(payload, "index_signature", "verified");
+}
+
+// Success line for `rmtool index --json`; pure so --self-test can assert the
+// `signature` formatting without writing an index.
+std::string index_ok_log_line(const json& payload) {
+    const long long count =
+        payload.is_object() && payload.contains("count") && payload["count"].is_number_integer() ? payload["count"].get<long long>() : 0;
+    const long long skipped =
+        payload.is_object() && payload.contains("skipped") && payload["skipped"].is_number_integer() ? payload["skipped"].get<long long>() : 0;
+    return "index OK: count=" + std::to_string(count) + ", skipped=" + std::to_string(skipped) + ", out=" + json_string(payload, "out") +
+           ", signature: " + index_signature_display(payload);
+}
+
+// Success line for `rmtool install --json`; includes the JSON `index_signature`
+// state (verified path/alg or "none") so signature verification is visible
+// without opening the raw JSON output.
+std::string install_result_log_line(const json& payload, const std::string& mod_id, const std::string& target, bool dry_run) {
+    const std::string mode = json_string(payload, "mode", dry_run ? "dry-run" : "install");
+    const bool installed = json_bool(payload, "installed", false);
+    const bool verified = json_bool(payload, "verified", false);
+    const bool already = json_bool(payload, "already_exists", false);
+    bool check_ok = true;
+    if (payload.is_object() && payload.contains("check") && payload["check"].is_object()) {
+        check_ok = json_bool(payload["check"], "ok", false);
+    }
+    std::string out = std::string("install ") + (dry_run ? "dry-run " : "") + "OK: " + mod_id + " -> " + target;
+    out += " [mode=" + mode + ", verified=" + (verified ? "true" : "false");
+    out += ", index_signature: " + install_index_signature_display(payload);
+    if (!dry_run) {
+        out += ", installed=" + std::string(installed ? "true" : "false") + ", check=" + (check_ok ? "OK" : "failed");
+    }
+    if (already) out += ", already_exists=true";
+    out += "]";
+    return out;
+}
+
+// Append the pip hint when a failure text mentions cryptography but does not
+// already carry the install command (older CLI / upstream errors); the current
+// CLI's missing-crypto errors already include "python -m pip install cryptography".
+std::string ed25519_crypto_hint(const std::string& text) {
+    if (text.find("cryptography") == std::string::npos) return {};
+    if (text.find("pip install") != std::string::npos) return {};
+    return "\n[hint] Ed25519 signing/verification needs the Python 'cryptography' package: python -m pip install cryptography";
+}
+
+// `rmtool index <out dir> --relink <relink> [--sign-key PRIVATE.pem]
+//  [--sig-out FILE] [--pub PUB] [--force] --json`
+std::vector<std::string> build_index_args(const std::string& out_dir, const std::string& relink, const std::string& pub, bool force,
+                                          const std::string& sign_key = {}, const std::string& sig_out = {}) {
     std::vector<std::string> args = {"index", out_dir};
     if (!relink.empty()) {
         args.push_back("--relink");
         args.push_back(relink);
+    }
+    if (!sign_key.empty()) {
+        args.push_back("--sign-key");
+        args.push_back(sign_key);
+    }
+    if (!sig_out.empty()) {
+        args.push_back("--sig-out");
+        args.push_back(sig_out);
     }
     if (!pub.empty()) {
         args.push_back("--pub");
@@ -1834,10 +2018,11 @@ std::vector<std::string> build_index_args(const std::string& out_dir, const std:
     return args;
 }
 
-// `rmtool install <index> <id> --relink <relink> --dest <dest> [--pub PUB]
-//  [--force] [--dry-run] --json`
+// `rmtool install <index> <id> --relink <relink> --dest <dest> [--index-sig FILE]
+//  [--pub PUB] [--force] [--dry-run] --json`
 std::vector<std::string> build_install_args(const std::string& index_path, const std::string& mod_id, const std::string& relink,
-                                            const std::string& dest_dir, const std::string& pub, bool force, bool dry_run) {
+                                            const std::string& dest_dir, const std::string& pub, bool force, bool dry_run,
+                                            const std::string& index_sig = {}) {
     std::vector<std::string> args = {"install", index_path, mod_id};
     if (!relink.empty()) {
         args.push_back("--relink");
@@ -1845,6 +2030,10 @@ std::vector<std::string> build_install_args(const std::string& index_path, const
     }
     args.push_back("--dest");
     args.push_back(dest_dir);
+    if (!index_sig.empty()) {
+        args.push_back("--index-sig");
+        args.push_back(index_sig);
+    }
     if (!pub.empty()) {
         args.push_back("--pub");
         args.push_back(pub);
@@ -1882,7 +2071,10 @@ void open_pack_output_folder(AppState& state) {
 }
 
 // Build index.json for the current Pack output directory.  Explicit click only;
-// an existing index is refused by the CLI unless the --force checkbox is set.
+// an existing index (or signature) is refused by the CLI unless the --force
+// checkbox is set.  Optional `--sign-key`/`--sig-out` are passed only when
+// non-empty; an existing --sig-out without a signing key is rejected before
+// spawning the CLI.
 bool run_release_index(AppState& state) {
     state.release_index_ran = true;
     state.release_index_ok = false;
@@ -1894,13 +2086,24 @@ bool run_release_index(AppState& state) {
     const std::string relink = trim_copy(state.bridge.relink);
     const std::string pub_raw = trim_copy(state.pack_pub);
     const std::string pub = pub_raw.empty() ? std::string() : abs_from_cwd(pub_raw).u8string();
-    const std::vector<std::string> args = build_index_args(out_dir, relink, pub, state.release_index_force);
+    const std::string sign_raw = trim_copy(state.release_index_sign_key);
+    const std::string sig_out_raw = trim_copy(state.release_index_sig_out);
+    const std::string sign_key = sign_raw.empty() ? std::string() : abs_from_cwd(sign_raw).u8string();
+    const std::string sig_out = sig_out_raw.empty() ? std::string() : abs_from_cwd(sig_out_raw).u8string();
+    const std::string options_error = index_sign_options_error(sign_raw, sig_out_raw);
+    if (!options_error.empty()) {
+        state.release_index_log = "index failed: " + options_error;
+        state.status = "index options invalid";
+        append_log(state, "[index] " + state.release_index_log);
+        return false;
+    }
+    const std::vector<std::string> args = build_index_args(out_dir, relink, pub, state.release_index_force, sign_key, sig_out);
     std::string output;
     int code = -1;
     std::string error;
     if (!rmwb::run_rmtool(state.bridge, args, output, code, error)) {
         state.release_index_output = error;
-        state.release_index_log = "index failed to start: " + error;
+        state.release_index_log = "index failed to start: " + error + ed25519_crypto_hint(error);
         state.status = "index failed";
         append_log(state, "[index] " + state.release_index_log + "\n[index] command: " + format_command_line(args));
         return false;
@@ -1911,16 +2114,23 @@ bool run_release_index(AppState& state) {
         const std::string out = json_string(payload, "out");
         if (!out.empty()) state.release_index_path = out;
         if (json_bool(payload, "ok", false) && code == 0) {
-            const long long count = payload.contains("count") && payload["count"].is_number_integer() ? payload["count"].get<long long>() : 0;
-            const long long skipped = payload.contains("skipped") && payload["skipped"].is_number_integer() ? payload["skipped"].get<long long>() : 0;
             state.release_index_ok = true;
-            state.release_index_log = "index OK: count=" + std::to_string(count) + ", skipped=" + std::to_string(skipped) +
-                                      ", out=" + state.release_index_path;
+            state.release_index_log = index_ok_log_line(payload);
+            // A signed index build reports the exact signature path (default
+            // <out>/index.json.sig or a custom --sig-out).  Sync the
+            // Install-from-index field so the next click verifies it (see
+            // apply_index_signature_prefill for the user-input/unsigned rules).
+            const std::string sig_path = json_string(json_field(payload, "signature"), "path");
+            apply_index_signature_prefill(state.release_install_sig, state.release_install_sig_prefill, sig_path);
         } else {
-            state.release_index_log = "index failed (rc=" + std::to_string(code) + "): " + cli_json_error(payload, output, "see output");
+            const std::string message = cli_json_error(payload, output, "see output");
+            state.release_index_log =
+                "index failed (rc=" + std::to_string(code) + "): " + message + ed25519_crypto_hint(message + "\n" + output);
         }
     } else {
-        state.release_index_log = "index failed (rc=" + std::to_string(code) + "): " + cli_json_error(payload, output, "invalid JSON output");
+        const std::string message = cli_json_error(payload, output, "invalid JSON output");
+        state.release_index_log =
+            "index failed (rc=" + std::to_string(code) + "): " + message + ed25519_crypto_hint(output);
     }
     state.status = state.release_index_ok ? "index OK" : "index failed";
     append_log(state, "[index] " + state.release_index_log + "\n[index] command: " + format_command_line(args) + "\n" + clip_output(output, 1200));
@@ -1930,6 +2140,9 @@ bool run_release_index(AppState& state) {
 // Install the current mod id from index.json into <game root>/runtime_mods.
 // `dry_run` verifies only (CLI --dry-run; no writes).  Requires the Run tab's
 // Game root; an existing target is refused by the CLI unless --force is set.
+// Optional `--index-sig`: explicit field wins; empty auto-derives an existing
+// sibling <index>.sig when the Pack public key is set; `--index-sig` without a
+// public key is rejected before spawning the CLI.
 bool run_release_install(AppState& state, bool dry_run) {
     state.release_install_ran = true;
     state.release_install_ok = false;
@@ -1946,6 +2159,20 @@ bool run_release_install(AppState& state, bool dry_run) {
     }
     const std::string cwd = current_cwd();
     const std::string index_path = resolve_install_index(state.release_install_index, pack_output_dir(state), cwd);
+    const std::string relink = trim_copy(state.bridge.relink);
+    const std::string pub_raw = trim_copy(state.pack_pub);
+    const std::string pub = pub_raw.empty() ? std::string() : abs_from_cwd(pub_raw).u8string();
+    const std::string sibling_sig = derived_signature_path(index_path);
+    std::error_code sig_ec;
+    const bool sibling_exists = !sibling_sig.empty() && fs::is_regular_file(fs::u8path(sibling_sig), sig_ec);
+    const std::string index_sig = resolve_install_sig(state.release_install_sig, index_path, pub, sibling_exists, cwd);
+    const std::string sig_error = install_sig_validation_error(index_sig, pub);
+    if (!sig_error.empty()) {
+        state.release_install_log = "install failed: " + sig_error;
+        state.status = "index signature requires --pub";
+        append_log(state, "[install] " + state.release_install_log);
+        return false;
+    }
     const std::string dest_dir = install_dest_dir(state.game_dir, cwd);
     if (dest_dir.empty()) {
         state.release_install_log = "install failed: set the Game root in the Run tab first";
@@ -1954,17 +2181,15 @@ bool run_release_install(AppState& state, bool dry_run) {
         return false;
     }
     state.release_install_target = install_target_dir(dest_dir, mod_id);
-    const std::string relink = trim_copy(state.bridge.relink);
-    const std::string pub_raw = trim_copy(state.pack_pub);
-    const std::string pub = pub_raw.empty() ? std::string() : abs_from_cwd(pub_raw).u8string();
-    const std::vector<std::string> args =
-        build_install_args(index_path, mod_id, relink, dest_dir, pub, state.release_install_force, dry_run);
+    const std::vector<std::string> args = build_install_args(index_path, mod_id, relink, dest_dir, pub, state.release_install_force,
+                                                             dry_run, index_sig);
     std::string output;
     int code = -1;
     std::string error;
     if (!rmwb::run_rmtool(state.bridge, args, output, code, error)) {
         state.release_install_output = error;
-        state.release_install_log = std::string("install ") + (dry_run ? "dry-run " : "") + "failed to start: " + error;
+        state.release_install_log =
+            std::string("install ") + (dry_run ? "dry-run " : "") + "failed to start: " + error + ed25519_crypto_hint(error);
         state.status = "install failed";
         append_log(state, "[install] " + state.release_install_log + "\n[install] command: " + format_command_line(args));
         return false;
@@ -1976,26 +2201,16 @@ bool run_release_install(AppState& state, bool dry_run) {
         const std::string target = json_string(payload, "target");
         if (!target.empty()) state.release_install_target = target;
         if (json_bool(payload, "ok", false) && code == 0) {
-            const std::string mode = json_string(payload, "mode", dry_run ? "dry-run" : "install");
-            const bool installed = json_bool(payload, "installed", false);
-            const bool verified = json_bool(payload, "verified", false);
-            const bool already = json_bool(payload, "already_exists", false);
-            bool check_ok = true;
-            if (payload.contains("check") && payload["check"].is_object()) check_ok = json_bool(payload["check"], "ok", false);
             state.release_install_ok = true;
-            state.release_install_log = prefix + "OK: " + mod_id + " -> " + state.release_install_target;
-            state.release_install_log += " [mode=" + mode + ", verified=" + std::string(verified ? "true" : "false");
-            if (!dry_run) {
-                state.release_install_log += ", installed=" + std::string(installed ? "true" : "false") +
-                                             ", check=" + std::string(check_ok ? "OK" : "failed");
-            }
-            if (already) state.release_install_log += ", already_exists=true";
-            state.release_install_log += "]";
+            state.release_install_log = install_result_log_line(payload, mod_id, state.release_install_target, dry_run);
         } else {
-            state.release_install_log = prefix + "failed (rc=" + std::to_string(code) + "): " + cli_json_error(payload, output, "see output");
+            const std::string message = cli_json_error(payload, output, "see output");
+            state.release_install_log =
+                prefix + "failed (rc=" + std::to_string(code) + "): " + message + ed25519_crypto_hint(message + "\n" + output);
         }
     } else {
-        state.release_install_log = prefix + "failed (rc=" + std::to_string(code) + "): " + cli_json_error(payload, output, "invalid JSON output");
+        const std::string message = cli_json_error(payload, output, "invalid JSON output");
+        state.release_install_log = prefix + "failed (rc=" + std::to_string(code) + "): " + message + ed25519_crypto_hint(output);
     }
     state.status = state.release_install_ok ? (dry_run ? "install dry-run OK" : "install OK") : "install failed";
     append_log(state, "[install] " + state.release_install_log + "\n[install] command: " + format_command_line(args) + "\n" +
@@ -3313,9 +3528,11 @@ int self_test(AppState& state) {
     // M4 distribution + author CI: pure command/target/quoting helpers, the
     // merged-stream JSON parser, and live `ci init --dry-run` against a fixture
     // under .work/workbench-selftest.  index/install dispatch is exercised only
-    // through fatal-error paths (nonexistent dir/index) so no index.json,
+    // through fatal-error paths (nonexistent dir/index, missing signing key)
+    // and client-side signature guards, so no index.json, signature,
     // runtime_mods target or workflow is written by the self-test.
     const std::string ci_token = "ci=ok";
+    const std::string sign_token = "sign=ok";
     {
         const std::string cwd = current_cwd();
         const fs::path cwd_path = fs::u8path(cwd);
@@ -3347,6 +3564,81 @@ int self_test(AppState& state) {
                 !install_target_dir("", "hello-f1").empty() || !install_target_dir(dest, "").empty()) {
                 std::fprintf(stderr, "self-test: install target derivation mismatch\n");
                 return 1;
+            }
+        }
+        // ---- signing path derivation, auto-derive rules and client-side guards ----
+        {
+            const std::string index_abs = (cwd_path / "dist" / "index.json").lexically_normal().u8string();
+            const std::string sig_abs = (cwd_path / "dist" / "index.json.sig").lexically_normal().u8string();
+            const std::string custom_sig = (cwd_path / "custom-sigs" / "manual.sig").lexically_normal().u8string();
+            const std::string abs_sig = (cwd_path / "abs" / "manual.sig").lexically_normal().u8string();
+            if (derived_signature_path(index_abs) != sig_abs ||
+                derived_index_sig_path(default_out_text) != (default_out / "index.json.sig").lexically_normal().u8string() ||
+                derived_index_sig_path((cwd_path / "dist").u8string()) != sig_abs ||
+                derived_signature_path((cwd_path / "x" / "custom.json").u8string()) != (cwd_path / "x" / "custom.json.sig").lexically_normal().u8string() ||
+                !derived_signature_path("").empty() || !derived_signature_path("   ").empty()) {
+                std::fprintf(stderr, "self-test: index signature path derivation mismatch\n");
+                return 1;
+            }
+            // Empty field: auto-derive an existing sibling <index>.sig only when
+            // Pack public key is set (the CLI rejects --index-sig without --pub);
+            // an explicit field wins and resolves relative to cwd.
+            if (!resolve_install_sig("", index_abs, "", false, cwd).empty() ||
+                !resolve_install_sig("", index_abs, "", true, cwd).empty() ||
+                !resolve_install_sig("", index_abs, "/keys/pub.pem", false, cwd).empty() ||
+                resolve_install_sig("", index_abs, "/keys/pub.pem", true, cwd) != sig_abs ||
+                resolve_install_sig("", "", "/keys/pub.pem", true, cwd) != "" ||
+                resolve_install_sig("custom-sigs/manual.sig", index_abs, "/keys/pub.pem", true, cwd) != custom_sig ||
+                resolve_install_sig("  custom-sigs/manual.sig  ", index_abs, "", false, cwd) != custom_sig ||
+                resolve_install_sig((cwd_path / "abs" / "manual.sig").u8string(), index_abs, "/keys/pub.pem", false, cwd) != abs_sig) {
+                std::fprintf(stderr, "self-test: install index signature resolution mismatch\n");
+                return 1;
+            }
+            // Client-side guards mirror the CLI fatals before spawning anything.
+            if (!index_sign_options_error("", "").empty() || !index_sign_options_error("keys/ed25519.key", "").empty() ||
+                !index_sign_options_error("keys/ed25519.key", "dist/index.json.sig").empty() ||
+                !index_sign_options_error("  keys/ed25519.key ", " dist/index.json.sig ").empty() ||
+                index_sign_options_error("", "dist/index.json.sig").find("--sig-out requires --sign-key") == std::string::npos ||
+                index_sign_options_error("   ", "dist/index.json.sig").find("--sig-out requires --sign-key") == std::string::npos ||
+                index_sign_options_error("keys/ed25519.key", "  ").find("--sig-out requires --sign-key") != std::string::npos) {
+                std::fprintf(stderr, "self-test: index --sig-out/--sign-key validation mismatch\n");
+                return 1;
+            }
+            if (!install_sig_validation_error("", "").empty() || !install_sig_validation_error("", "/keys/pub.pem").empty() ||
+                !install_sig_validation_error("/dist/index.json.sig", "/keys/pub.pem").empty() ||
+                install_sig_validation_error("/dist/index.json.sig", "").find("--index-sig requires --pub") == std::string::npos ||
+                install_sig_validation_error("/dist/index.json.sig", "   ").find("--index-sig requires --pub") == std::string::npos) {
+                std::fprintf(stderr, "self-test: install --index-sig/--pub validation mismatch\n");
+                return 1;
+            }
+            // Index signature prefill/clear rules (signed build -> Install field;
+            // never overwrite user input; unsigned rebuild clears our own prefill).
+            {
+                std::string field;
+                std::string prefill;
+                apply_index_signature_prefill(field, prefill, "/dist/index.json.sig");
+                const bool first = field == "/dist/index.json.sig" && prefill == "/dist/index.json.sig";
+                apply_index_signature_prefill(field, prefill, "/dist/other.sig");  // still our prefill -> follow new path
+                const bool second = field == "/dist/other.sig" && prefill == "/dist/other.sig";
+                apply_index_signature_prefill(field, prefill, "");  // unsigned rebuild clears our prefill
+                const bool third = field.empty() && prefill.empty();
+                std::string user_field = "/user/typed.sig";
+                std::string user_prefill;
+                apply_index_signature_prefill(user_field, user_prefill, "/dist/index.json.sig");  // user input wins
+                apply_index_signature_prefill(user_field, user_prefill, "");  // unsigned rebuild keeps user input
+                const bool fourth = user_field == "/user/typed.sig" && user_prefill.empty();
+                std::string cleared;
+                std::string old_prefill = "/dist/index.json.sig";
+                apply_index_signature_prefill(cleared, old_prefill, "");  // user cleared the field; unsigned
+                const bool fifth = cleared.empty() && old_prefill.empty();
+                std::string typed_after_prefill = "/user/typed.sig";
+                std::string old_prefill2 = "/dist/index.json.sig";
+                apply_index_signature_prefill(typed_after_prefill, old_prefill2, "/dist/new.sig");  // user input wins
+                const bool sixth = typed_after_prefill == "/user/typed.sig" && old_prefill2.empty();
+                if (!first || !second || !third || !fourth || !fifth || !sixth) {
+                    std::fprintf(stderr, "self-test: index signature prefill rules mismatch\n");
+                    return 1;
+                }
             }
         }
         // ---- mod id parsing (release report > [mod] id in mod.ini > bare id > dir name) ----
@@ -3385,11 +3677,35 @@ int self_test(AppState& state) {
         using Args = std::vector<std::string>;
         if (build_index_args("/out dir/rmtool-out", "/relink dir", "/keys/my pub.pem", true) !=
                 Args{"index", "/out dir/rmtool-out", "--relink", "/relink dir", "--pub", "/keys/my pub.pem", "--force", "--json"} ||
+            // --sign-key / --sig-out are emitted (in that order, before --pub)
+            // only when non-empty; both omitted with empty args (defaults above).
+            build_index_args("/out dir/rmtool-out", "/relink dir", "/keys/my pub.pem", true, "/keys/my key.pem", "/sigs/my sig.sig") !=
+                Args{"index", "/out dir/rmtool-out", "--relink", "/relink dir", "--sign-key", "/keys/my key.pem", "--sig-out",
+                     "/sigs/my sig.sig", "--pub", "/keys/my pub.pem", "--force", "--json"} ||
+            build_index_args("/out", "/relink", "", false, "/keys/key.pem", "") !=
+                Args{"index", "/out", "--relink", "/relink", "--sign-key", "/keys/key.pem", "--json"} ||
+            build_index_args("/out", "/relink", "/keys/pub.pem", false, "", "/sigs/manual.sig") !=
+                Args{"index", "/out", "--relink", "/relink", "--sig-out", "/sigs/manual.sig", "--pub", "/keys/pub.pem", "--json"} ||
+            build_index_args("/out", "", "", false, "/keys/key.pem", "/sigs/manual.sig") !=
+                Args{"index", "/out", "--sign-key", "/keys/key.pem", "--sig-out", "/sigs/manual.sig", "--json"} ||
             build_index_args("/out", "/relink", "", false) != Args{"index", "/out", "--relink", "/relink", "--json"} ||
             build_index_args("/out", "", "", false) != Args{"index", "/out", "--json"} ||
             build_install_args("/out dir/index.json", "hello-f1", "/relink dir", "/game/runtime_mods", "/keys/pub.pem", true, true) !=
                 Args{"install", "/out dir/index.json", "hello-f1", "--relink", "/relink dir", "--dest", "/game/runtime_mods", "--pub",
                      "/keys/pub.pem", "--force", "--dry-run", "--json"} ||
+            // --index-sig is emitted only when non-empty, after --dest and
+            // before --pub; --force/--dry-run order is unchanged.
+            build_install_args("/out dir/index.json", "hello-f1", "/relink dir", "/game/runtime_mods", "/keys/pub.pem", true, true,
+                               "/out dir/index.json.sig") !=
+                Args{"install", "/out dir/index.json", "hello-f1", "--relink", "/relink dir", "--dest", "/game/runtime_mods",
+                     "--index-sig", "/out dir/index.json.sig", "--pub", "/keys/pub.pem", "--force", "--dry-run", "--json"} ||
+            build_install_args("/out/index.json", "id", "", "/dest", "", false, false, "/sigs/manual.sig") !=
+                Args{"install", "/out/index.json", "id", "--dest", "/dest", "--index-sig", "/sigs/manual.sig", "--json"} ||
+            build_install_args("/out/index.json", "id", "", "/dest", "/keys/pub.pem", false, true, "/sigs/manual.sig") !=
+                Args{"install", "/out/index.json", "id", "--dest", "/dest", "--index-sig", "/sigs/manual.sig", "--pub", "/keys/pub.pem",
+                     "--dry-run", "--json"} ||
+            build_install_args("/out/index.json", "id", "", "/dest", "", false, false, "") !=
+                Args{"install", "/out/index.json", "id", "--dest", "/dest", "--json"} ||
             build_install_args("/out/index.json", "id", "", "/dest", "", false, false) !=
                 Args{"install", "/out/index.json", "id", "--dest", "/dest", "--json"} ||
             build_ci_args("/repo dir", "master", false, true) !=
@@ -3446,6 +3762,121 @@ int self_test(AppState& state) {
             }
         }
 
+        // ---- signature display from index/install JSON payloads + crypto hint ----
+        {
+            json index_sig = json::object();
+            index_sig["path"] = "/dist/index.json.sig";
+            index_sig["alg"] = "ed25519";
+            index_sig["signed"] = true;
+            json signed_index = json::object();
+            signed_index["command"] = "index";
+            signed_index["ok"] = true;
+            signed_index["out"] = "/dist/index.json";
+            signed_index["count"] = 2;
+            signed_index["skipped"] = 1;
+            signed_index["signature"] = index_sig;
+            json unsigned_index = json::object();
+            unsigned_index["command"] = "index";
+            unsigned_index["ok"] = true;
+            unsigned_index["out"] = "/dist/index.json";
+            unsigned_index["count"] = 0;
+            unsigned_index["skipped"] = 0;
+            unsigned_index["signature"] = nullptr;
+            const std::string signed_index_line = index_ok_log_line(signed_index);
+            if (index_signature_display(signed_index) != "/dist/index.json.sig (ed25519, signed)" ||
+                signed_index_line !=
+                    "index OK: count=2, skipped=1, out=/dist/index.json, signature: /dist/index.json.sig (ed25519, signed)" ||
+                index_signature_display(unsigned_index) != "none" ||
+                index_ok_log_line(unsigned_index) != "index OK: count=0, skipped=0, out=/dist/index.json, signature: none" ||
+                index_signature_display(json::object()) != "none") {
+                std::fprintf(stderr, "self-test: index signature display mismatch: %s\n", signed_index_line.c_str());
+                return 1;
+            }
+            auto with_signature = [](const json& signature) {
+                json payload = json::object();
+                payload["signature"] = signature;
+                return payload;
+            };
+            json default_alg_sig = json::object();
+            default_alg_sig["path"] = "/x.sig";
+            json empty_alg_sig = json::object();
+            empty_alg_sig["path"] = "/x.sig";
+            empty_alg_sig["alg"] = "";
+            json no_path_sig = json::object();
+            no_path_sig["signed"] = true;
+            if (index_signature_display(with_signature(nullptr)) != "none" ||
+                index_signature_display(with_signature(default_alg_sig)) != "/x.sig (ed25519, signed)" ||
+                index_signature_display(with_signature(empty_alg_sig)) != "/x.sig (ed25519, signed)" ||
+                index_signature_display(with_signature(no_path_sig)) != "? (ed25519, signed)") {
+                std::fprintf(stderr, "self-test: index signature display fallbacks mismatch\n");
+                return 1;
+            }
+
+            json install_sig = json::object();
+            install_sig["path"] = "/dist/index.json.sig";
+            install_sig["alg"] = "ed25519";
+            install_sig["verified"] = true;
+            json signed_install = json::object();
+            signed_install["ok"] = true;
+            signed_install["mode"] = "dry-run";
+            signed_install["target"] = "/game/runtime_mods/hello-f1";
+            signed_install["verified"] = true;
+            signed_install["installed"] = false;
+            signed_install["already_exists"] = false;
+            signed_install["index_signature"] = install_sig;
+            const std::string dry_line = install_result_log_line(signed_install, "hello-f1", "/game/runtime_mods/hello-f1", true);
+            if (install_index_signature_display(signed_install) != "/dist/index.json.sig (ed25519, verified)" ||
+                dry_line != "install dry-run OK: hello-f1 -> /game/runtime_mods/hello-f1 [mode=dry-run, verified=true, "
+                            "index_signature: /dist/index.json.sig (ed25519, verified)]") {
+                std::fprintf(stderr, "self-test: install index_signature dry-run display mismatch: %s\n", dry_line.c_str());
+                return 1;
+            }
+            json failed_check = json::object();
+            failed_check["ok"] = false;
+            json unsigned_install = json::object();
+            unsigned_install["ok"] = true;
+            unsigned_install["mode"] = "install";
+            unsigned_install["target"] = "/game/runtime_mods/hello-f1";
+            unsigned_install["verified"] = true;
+            unsigned_install["installed"] = true;
+            unsigned_install["already_exists"] = true;
+            unsigned_install["check"] = failed_check;
+            unsigned_install["index_signature"] = nullptr;
+            const std::string install_line = install_result_log_line(unsigned_install, "hello-f1", "/game/runtime_mods/hello-f1", false);
+            if (install_index_signature_display(unsigned_install) != "none" ||
+                install_line != "install OK: hello-f1 -> /game/runtime_mods/hello-f1 [mode=install, verified=true, "
+                                "index_signature: none, installed=true, check=failed, already_exists=true]" ||
+                install_index_signature_display(json::object()) != "none") {
+                std::fprintf(stderr, "self-test: install index_signature install display mismatch: %s\n", install_line.c_str());
+                return 1;
+            }
+
+            // CLI error payloads for missing signing key / missing cryptography
+            // surface their message in cli_json_error (and a crypto hint is added
+            // only when the CLI text lacks the pip install command).
+            const std::string missing_key_output =
+                "rmtool: error: signing key not found: /keys/missing.key\n"
+                "{\"ok\": false, \"command\": \"index\", \"signature\": null, \"errors\": [\"signing key not found: /keys/missing.key\"]}\n";
+            const std::string crypto_output =
+                "rmtool: error: Ed25519 index signatures need the Python 'cryptography' package: python -m pip install cryptography\n"
+                "{\"ok\": false, \"command\": \"install\", \"index_signature\": null, \"errors\": [\"Ed25519 index signatures need the Python "
+                "'cryptography' package: python -m pip install cryptography\"]}\n";
+            json key_payload;
+            json crypto_payload;
+            if (!parse_cli_json(missing_key_output, key_payload) ||
+                cli_json_error(key_payload, missing_key_output, "fallback") != "signing key not found: /keys/missing.key" ||
+                index_signature_display(key_payload) != "none" || !ed25519_crypto_hint("signing key not found: /keys/missing.key").empty() ||
+                !parse_cli_json(crypto_output, crypto_payload) ||
+                cli_json_error(crypto_payload, crypto_output, "fallback").find("python -m pip install cryptography") == std::string::npos ||
+                install_index_signature_display(crypto_payload) != "none" ||
+                !ed25519_crypto_hint(cli_json_error(crypto_payload, crypto_output, "fallback")).empty() ||
+                ed25519_crypto_hint("Ed25519 signing needs the Python 'cryptography' package").find("pip install cryptography") ==
+                    std::string::npos) {
+                std::fprintf(stderr, "self-test: signing error payload / crypto hint mismatch\n");
+                return 1;
+            }
+        }
+
         // ---- dispatch validation paths that must not spawn a subprocess ----
         {
             AppState probe;
@@ -3456,6 +3887,37 @@ int self_test(AppState& state) {
                 probe.release_install_log.find("set the Game root in the Run tab first") == std::string::npos ||
                 !probe.release_install_target.empty()) {
                 std::fprintf(stderr, "self-test: install missing Game root validation failed (status '%s')\n", probe.status.c_str());
+                return 1;
+            }
+            // `--index-sig` (explicit field) without a Pack public key is
+            // rejected client-side before any CLI spawn, even without Game root.
+            AppState sig_probe;
+            sig_probe.mods = {(selftest_dir / "probe-mod").u8string()};
+            sig_probe.selected = 0;
+            sig_probe.manifest_text = "[mod]\nid = probe-mod\nname = Probe\n";
+            sig_probe.release_install_sig = (selftest_dir / "probe-index.json.sig").u8string();
+            sig_probe.pack_pub.clear();
+            sig_probe.game_dir.clear();
+            if (run_release_install(sig_probe, true) || sig_probe.release_install_ok ||
+                sig_probe.status != "index signature requires --pub" ||
+                sig_probe.release_install_log.find("install failed: --index-sig requires --pub") != 0 ||
+                !sig_probe.release_install_output.empty() || !sig_probe.release_install_target.empty() ||
+                fs::exists(selftest_dir / "probe-index.json.sig", ec)) {
+                std::fprintf(stderr, "self-test: install --index-sig without --pub guard failed (status '%s', log '%s')\n",
+                             sig_probe.status.c_str(), sig_probe.release_install_log.c_str());
+                return 1;
+            }
+            // `--sig-out` without `--sign-key` is rejected client-side before
+            // spawning `rmtool index` and creates nothing.
+            AppState index_opt_probe;
+            index_opt_probe.pack_out = (selftest_dir / "signing-opt-out" / "hello-f1.rmod").u8string();
+            index_opt_probe.release_index_sig_out = (selftest_dir / "signing-opt-out" / "orphan.sig").u8string();
+            if (run_release_index(index_opt_probe) || !index_opt_probe.release_index_ran || index_opt_probe.release_index_ok ||
+                index_opt_probe.status != "index options invalid" ||
+                index_opt_probe.release_index_log.find("index failed: --sig-out requires --sign-key") != 0 ||
+                !index_opt_probe.release_index_output.empty() || fs::exists(selftest_dir / "signing-opt-out", ec)) {
+                std::fprintf(stderr, "self-test: index --sig-out without --sign-key guard failed (status '%s', log '%s')\n",
+                             index_opt_probe.status.c_str(), index_opt_probe.release_index_log.c_str());
                 return 1;
             }
             AppState ci_probe;
@@ -3542,6 +4004,34 @@ int self_test(AppState& state) {
         }
         fs::remove_all(ci_mod, ec);
         fs::remove(ci_out, ec);
+
+        // ---- index missing signing key: CLI fatal JSON (exit 2), no index/sig written ----
+        {
+            const fs::path missing_key_out = selftest_dir / "missing-key-out";
+            fs::remove_all(missing_key_out, ec);
+            fs::create_directories(missing_key_out, ec);
+            AppState index_key_probe;
+            index_key_probe.bridge = state.bridge;
+            index_key_probe.pack_out = (missing_key_out / "hello-f1.rmod").u8string();
+            index_key_probe.release_index_sign_key = (selftest_dir / "no-such-keys" / "ed25519.key").u8string();
+            const bool key_ran = run_release_index(index_key_probe);
+            json key_err_payload;
+            const bool key_parsed = parse_cli_json(index_key_probe.release_index_output, key_err_payload);
+            const bool key_ok = !key_ran && index_key_probe.release_index_ran && !index_key_probe.release_index_ok &&
+                                index_key_probe.status == "index failed" && key_parsed && !json_bool(key_err_payload, "ok", true) &&
+                                json_string(key_err_payload, "command") == "index" && index_signature_display(key_err_payload) == "none" &&
+                                index_key_probe.release_index_log.find("index failed (rc=2):") == 0 &&
+                                index_key_probe.release_index_log.find("signing key not found") != std::string::npos &&
+                                !fs::exists(missing_key_out / "index.json", ec) &&
+                                !fs::exists(missing_key_out / "index.json.sig", ec);
+            fs::remove_all(missing_key_out, ec);
+            if (!key_ok) {
+                std::fprintf(stderr, "self-test: index missing signing key fatal path failed (status '%s', log '%s', parsed=%d, output: %s)\n",
+                             index_key_probe.status.c_str(), index_key_probe.release_index_log.c_str(), key_parsed ? 1 : 0,
+                             clip_output(index_key_probe.release_index_output, 400).c_str());
+                return 1;
+            }
+        }
 
         // ---- index fatal JSON (nonexistent output dir): exit 2 + merged JSON, no writes ----
         const std::string saved_pack_out = state.pack_out;
@@ -3766,7 +4256,7 @@ int self_test(AppState& state) {
         ? std::string()
         : (" ports=" + std::to_string(ports_count) + " ports_check=ok ports_render=ok ports_cmd=ok");
     std::printf(
-        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok builder=ok api_matches=%zu explain=ok locale=ok %s %s %s%s\n",
+        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok builder=ok api_matches=%zu explain=ok locale=ok %s %s %s%s %s\n",
         state.mods.size(),
         relative_label(state, state.mods[chosen]).c_str(),
         state.catalog["hooks"].size(),
@@ -3781,7 +4271,8 @@ int self_test(AppState& state) {
         deps_token.c_str(),
         release_token.c_str(),
         ci_token.c_str(),
-        ports_suffix.c_str());
+        ports_suffix.c_str(),
+        sign_token.c_str());
     return 0;
 }
 
@@ -5462,25 +5953,87 @@ void draw_release_index_section(AppState& state) {
     const bool open = release_section_header("release-index", tr("Index (rmtool index)", "索引（rmtool index）"));
     const char* labels[3] = {tr("Build index", "生成索引"), tr("Open output folder", "打开输出目录"), nullptr};
     const char* tips[3] = {
-        tr("Run `rmtool index <pack_out parent dir> --relink ... [--pub ...] [--force] --json`; writes <out dir>/index.json. Explicit click only; an existing index is refused unless --force is checked.",
-           "运行 `rmtool index <pack_out 父目录> --relink ... [--pub ...] [--force] --json`；写入 <输出目录>/index.json。仅点击触发；已有索引且未勾选 --force 时由 CLI 拒绝。"),
+        tr("Run `rmtool index <pack_out parent dir> --relink ... [--sign-key KEY] [--sig-out FILE] [--pub ...] [--force] --json`; writes <out dir>/index.json and, with Signing key, a detached Ed25519 signature (default <out>/index.json.sig). Explicit click only; an existing index/signature is refused unless --force is checked.",
+           "运行 `rmtool index <pack_out 父目录> --relink ... [--sign-key 私钥] [--sig-out 签名文件] [--pub ...] [--force] --json`；写入 <输出目录>/index.json，并在设置签名私钥时写入分离式 Ed25519 签名（默认 <out>/index.json.sig）。仅点击触发；已有索引/签名且未勾选 --force 时由 CLI 拒绝。"),
         tr("Open the Pack output folder (created if missing) in the system file manager",
            "在系统文件管理器中打开打包输出目录（不存在时创建）"),
         nullptr};
     const int pressed = release_header_controls(
         labels, tips, &state.release_index_force, tr("Overwrite existing index.json (--force)", "覆盖已有 index.json（--force）"),
-        tr("Pass --force to `rmtool index`, overwriting an existing <out dir>/index.json (ignored for a new index)",
-           "向 `rmtool index` 传 --force，覆盖已存在的 <输出目录>/index.json（新索引时无影响）"));
+        tr("Pass --force to `rmtool index`: overwrite an existing <out dir>/index.json and signature; without a Signing key a stale sibling <out>.sig is removed so an old signature cannot look valid for the new index (ignored for a new index)",
+           "向 `rmtool index` 传 --force：覆盖已存在的 <输出目录>/index.json 与签名；未设置签名私钥时会删除旧的同目录 <out>.sig，避免旧签名被误认为对应新索引（新索引时无影响）"));
     if (pressed & 1) run_release_index(state);
     if (pressed & 2) open_pack_output_folder(state);
     if (!open) return;
     const std::string out_dir = pack_output_dir(state);
     const std::string index_path = derived_index_path(out_dir);
+    const std::string derived_sig = derived_index_sig_path(out_dir);
     const std::string pub = trim_copy(state.pack_pub);
-    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-    const std::string pub_suffix = pub.empty() ? std::string() : ("  |  --pub: " + pub);
-    ImGui::TextWrapped("%s: %s  |  %s: %s%s", tr("out dir", "输出目录"), out_dir.c_str(), tr("index", "索引"), index_path.c_str(),
-                       pub_suffix.c_str());
+    const std::string sign_raw = trim_copy(state.release_index_sign_key);
+    const std::string sig_out_raw = trim_copy(state.release_index_sig_out);
+    const bool pack_key_available = !trim_copy(state.pack_key).empty();
+
+    // Signing options (independent fields; empty Signing key = unsigned; empty
+    // Signature output = CLI default <out>/index.json.sig).
+    ImGui::TextUnformatted(tr("Signing key (--sign-key)", "签名私钥（--sign-key）"));
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(190);
+    ImGui::InputTextWithHint("##release-index-sign-key", tr("ed25519.key PEM (empty = no signature)", "ed25519.key PEM（留空 = 不签名）"),
+                             &state.release_index_sign_key);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s",
+                          tr("Optional Ed25519 private key PEM passed as `--sign-key` to `rmtool index` on Build index; empty = unsigned index (no --sign-key). The Pack key is not reused implicitly: click Use Pack key or browse. Signing needs the Python `cryptography` package.",
+                             "可选的 Ed25519 私钥 PEM，点击“生成索引”时作为 `--sign-key` 传给 `rmtool index`；留空 = 不签名（不传 --sign-key）。不会自动复用打包页私钥：请点击“使用打包页私钥”或浏览选择。签名需要 Python `cryptography`。"));
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("...##release-index-sign-key-pick")) pick_file_target(state, DialogTarget::ReleaseSignKey, state.release_index_sign_key);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", tr("Choose the Ed25519 private key PEM for --sign-key", "选择用于 --sign-key 的 Ed25519 私钥 PEM"));
+    }
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!pack_key_available);
+    if (ImGui::Button(tr("Use Pack key", "使用打包页私钥"))) {
+        state.release_index_sign_key = state.pack_key;
+        state.status = "signing key copied from Pack tab";
+        append_log(state, "[index] signing key set from Pack tab: " + state.pack_key);
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("%s", pack_key_available
+                                  ? tr("Copy the Pack tab signing key path into Signing key (does not run anything; --sign-key is only passed on Build index)",
+                                       "把“打包”页的签名私钥路径复制到签名私钥（不会执行；仅点击“生成索引”时才传 --sign-key）")
+                                  : tr("Set a signing key in the Pack tab (Keygen or Signing key field) first",
+                                       "请先在“打包”页设置签名私钥（生成密钥或填写签名私钥）"));
+    }
+    ImGui::SameLine(0.0f, 16.0f);
+    ImGui::TextUnformatted(tr("Signature output (--sig-out)", "签名输出（--sig-out）"));
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(205);
+    ImGui::InputTextWithHint("##release-index-sig-out", derived_sig.c_str(), &state.release_index_sig_out);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s",
+                          tr("Optional detached signature path passed as `--sig-out` to `rmtool index` only when non-empty (requires Signing key). Empty = CLI default <out>/index.json.sig (shown as the hint). Relative paths resolve from the current directory. `--sig-out` only overrides the path; signing needs Signing key.",
+                             "可选的分离签名输出路径；仅非空时作为 `--sig-out` 传给 `rmtool index`（需同时设置签名私钥）。留空 = CLI 默认 <out>/index.json.sig（即占位提示）。相对路径按当前目录解析。`--sig-out` 只覆盖输出路径，签名仍需设置签名私钥。"));
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("...##release-index-sig-out-pick")) {
+        pick_save_target(state, DialogTarget::ReleaseSigOut, sig_out_raw.empty() ? derived_sig : abs_from_cwd(sig_out_raw).u8string());
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", tr("Choose where the detached index signature is written (--sig-out)", "选择索引签名输出文件（--sig-out）"));
+    }
+
+    const bool orphan_sig_out = sign_raw.empty() && !sig_out_raw.empty();
+    ImGui::PushStyleColor(ImGuiCol_Text, orphan_sig_out ? diag_warn_color(state) : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    std::string info = std::string(tr("out dir", "输出目录")) + ": " + out_dir + "  |  " + tr("index", "索引") + ": " + index_path;
+    if (!pub.empty()) info += "  |  --pub: " + pub;
+    if (!sign_raw.empty()) {
+        info += "  |  --sign-key: " + abs_from_cwd(sign_raw).u8string();
+        info += "  |  --sig-out: " + (sig_out_raw.empty() ? derived_sig : abs_from_cwd(sig_out_raw).u8string());
+    } else if (orphan_sig_out) {
+        info += "  |  --sig-out requires --sign-key (set Signing key or clear Signature output)";
+    }
+    ImGui::TextWrapped("%s", info.c_str());
     ImGui::PopStyleColor();
     if (state.release_index_ran) {
         ImGui::TextColored(state.release_index_ok ? diag_ok_color(state) : diag_error_color(state), "%s", state.release_index_log.c_str());
@@ -5497,10 +6050,10 @@ void draw_release_install_section(AppState& state) {
     const bool open = release_section_header("release-install", tr("Install from index (rmtool install)", "从索引安装（rmtool install）"));
     const char* labels[3] = {tr("Install dry-run", "安装预检"), tr("Install", "安装"), nullptr};
     const char* tips[3] = {
-        tr("Run `rmtool install <index> <mod id> --relink ... --dest <game>/runtime_mods --dry-run --json`: validates index/archive/signature and reports the planned target; writes nothing.",
-           "运行 `rmtool install <索引> <模组 ID> --relink ... --dest <游戏根>/runtime_mods --dry-run --json`：校验索引/归档/签名并报告目标，不写文件。"),
-        tr("Run `rmtool install ... --dest <game>/runtime_mods --json`: verifies, installs into runtime_mods and re-checks the installed target. Needs Game root (Run tab); an existing target needs --force. Explicit click only.",
-           "运行 `rmtool install ... --dest <游戏根>/runtime_mods --json`：校验后安装到 runtime_mods 并复检目标。需在“运行”页设置游戏根目录；已有目标需 --force。仅点击触发。"),
+        tr("Run `rmtool install <index> <mod id> --relink ... --dest <game>/runtime_mods [--index-sig FILE] [--pub ...] [--force] --dry-run --json`: validates index/archive/signature (including a signed index when --index-sig is passed) and reports the planned target; writes nothing.",
+           "运行 `rmtool install <索引> <模组 ID> --relink ... --dest <游戏根>/runtime_mods [--index-sig 签名] [--pub ...] [--force] --dry-run --json`：校验索引/归档/签名（传入 --index-sig 时含索引签名）并报告目标，不写文件。"),
+        tr("Run `rmtool install ... --dest <game>/runtime_mods [--index-sig FILE] [--pub ...] --json`: verifies, installs into runtime_mods and re-checks the installed target. Needs Game root (Run tab); an existing target needs --force. Explicit click only.",
+           "运行 `rmtool install ... --dest <游戏根>/runtime_mods [--index-sig 签名] [--pub ...] --json`：校验后安装到 runtime_mods 并复检目标。需在“运行”页设置游戏根目录；已有目标需 --force。仅点击触发。"),
         nullptr};
     const int pressed = release_header_controls(
         labels, tips, &state.release_install_force, tr("Overwrite installed target (--force)", "覆盖已安装目标（--force）"),
@@ -5514,6 +6067,11 @@ void draw_release_install_section(AppState& state) {
     const std::string out_dir = pack_output_dir(state);
     const std::string derived = derived_index_path(out_dir);
     const std::string index_path = resolve_install_index(state.release_install_index, out_dir, cwd);
+    const std::string sibling_sig = derived_signature_path(index_path);
+    const std::string pub_raw = trim_copy(state.pack_pub);
+    std::error_code sig_ec;
+    const bool sibling_exists = !sibling_sig.empty() && fs::is_regular_file(fs::u8path(sibling_sig), sig_ec);
+    const std::string sig_field = trim_copy(state.release_install_sig);
     const std::string dest = install_dest_dir(state.game_dir, cwd);
     const std::string target = install_target_dir(dest, mod_id);
     ImGui::SetNextItemWidth(420);
@@ -5524,6 +6082,45 @@ void draw_release_install_section(AppState& state) {
     }
     ImGui::SameLine();
     ImGui::TextDisabled("%s", tr("(empty = derived index.json)", "（留空 = 派生的 index.json）"));
+    ImGui::TextUnformatted(tr("Index signature", "索引签名"));
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(340);
+    ImGui::InputTextWithHint("##release-install-sig",
+                             tr("<index>.sig (empty = auto when present + Pack pub)", "<index>.sig（留空 = 存在且已设 Pack 公钥时自动验证）"),
+                             &state.release_install_sig);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s",
+                          tr("Optional detached Ed25519 index signature passed as `--index-sig` only when non-empty (requires the Pack public key `--pub`; the CLI verifies it over the exact INDEX bytes before parsing or writing). Empty = use an existing sibling <index>.sig automatically only when the Pack public key is set; otherwise no --index-sig is passed (index signature not verified). To skip an unwanted auto-verification, remove/rename the sibling .sig or clear the Pack public key. A signed index build prefills this field with the reported signature path; edit or clear it freely. Relative paths resolve from the current directory.",
+                             "可选的分离式 Ed25519 索引签名；仅非空时作为 `--index-sig` 传入（需要 Pack 公钥 `--pub`；CLI 在解析/写入前按 INDEX 原始字节验证）。留空 = 仅当已设置 Pack 公钥且存在同目录 <index>.sig 时自动验证；否则不传 --index-sig（不验证索引签名）。如需跳过自动验证，可删除/重命名同目录 .sig 或清空 Pack 公钥。签名生成索引成功后会用报告中的签名路径自动填入此字段；可自由修改/清空。相对路径按当前目录解析。"));
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("...##release-install-sig-pick")) pick_file_target(state, DialogTarget::ReleaseIndexSig, state.release_install_sig);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", tr("Choose the detached index signature file (--index-sig)", "选择分离式索引签名文件（--index-sig）"));
+    }
+    ImGui::SameLine();
+    std::string sig_hint;
+    ImVec4 sig_hint_color = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+    if (!sig_field.empty()) {
+        if (pub_raw.empty()) {
+            sig_hint = tr("(explicit --index-sig; needs Pack public key --pub)", "（显式 --index-sig；需设置 Pack 公钥 --pub）");
+            sig_hint_color = diag_warn_color(state);
+        } else {
+            sig_hint = tr("(explicit --index-sig)", "（显式 --index-sig）");
+        }
+    } else if (!pub_raw.empty() && sibling_exists) {
+        sig_hint = tr("(empty = auto: <index>.sig)", "（留空 = 自动使用 <index>.sig）");
+    } else if (!pub_raw.empty()) {
+        sig_hint = tr("(empty = none; no <index>.sig found)", "（留空 = 不验证；未找到 <index>.sig）");
+    } else if (sibling_exists) {
+        sig_hint = tr("(empty = none; set Pack public key --pub to verify <index>.sig)", "（留空 = 不验证；设置 Pack 公钥 --pub 可验证 <index>.sig）");
+        sig_hint_color = diag_warn_color(state);
+    } else {
+        sig_hint = tr("(empty = none; no --index-sig)", "（留空 = 不验证；不传 --index-sig）");
+    }
+    ImGui::PushStyleColor(ImGuiCol_Text, sig_hint_color);
+    ImGui::TextUnformatted(sig_hint.c_str());
+    ImGui::PopStyleColor();
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
     if (mod_id.empty()) {
         ImGui::TextWrapped("%s: %s  |  %s", tr("index", "索引"), index_path.c_str(),
@@ -5652,10 +6249,14 @@ void draw_release_tab(AppState& state) {
     ImGui::Separator();
     // Upper region: existing read-only release review (scrolls).  Lower region:
     // distribution/CI sections (scrolls when command output or YAML is shown).
-    // Both fit at 1360x860; the split keeps the action buttons on screen.
+    // Both fit at 1360x860; the split keeps the action buttons on screen.  The
+    // lower region is a little taller than before so the signing options row
+    // (Signing key / Signature output) and the Index signature row stay visible
+    // together with all three default-open sections at 1360x860; it scrolls when
+    // results/YAML are shown.
     const ImGuiStyle& style = ImGui::GetStyle();
     const float avail_y = ImGui::GetContentRegionAvail().y;
-    const float dist_h = std::min(300.0f, std::max(170.0f, avail_y * 0.45f));
+    const float dist_h = std::min(340.0f, std::max(190.0f, avail_y * 0.455f));
     const float review_h = std::max(80.0f, avail_y - dist_h - 24.0f);
     if (has_mod) {
         ImGui::BeginChild("release-scroll", ImVec2(0, review_h), false);
@@ -5854,11 +6455,16 @@ void draw_release_tab(AppState& state) {
         ImGui::EndChild();
         ImGui::Separator();
     }
+    // Tighten vertical spacing inside the distribution/CI sections so the
+    // signing option rows (and a wrapped --pub / --sign-key info line) still
+    // fit with all three default-open sections at 1360x860.
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(style.ItemSpacing.x, 2.0f));
     ImGui::BeginChild("release-dist", ImVec2(0, 0), false);
     draw_release_index_section(state);
     draw_release_install_section(state);
     draw_release_ci_section(state);
     ImGui::EndChild();
+    ImGui::PopStyleVar();
 }
 
 void apply_theme(AppState& state) {

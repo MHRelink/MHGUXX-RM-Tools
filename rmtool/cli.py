@@ -15,6 +15,7 @@ from . import apiindex
 from . import batch
 from . import catalog as catalog_mod
 from . import ci as ci_mod
+from . import coexist as coexist_mod
 from . import content as content_mod
 from . import load_plan
 from . import deps as deps_mod
@@ -602,6 +603,13 @@ def cmd_deps(args: argparse.Namespace) -> int:
     return 0 if report["ok"] else 1
 
 
+# --------------------------------------------------------------------------- Forge coexistence (M4 optional)
+
+
+def cmd_coexist(args: argparse.Namespace) -> int:
+    return coexist_mod.run(args)
+
+
 # --------------------------------------------------------------------------- localization (M3)
 
 
@@ -1127,6 +1135,28 @@ def build_parser() -> argparse.ArgumentParser:
     deps_p.add_argument("--siblings", metavar="DIR", default=None, help="sibling mods root (default: parent of a mod dir, else TARGET)")
     deps_p.add_argument("--json", action="store_true", help="machine-readable JSON report")
     deps_p.set_defaults(func=cmd_deps)
+
+    coexist_p = sub.add_parser(
+        "coexist",
+        help="M4 optional: read-only scan for Forge artifacts and RM mods (coexistence hint)",
+        description=(
+            "Read-only, informational scan of directories for Runtime Mods (mod.ini) and legacy Forge artifacts: "
+            ".nro files, Forge mods/ layouts (.nro or romfs), Forge plugins/ dirs, forge/forge-* layout dirs and "
+            "recomplauncher.json launcher metadata. Reports whether both are present and prints coexistence hints. "
+            "It never writes, loads, executes or validates Forge plugins/NROs and includes no Forge code; both "
+            "loaders run independently, so review conflicts manually. Exit 0 when the scan completes (even with "
+            "both present; warnings do not fail), exit 2 for missing/invalid/unreadable roots. RM checks: "
+            "rmtool check / audit / deps; upstream coexistence rules: MHGUXX-Relink docs/FORGE-COEXISTENCE.md."
+        ),
+    )
+    coexist_p.add_argument(
+        "paths",
+        nargs="*",
+        metavar="PATH",
+        help="directory/directories to scan (default: current directory '.')",
+    )
+    coexist_p.add_argument("--json", action="store_true", help="machine-readable report")
+    coexist_p.set_defaults(func=cmd_coexist)
 
     explain_p = sub.add_parser("explain", help="M3: explain rmod_check/runtime/pack errors (cause + fix)")
     _add_common_relink(explain_p)

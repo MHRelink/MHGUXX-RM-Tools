@@ -1,0 +1,33 @@
+{
+  "mod_id": "workshop-kit-style",
+  "mod_name": "Workshop Kit Style",
+  "author": "MHGUXX-RM-Tools examples",
+  "mod_description": "Static style entries in a JSON batch (metadata only; bind from a hand-written non-native weapon).",
+  "entries": [
+    {
+      "type": "style",
+      "id": "valor-ls",
+      "name": "Valor Long Sword",
+      "name_locales": {
+        "zh": "勇气太刀",
+        "ja": "勇気の太刀"
+      },
+      "description": "Native Valor base for long swords",
+      "description_locales": {
+        "zh": "太刀使用的勇气风格基础"
+      },
+      "base": "valor",
+      "kinds": ["ls"],
+      "art_slots": 3,
+      "arts": [100, 200],
+      "style_id": 60001
+    },
+    {
+      "type": "style",
+      "name": "Meta Only Style",
+      "description": "No base or kinds restriction (metadata-only example).",
+      "base": null,
+      "kinds": []
+    }
+  ]
+}

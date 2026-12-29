@@ -298,7 +298,7 @@ bool CreatePanel::draw_batch(const BridgeOptions& bridge, std::string& dest, Tra
     // Never read incomplete paths while the user is typing.
     const bool preload = first_batch_view && !spec.empty();
     first_batch_view = false;
-    ImGui::TextWrapped("%s", tr("Build a single Lua mod with items, armor and weapons. The SDK checks it before it is saved.",
+    ImGui::TextWrapped("%s", tr("Build a single Lua mod with items, armor, weapons and styles. The SDK checks it before it is saved.",
                                  "将物品、防具和武器合并为一个 Lua 模组，通过 SDK 检查后才写入输出目录。"));
     path_input(tr("JSON specification", "JSON 清单"), spec, pick_spec, tr);
     const bool example = ImGui::Button(tr("Use example", "使用示例"));
