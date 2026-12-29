@@ -2,13 +2,38 @@
 
 **MHGUXX-Relink Runtime Mods (RM API) 模组开发工具**
 
-面向 [MHGUXX-Relink](https://github.com/MHRelink/MHGUXX-Relink) **Runtime Mods（RM API）** 作者的开发工具仓库：项目脚手架、API 检索、静态校验/审核、打包/签名/安装、现成怪物移植工具的统一复用入口，以及 **RM Workbench 桌面工作台**（M2 首版）。
+面向 [MHGUXX-Relink](https://github.com/MHRelink/MHGUXX-Relink) **Runtime Mods（RM API）** 作者的开发工具仓库：项目脚手架、API 检索、静态校验/审核、打包/签名/安装、现成怪物移植工具的统一复用入口，以及 **RM Workbench 桌面工作台**。
 
 > **范围（RM-only）**
 > - 只服务 **RM API** 模组：`runtime_mods/<id>/`、`mod.ini`、Lua `rm.*`、WASM（`rmod_wasm.h`）、Native（`RmHostApi` v17 / `mod_native*.h`）、内容注册/控制器/怪物/UI/事件/音频等。
 > - **不包含 Forge**：不做 Forge `.nro` 插件/内容 NRO、不依赖 MHguSDK/Forge、不带 Forge 打包。Forge 与 RM 是两套独立加载器（`runtime/runtime_mod.c`：*Forge is untouched and unbridged*）；`forge-bridge`/`rm.forge_content`/`obtain.forge` 分别是历史命名、兼容别名和游戏内工房配方，均不代表 Forge 依赖。未来最多做一个可选的“Forge 共存提示”，不进核心流程。
 > - **不做资产/模型编辑器**：ARC/纹理/模型/音频查看与编辑不属于本仓库核心；本仓库只做 RM 模组开发。
 > - 不包含任何游戏数据或游戏文件；需要自备合法游戏 dump 与 `MHGUXX-Relink` 源码。
+
+## 从示例开始 · Start with an example
+
+在本仓库根目录运行。将 `../MHGUXX-Relink` 换成你信任的 Relink 源码目录。以下命令只向新目录生成示例，最后一条预览待补翻译。<br>
+Run from this repository with a trusted Relink checkout. The commands create two new mod folders and preview the missing translations.
+
+```sh
+python -m rmtool --relink ../MHGUXX-Relink templates --kind lua
+python -m rmtool --relink ../MHGUXX-Relink new demo-settings --template lua-f1 --dest rmtool-out
+python -m rmtool --relink ../MHGUXX-Relink content batch examples/workshop-kit.json --out rmtool-out
+python -m rmtool --relink ../MHGUXX-Relink deps rmtool-out --json
+python -m rmtool --relink ../MHGUXX-Relink check rmtool-out/workshop-kit --json
+python -m rmtool locale fill rmtool-out/demo-settings --to ja --create --replace-empty --json
+```
+
+- **构建 / Builder** · 在模板页查看当前 SDK 可用的起点，或在 JSON 批量构建页打开[混合示例](examples/workshop-kit.json)。一份清单生成一个模组。已有目录会保留。<br>
+  Browse SDK templates or open the mixed example in JSON batch. Each specification creates one mod. Existing destinations are refused.
+- **依赖 / Dependencies** · 查看工作区内已启用模组的依赖、冲突与预计加载顺序。命令行还支持 `--dot`。**检查 / Check** 显示 SDK 原始诊断和匹配的修复建议。<br>
+  Review enabled mods, declared conflicts and predicted order. Use `--dot` for Graphviz. Check shows the SDK diagnostics and suggested fixes.
+- **本地化 / Locales** · 预览后确认写入。命令行需加 `--write` 才修改文件。补齐后请翻译参考文本。<br>
+  Review and confirm before writing. CLI writes require `--write`. Translate the copied reference strings afterwards.
+
+[字段、退出码和限制 / Fields, exit codes and limits](docs/AUTHORING.md) · [工作台 / Workbench](workbench/README.md) · [验证记录 / Verification](docs/evidence/2026-12-29-authoring.md)
+
+![RM Workbench 模板页 / Template gallery](docs/evidence/2026-12-29-gallery.png)
 
 ## 与其他仓库的关系
 
@@ -54,21 +79,24 @@ py -3 -m unittest discover -s tests -v
   - `api`：只读检索 Relink 的 RM API 文档、SDK 头文件/Lua 库/示例（`--json` 可用）。
   - `catalog`：**机器可读 RM API 目录**（M1）：从 Relink 权威来源提取 `hooks`、`events`、`exports`、`wasm_imports`、`lua_api`、`manifest`、`content_fields`；支持 `--json` 与按 section 过滤。当前真实 Relink 计数：21 hooks / 23 events / 59 exports / 181 WASM imports / 182 `rm.*` / 20 manifest keys / 15 content fields。
   - `new --template`（M1）：`lua`/`lua-hello`、`native`/`native-c`、`wasm`/`wasm-c` 走 `rmod_new.py`；`wasm-rust` 从上游示例生成并经 `build.py` 跨平台重建（Linux/Windows；无需 POSIX shell）；另有上游 Lua 示例模板：`lua-f1`、`lua-f1-page`、`lua-ui`、`lua-events`、`lua-hit-logger`、`lua-content`（注册/内容示例）、`lua-weapon`（武器示例）——复制并改写 `mod.ini`/README 后自动 `rmod_check`。
-  - `explain [QUERY...] | --list | --check MOD_DIR [--json]`（M3）：错误解释/诊断助手；内置约 18 个主题（bad-game/bad-api/bad-version/bad-id/bad-section/bad-manifest/bad-entry/bad-wasm/bad-native/bad-lua/lua-unknown-api/locale/deps/content/runtime-init/pack/audit-risk/not-found），把 `rmod_check` 原文映射到原因+修复+参考；`--check` 运行检查并逐条给出主题提示（退出码沿用 check）。
+  - `templates [--kind lua|native|wasm] [--json]` 显示模板名称、说明和缺少的 SDK 文件。
+  - `deps PATH... [--json | --dot]` 读取所选模组和启停配置，推算加载顺序。
+  - `content batch SPEC --out DIR [--json]` 校验 JSON 和 SDK 结果后生成混合内容模组。
+  - `explain [QUERY...] | --list | --check MOD_DIR [--json]`（M3）：错误解释/诊断助手；内置 19 个主题（bad-game/bad-api/bad-version/bad-id/bad-section/bad-manifest/bad-entry/bad-wasm/bad-native/bad-lua/lua-unknown-api/locale/deps/content/runtime-init/pack/audit-risk/not-found），把 `rmod_check` 原文映射到原因+修复+参考；`--check` 运行检查并逐条给出主题提示（退出码沿用 check）。
   - `locale report MOD_DIR [--ref en] [--langs en,zh,...] [--json]`（M3）：按上游 `rmod_check` 规则比较 `locales/*.ini`（语言 `en/es/zh/ko/ja/fr/de/ru`），报告缺失/多余/空值/重复键/解析错误/未知语言/缺失语言；有问题返回 1。
-  - `locale fill MOD_DIR [--from en] [--to zh,ja,...] [--write] [--create] [--json]`（M3）：把参考语言缺失的键**追加**到目标语言（默认 dry-run；`--write` 才写；`--create` 创建缺失语言文件），追加值带 `# TODO translate` 标记；保留已有内容/注释。
+  - `locale fill MOD_DIR [--from en] [--to zh,ja,...] [--write] [--create] [--replace-empty] [--json]`（M3）：把参考语言缺失的键**追加**到目标语言（默认 dry-run；`--write` 才写；`--create` 创建缺失语言文件，`--replace-empty` 可补已有空值），追加值带 `# TODO translate` 标记；保留已有内容/注释。
   - `content new`（M3 首版）：`item`/`armor`/`weapon` 内容构建器，生成完整 Lua 内容模组（`mod.ini`、`main.lua` 基于 `lib/mhgu.lua`、复制 `lib/{mhgu,content,registry}.lua`、README）并自动 `rmod_check`；Workbench 提供 **构建（Builder）** 标签页。
   - `inspect [--json]`（M1）：静态体检 mod 目录（不执行 mod 代码）：解析 `mod.ini`、检查 Lua 入口；WASM 解析二进制 imports/exports，要求导出 `rmod_init`，并与 `catalog` 的 181 个已知导入交叉核对（未知导入仅警告）；Native 识别 PE/ELF/Mach-O 并在有 `llvm-nm`/`nm` 时检查 `rmod_init` 符号；AOT 文件缺失警告。
   - `check --json`（M1）：包装 `rmod_check.py` 输出，返回按目标分组的 `errors`/`warnings`/`stdout`（保留原退出码）。
   - `ports`：复用 Monster-Ports 现成工具——`info`、`list`（`--json` 结构化模块清单）、`check`、`render`、`reserve`、`build`、`menu`、`map-port`，以及通用 `run TOOL`。
-- **RM Workbench（M2 首版）**：`workbench/` 下的 C++17 + Dear ImGui 1.92.8 + SDL3 桌面工作台（SDL_Renderer3，Linux + Windows 跨平台；CMake + FetchContent 固定 SDL3 3.4.18 / 可选用系统 SDL3；ImGui/nlohmann 已 vendor）。功能：Workspace Mod 列表、`mod.ini` 编辑/保存、Check/Audit/Inspect 诊断、源码内置编辑/预览+外部编辑器、深/浅主题、**内容构建器（Builder: item/armor/weapon → Lua 内容模组）**、Pack/Verify+ed25519 签名/keygen、API Catalog 搜索/过滤/条目文档检索/复制、Ports 只读列表+check/render、**Run 页（安装 mod 到 `runtime_mods`、启动 Relink、日志捕获到 `.work/workbench-logs/`、自动刷新+错误高亮、打开目录）**、**Ports 自定义命令**（build/menu/map-port 等透传）、快捷键（F5/Ctrl+S/Ctrl+T/Ctrl+Enter…）、原生文件/目录选择、日志；**中文 UI**（自动探测系统 CJK 字体，无则回落英文；`--cjk-font`/`--no-cjk-font`）；`--self-test` 无窗口自检（catalog/check/audit/inspect/keygen+signed pack/verify/install/launch+日志；带 `--ports` 时 ports list/check/render；临时文件写 `.work/` 后清理）、`--screenshot` 截图；不写 `imgui.ini`/不写 `/tmp`/不执行 mod 代码。中文截图见 `docs/evidence/2026-12-29-m2-workbench-zh.png`。
-- 测试：`make test` 或 `python -m unittest discover -s tests -v`（37 tests；假 Relink + 假 Monster-Ports，无游戏数据；临时目录走 `.work/tmp` 或 `RMTOOL_TEST_TMP`，不写系统临时目录）；Workbench 自检/构建见 `workbench/README.md`。
+- **RM Workbench**：`workbench/` 下的 C++17 + Dear ImGui 1.92.8 + SDL3 桌面工作台（SDL_Renderer3，Linux + Windows 跨平台；CMake + FetchContent 固定 SDL3 3.4.18 / 可选用系统 SDL3；ImGui/nlohmann 已 vendor）。功能：Workspace Mod 列表、`mod.ini` 编辑/保存、Check/Audit/Inspect 诊断、源码内置编辑/预览+外部编辑器、深/浅主题、**内容构建器（Builder: item/armor/weapon → Lua 内容模组）**、Pack/Verify+ed25519 签名/keygen、API Catalog 搜索/过滤/条目文档检索/复制、Ports 只读列表+check/render、**Run 页（安装 mod 到 `runtime_mods`、启动 Relink、日志捕获到 `.work/workbench-logs/`、自动刷新+错误高亮、打开目录）**、**Ports 自定义命令**（build/menu/map-port 等透传）、快捷键（F5/Ctrl+S/Ctrl+T/Ctrl+Enter…）、原生文件/目录选择、日志；**中文 UI**（自动探测系统 CJK 字体，无则回落英文；`--cjk-font`/`--no-cjk-font`）；`--self-test` 无窗口自检（catalog/check/audit/inspect/keygen+signed pack/verify/install/launch+日志；带 `--ports` 时 ports list/check/render；临时文件写 `.work/` 后清理）、`--screenshot` 截图；不写 `imgui.ini`/不写 `/tmp`/不执行 mod 代码。中文截图见 `docs/evidence/2026-12-29-m2-workbench-zh.png`。
+- 测试：`make test` 或 `python -m unittest discover -s tests -v`（假 Relink + 假 Monster-Ports，无游戏数据；临时目录走 `.work/tmp` 或 `RMTOOL_TEST_TMP`，不写系统临时目录）；Workbench 自检/构建见 `workbench/README.md`。
 - 真机/真仓库联调：
   - M0：当前 `MHGUXX-Relink`（`1.0-preview-8-g3fe0704b`）与 `MHGUXX-Monster-Ports` 跑通 `doctor/info/api/ports info/list/check/render/new/check/audit/pack/verify`，见 [`docs/evidence/2026-12-29-m0.md`](docs/evidence/2026-12-29-m0.md)。
   - M2 首版 + 后续：Linux 构建（系统 SDL3 + FetchContent SDL3 两条路径）成功；`--self-test` 通过（19 mods、hello-f1、catalog 21/23/59/181/182/20/15、check+inspect+audit=medium、pack=signed（keygen+ed25519）、install=ok、launch=ok、builder=ok、api_matches=12；带 `--ports` 时 ports=6 + ports_check=ok + ports_render=ok + ports_cmd=ok）；离屏/真实显示 GUI 冒烟通过；中文 UI 截图 `docs/evidence/2026-12-29-m2-workbench-zh.png`（英文版 `2026-12-29-m2-workbench.png`）；见 [`docs/evidence/2026-12-29-m2-workbench.md`](docs/evidence/2026-12-29-m2-workbench.md)。
   - M1 首版 + 补充：`catalog` 真实计数（21/23/59/181/182/20/15）；8 个模板（`lua-f1`/`lua-f1-page`/`lua-ui`/`lua-events`/`lua-hit-logger`/`lua-content`/`lua-weapon`/`wasm-rust`）全部生成并通过 `rmod_check 0/0`（`wasm-rust` 另经 `python build.py` 实际编出 wasm）；`inspect` 对 `wasm-rust` 模板识别 8 imports/4 exports（`rmod_init` 在列）、未知导入/缺 `rmod_init`/坏 magic/缺文件均按预期报错或警告；`check --json` 有效/无效 mod 正确解析；`ports list --json` 真实输出 6 个模块。见 [`docs/evidence/2026-12-29-m1.md`](docs/evidence/2026-12-29-m1.md)。
 
-后续计划：**M3 后续**（更多内容/参数构建器：风格/控制器/任务/地图/怪物/护石/预设；依赖图/预设/模板画廊；Workbench 本地化/解释提示 UI；冲突摘要）、M2 小项（API 一键插入片段、Ports 图形化表单）、分发/审核/文档（M4）。详见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
+后续计划：**M3 后续**（更多内容/参数构建器：风格/控制器/任务/地图/怪物/护石/预设；预设库、更多运行时诊断）、M2 小项（API 一键插入片段、Ports 图形化表单）、分发/审核/文档（M4）。详见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
 
 ## 快速开始
 
@@ -143,6 +171,8 @@ rmtool/                   rmtool CLI 包（Python 标准库）
   catalog.py              M1：机器可读 API 目录提取（只读；不执行上游 Python）
   templates.py            M1：模板（rmod_new 类、上游示例类、wasm-rust 跨平台）
   inspect.py              M1：静态体检（manifest、WASM imports/exports、Native 格式/符号）
+  batch.py                单个 Lua 模组内混合注册多条内容
+  deps.py                 依赖、冲突、加载顺序和 DOT 导出
   content.py              M3：内容构建器（item/armor/weapon → Lua 内容模组 + rmod_check）
   locale.py               M3：多语言报告/填充（locales/*.ini 对照参考语言，缺失键批量补齐）
   explain.py              M3：错误解释知识库（rmod_check/运行时/打包错误 → 原因/修复/参考）
@@ -161,4 +191,4 @@ Makefile                  Linux/macOS/MSYS2 便利入口（test / doctor / api /
 
 ---
 
-**English (short)**: `MHGUXX-RM-Tools` is the **Runtime Mods (RM API) authoring toolchain** for MHGUXX-Relink (Lua/WASM/Native mods only; no Forge/NRO/MHguSDK, no asset/model editors, no game data). M0 ships `rmtool` (doctor/info/new/list/check/audit/pack/api) as a thin, strict, testable orchestration layer over upstream `sdk/runtime-mod/rmod_*.py`, plus `rmtool ports ...` to reuse the existing vertical build/registry tools in `MHGUXX-Monster-Ports` without moving them. M1 adds the machine-readable API catalog/templates/inspect, and M2 ships the C++/ImGui/SDL3 RM Workbench (Linux + Windows).
+**English (short)**: `MHGUXX-RM-Tools` is the **Runtime Mods (RM API) authoring toolchain** for MHGUXX-Relink (Lua/WASM/Native mods only; no Forge/NRO/MHguSDK, no asset/model editors, no game data). M0 ships `rmtool` (doctor/info/new/list/check/audit/pack/api) as a thin, strict, testable orchestration layer over upstream `sdk/runtime-mod/rmod_*.py`, plus `rmtool ports ...` to reuse the existing vertical build/registry tools in `MHGUXX-Monster-Ports` without moving them. M1 adds the machine-readable API catalog/templates/inspect, and M2 ships the C++/ImGui/SDL3 RM Workbench (Linux + Windows). M3 adds template discovery, batch creation, dependency reports, localization and diagnostic hints.

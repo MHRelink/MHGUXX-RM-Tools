@@ -12,6 +12,7 @@ import re
 import shutil
 from pathlib import Path
 
+from .content import ContentError, validate_mod_id
 from .relink import RelinkRepo
 
 SIMPLE_TEMPLATES = {
@@ -38,7 +39,6 @@ EXAMPLE_TEMPLATES = {
 
 TEMPLATES = (*SIMPLE_TEMPLATES, *EXAMPLE_TEMPLATES, "wasm-rust")
 
-_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
 
 _BUILD_PY = '''#!/usr/bin/env python3
 """Build this Rust WASM mod (Linux / Windows / macOS; needs Rust + wasm32-unknown-unknown)."""
@@ -100,6 +100,65 @@ def _clean_text(value: str) -> str:
     return " ".join(str(value).split())
 
 
+_DESCRIPTIONS = {
+    "lua": "Minimal Lua mod",
+    "native": "C native module",
+    "wasm": "C WebAssembly module",
+    "lua-f1": "F1 toggle, settings and translations",
+    "lua-f1-page": "Custom F1 settings page",
+    "lua-ui": "UI panel",
+    "lua-events": "Game event callbacks",
+    "lua-hit-logger": "Hit event logging",
+    "lua-content": "Content registration",
+    "lua-weapon": "Custom weapon",
+    "wasm-rust": "Rust WebAssembly with a portable build.py",
+}
+
+
+_DESCRIPTIONS_ZH = {
+    "lua": "最小 Lua 模组",
+    "native": "C 原生模组",
+    "wasm": "C WebAssembly 模组",
+    "lua-f1": "F1 开关、设置与翻译",
+    "lua-f1-page": "自定义 F1 设置页",
+    "lua-ui": "界面面板",
+    "lua-events": "游戏事件回调",
+    "lua-hit-logger": "命中事件记录",
+    "lua-content": "内容注册",
+    "lua-weapon": "自定义武器",
+    "wasm-rust": "Rust WebAssembly，附跨平台 build.py",
+}
+
+
+def _sources(name: str) -> tuple[str, ...]:
+    if name in SIMPLE_TEMPLATES:
+        return ("rmod_new.py",)
+    if name == "wasm-rust":
+        return tuple("examples/wasm-rust/" + f for f in ("Cargo.toml", "src/lib.rs", "wasm-rust.wasm"))
+    return tuple(f"examples/{EXAMPLE_TEMPLATES[name]}/{f}" for f in ("mod.ini", "main.lua"))
+
+
+def gallery(repo: RelinkRepo, kind: str | None = None) -> list[dict]:
+    """Read only the required inputs. No SDK or example code is run."""
+    rows = []
+    for name in TEMPLATES:
+        family = SIMPLE_TEMPLATES.get(name, "wasm" if name == "wasm-rust" else "lua")
+        if kind and family != kind:
+            continue
+        sources = _sources(name)
+        missing = [f for f in sources if not (repo.sdk_dir / f).is_file()]
+        rows.append({
+            "name": name, "kind": family, "description": _DESCRIPTIONS[SIMPLE_TEMPLATES.get(name, name)],
+            "description_zh": _DESCRIPTIONS_ZH[SIMPLE_TEMPLATES.get(name, name)],
+            "available": not missing, "missing": missing, "sources": list(sources),
+        })
+    return rows
+
+
+def _write_text(path: Path, text: str) -> None:
+    path.write_bytes(text.encode("utf-8"))
+
+
 def create(
     repo: RelinkRepo,
     mod_id: str,
@@ -133,6 +192,13 @@ def create(
         if description:
             args += ["--description", description]
         return int(repo.run_tool("new", args).returncode)
+    try:
+        validate_mod_id(mod_id)
+    except ContentError as exc:
+        raise TemplateError(str(exc)) from exc
+    missing = [f for f in _sources(template) if not (repo.sdk_dir / f).is_file()]
+    if missing:
+        raise TemplateError("missing SDK template inputs: " + ", ".join(missing))
     if template in EXAMPLE_TEMPLATES:
         if kind and kind != "lua":
             raise TemplateError("--template " + template + " 仅支持 lua 示例")
@@ -218,8 +284,6 @@ def _copy_example(
     author: str | None,
     description: str | None,
 ) -> int:
-    if not _ID_RE.match(mod_id):
-        raise TemplateError("mod id 必须匹配 [A-Za-z0-9._-]{1,48}: " + mod_id)
     src = repo.sdk_dir / "examples" / example
     if not src.is_dir():
         raise TemplateError("上游示例不存在: " + str(src) + "（需要带 examples/" + example + " 的 MHGUXX-Relink 检出）")
@@ -227,19 +291,20 @@ def _copy_example(
     out = dest_root / mod_id
     if out.exists():
         raise TemplateError("目标目录已存在: " + str(out))
+    if src.resolve() in out.resolve().parents:
+        raise TemplateError("the destination cannot be inside the source example")
     out.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(src, out, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git", "target"))
     ini_path = out / "mod.ini"
     if ini_path.is_file():
         display_name = _clean_text(name) if name else mod_id
-        ini_path.write_text(
+        _write_text(
+            ini_path,
             _rewrite_mod_ini(ini_path.read_text(encoding="utf-8"), mod_id, display_name, author, description),
-            encoding="utf-8",
-            newline="\n",
         )
         for readme in (out / "README.md", out / "README"):
             if readme.is_file():
-                readme.write_text(readme.read_text(encoding="utf-8").replace(example, mod_id), encoding="utf-8", newline="\n")
+                _write_text(readme, readme.read_text(encoding="utf-8").replace(example, mod_id))
     result = repo.run_tool("check", [str(out)])
     if result.returncode != 0:
         return int(result.returncode)
@@ -256,8 +321,6 @@ def _create_wasm_rust(
     author: str | None,
     description: str | None,
 ) -> int:
-    if not _ID_RE.match(mod_id):
-        raise TemplateError("mod id 必须匹配 [A-Za-z0-9._-]{1,48}: " + mod_id)
     src = repo.sdk_dir / "examples" / "wasm-rust"
     if not src.is_dir():
         raise TemplateError("上游示例不存在: " + str(src) + "（需要带 wasm-rust 示例的 MHGUXX-Relink 检出）")
@@ -265,7 +328,6 @@ def _create_wasm_rust(
     out = dest_root / mod_id
     if out.exists():
         raise TemplateError("目标目录已存在: " + str(out))
-    out.mkdir(parents=True)
     crate = re.sub(r"[^A-Za-z0-9_-]", "_", mod_id) or "mod"
     display_name = _clean_text(name) if name else mod_id
     try:
@@ -274,13 +336,12 @@ def _create_wasm_rust(
     except OSError as exc:
         raise TemplateError("无法读取上游 wasm-rust 示例: " + str(exc)) from exc
     cargo = re.sub(r'(?m)^name\s*=\s*"wasm-rust"\s*$', 'name = "' + crate + '"', cargo, count=1)
-    (out / "Cargo.toml").write_text(cargo, encoding="utf-8", newline="\n")
+    out.mkdir(parents=True)
+    _write_text(out / "Cargo.toml", cargo)
     (out / "src").mkdir()
-    (out / "src" / "lib.rs").write_text(lib, encoding="utf-8", newline="\n")
-    (out / "build.py").write_text(_BUILD_PY.format(target=mod_id + ".wasm"), encoding="utf-8", newline="\n")
-    (out / "README.md").write_text(
-        _README.format(mod_id=mod_id, name=display_name), encoding="utf-8", newline="\n"
-    )
+    _write_text(out / "src" / "lib.rs", lib)
+    _write_text(out / "build.py", _BUILD_PY.format(target=mod_id + ".wasm"))
+    _write_text(out / "README.md", _README.format(mod_id=mod_id, name=display_name))
     ini = [
         "[mod]",
         "id = " + mod_id,
@@ -297,7 +358,7 @@ def _create_wasm_rust(
         "api = 1",
         "game = 1.4.0",
     ]
-    (out / "mod.ini").write_text("\n".join(ini) + "\n", encoding="utf-8", newline="\n")
+    _write_text(out / "mod.ini", "\n".join(ini) + "\n")
     prebuilt = src / "wasm-rust.wasm"
     if prebuilt.is_file():
         shutil.copyfile(prebuilt, out / (mod_id + ".wasm"))

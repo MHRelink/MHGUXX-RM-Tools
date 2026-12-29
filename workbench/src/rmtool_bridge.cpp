@@ -11,46 +11,107 @@
 #ifdef _WIN32
 #include <process.h>
 #include <windows.h>
-#define RM_POPEN _popen
-#define RM_PCLOSE _pclose
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#define RM_POPEN popen
-#define RM_PCLOSE pclose
 #endif
 
 namespace rmwb {
-namespace {
 
 std::string env_value(const char* name) {
+#ifdef _WIN32
+    const auto* value = _wgetenv(std::filesystem::u8path(name).c_str());
+    return value ? std::filesystem::path(value).u8string() : std::string();
+#else
     const char* value = std::getenv(name);
     return value ? std::string(value) : std::string();
+#endif
 }
+
+namespace {
 
 void set_env(const char* name, const std::string& value) {
 #ifdef _WIN32
-    _putenv_s(name, value.c_str());
+    _wputenv_s(std::filesystem::u8path(name).c_str(), std::filesystem::u8path(value).c_str());
 #else
     setenv(name, value.c_str(), 1);
 #endif
 }
 
-std::string shell_quote(const std::string& arg) {
 #ifdef _WIN32
-    if (arg.empty()) return "\"\"";
-    bool needs_quotes = arg.find_first_of(" \t\"&|<>^()%!") != std::string::npos;
-    if (!needs_quotes) return arg;
-    std::string out = "\"";
-    for (char c : arg) {
-        if (c == '"') out += "\\\"";
-        else out += c;
+// Quote for the Windows CRT argv parser, bypassing cmd.exe entirely. Double
+// backslashes before quotes (including the closing quote of a directory).
+std::wstring quote_argument(const std::string& arg) {
+    std::wstring quoted = L"\"";
+    size_t slashes = 0;
+    for (wchar_t c : std::filesystem::u8path(arg).wstring()) {
+        if (c == L'\\') {
+            ++slashes;
+            continue;
+        }
+        quoted.append(c == L'"' ? 2 * slashes + 1 : slashes, L'\\');
+        quoted += c;
+        slashes = 0;
     }
-    out += '"';
-    return out;
+    quoted.append(2 * slashes, L'\\');
+    return quoted + L'"';
+}
+
+bool capture_python(const std::string& python, const std::vector<std::string>& args,
+                    std::string& output, int& exit_code, std::string& error) {
+    std::wstring command = quote_argument(python) + L" -m rmtool";
+    for (const auto& arg : args) command += L" " + quote_argument(arg);
+    SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+    HANDLE reader = nullptr, writer = nullptr;
+    if (!CreatePipe(&reader, &writer, &sa, 0) || !SetHandleInformation(reader, HANDLE_FLAG_INHERIT, 0)) {
+        error = "Cannot open Python output pipe: " + std::to_string(GetLastError());
+        if (reader) CloseHandle(reader);
+        if (writer) CloseHandle(writer);
+        return false;
+    }
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = si.hStdError = writer;
+    PROCESS_INFORMATION pi{};
+    const BOOL started = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+                                         nullptr, nullptr, &si, &pi);
+    const DWORD start_error = GetLastError();
+    CloseHandle(writer);
+    if (!started) {
+        CloseHandle(reader);
+        error = "Cannot launch " + python + " (Windows error " + std::to_string(start_error) + ")";
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    char buffer[4096];
+    DWORD count = 0;
+    DWORD read_error = ERROR_SUCCESS;
+    for (;;) {
+        if (!ReadFile(reader, buffer, sizeof(buffer), &count, nullptr)) {
+            read_error = GetLastError();
+            break;
+        }
+        if (!count) break;
+        output.append(buffer, count);
+    }
+    CloseHandle(reader);
+    DWORD code = 0;
+    const bool finished = WaitForSingleObject(pi.hProcess, INFINITE) == WAIT_OBJECT_0 &&
+                          GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    if (!finished || (read_error != ERROR_BROKEN_PIPE && read_error != ERROR_SUCCESS)) {
+        error = "Cannot capture output or exit status of " + python;
+        return false;
+    }
+    exit_code = static_cast<int>(code);
+    return true;
+}
 #else
+std::string shell_quote(const std::string& arg) {
     std::string out = "'";
     for (char c : arg) {
         if (c == '\'') out += "'\\''";
@@ -58,15 +119,15 @@ std::string shell_quote(const std::string& arg) {
     }
     out += '\'';
     return out;
-#endif
 }
+#endif
 
 std::string find_existing_root(const std::string& candidate) {
     if (candidate.empty()) return {};
     std::error_code ec;
-    std::filesystem::path root(candidate);
+    const auto root = std::filesystem::u8path(candidate);
     if (std::filesystem::is_regular_file(root / "rmtool" / "__main__.py", ec)) {
-        return root.string();
+        return root.u8string();
     }
     return {};
 }
@@ -88,7 +149,7 @@ std::string default_rmtool_root() {
     std::filesystem::path cwd = std::filesystem::current_path(ec);
     if (!ec) {
         for (std::filesystem::path p = cwd; !p.empty(); p = p.parent_path()) {
-            std::string found = find_existing_root(p.string());
+            std::string found = find_existing_root(p.u8string());
             if (!found.empty()) return found;
             if (p == p.root_path()) break;
         }
@@ -120,7 +181,7 @@ bool run_rmtool(const BridgeOptions& opt, const std::vector<std::string>& args,
     std::string python = opt.python.empty() ? default_python() : opt.python;
 
     std::string pythonpath = root;
-    std::string existing = env_value("PYTHONPATH");
+    static const std::string existing = env_value("PYTHONPATH");
     if (!existing.empty()) {
 #ifdef _WIN32
         pythonpath += ";" + existing;
@@ -132,17 +193,16 @@ bool run_rmtool(const BridgeOptions& opt, const std::vector<std::string>& args,
     set_env("PYTHONUTF8", "1");
     set_env("PYTHONDONTWRITEBYTECODE", "1");
 
+#ifdef _WIN32
+    return capture_python(python, args, output, exit_code, error);
+#else
     std::string command = shell_quote(python) + " -m rmtool";
     for (const std::string& arg : args) {
         command += " " + shell_quote(arg);
     }
-#ifdef _WIN32
     command += " 2>&1";
-#else
-    command += " 2>&1";
-#endif
 
-    FILE* pipe = RM_POPEN(command.c_str(), "r");
+    FILE* pipe = popen(command.c_str(), "r");
     if (!pipe) {
         error = "failed to start: " + command;
         return false;
@@ -151,10 +211,7 @@ bool run_rmtool(const BridgeOptions& opt, const std::vector<std::string>& args,
     while (std::fgets(buffer, sizeof buffer, pipe)) {
         output += buffer;
     }
-    int status = RM_PCLOSE(pipe);
-#ifdef _WIN32
-    exit_code = status;
-#else
+    int status = pclose(pipe);
     if (status == -1) {
         exit_code = -1;
     } else if (WIFEXITED(status)) {
@@ -162,8 +219,8 @@ bool run_rmtool(const BridgeOptions& opt, const std::vector<std::string>& args,
     } else if (WIFSIGNALED(status)) {
         exit_code = 128 + WTERMSIG(status);
     }
-#endif
     return true;
+#endif
 }
 
 bool run_rmtool_json(const BridgeOptions& opt, const std::vector<std::string>& args,
@@ -198,15 +255,13 @@ namespace {
 
 std::filesystem::path resolve_executable(const std::string& exe, const std::string& cwd) {
     std::error_code ec;
-    std::filesystem::path raw(exe);
+    const auto raw = std::filesystem::u8path(exe);
     if (raw.has_parent_path()) {
-        std::filesystem::path candidate = raw.is_relative() ? std::filesystem::path(cwd) / raw : raw;
+        std::filesystem::path candidate = raw.is_relative() ? std::filesystem::u8path(cwd) / raw : raw;
         candidate = candidate.lexically_normal();
         return std::filesystem::is_regular_file(candidate, ec) ? candidate : std::filesystem::path();
     }
-    const char* path_env = std::getenv("PATH");
-    if (!path_env) return {};
-    const std::string paths(path_env);
+    const auto paths = env_value("PATH");
 #ifdef _WIN32
     const char sep = ';';
 #else
@@ -217,7 +272,7 @@ std::filesystem::path resolve_executable(const std::string& exe, const std::stri
         size_t end = paths.find(sep, start);
         std::string dir = paths.substr(start, end == std::string::npos ? std::string::npos : end - start);
         if (!dir.empty()) {
-            std::filesystem::path base = std::filesystem::path(dir) / raw;
+            std::filesystem::path base = std::filesystem::u8path(dir) / raw;
             if (std::filesystem::is_regular_file(base, ec)) return base.lexically_normal();
 #ifdef _WIN32
             if (!raw.has_extension()) {
@@ -243,24 +298,19 @@ bool launch_detached(const std::string& exe, const std::vector<std::string>& arg
         error = "executable not found: " + exe;
         return false;
     }
-    if (!std::filesystem::is_directory(cwd, ec)) {
+    if (!std::filesystem::is_directory(std::filesystem::u8path(cwd), ec)) {
         error = "working directory not found: " + cwd;
         return false;
     }
-    if (auto parent = std::filesystem::path(log_path).parent_path(); !parent.empty()) {
+    if (auto parent = std::filesystem::u8path(log_path).parent_path(); !parent.empty()) {
         std::filesystem::create_directories(parent, ec);
     }
 #ifdef _WIN32
     std::wstring wexe = exe_path.wstring();
-    std::wstring wcwd = std::filesystem::path(cwd).wstring();
-    std::wstring wlog = std::filesystem::path(log_path).wstring();
-    std::wstring command = L"\"" + wexe + L"\"";
-    for (const std::string& arg : args) {
-        int n = MultiByteToWideChar(CP_UTF8, 0, arg.c_str(), -1, nullptr, 0);
-        std::wstring warg(n > 0 ? n - 1 : 0, L'\0');
-        if (n > 1) MultiByteToWideChar(CP_UTF8, 0, arg.c_str(), -1, &warg[0], n);
-        command += L" \"" + warg + L"\"";
-    }
+    std::wstring wcwd = std::filesystem::u8path(cwd).wstring();
+    std::wstring wlog = std::filesystem::u8path(log_path).wstring();
+    std::wstring command = quote_argument(exe_path.u8string());
+    for (const std::string& arg : args) command += L" " + quote_argument(arg);
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
@@ -282,7 +332,7 @@ bool launch_detached(const std::string& exe, const std::vector<std::string>& arg
                              CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS, nullptr, wcwd.c_str(), &si, &pi);
     CloseHandle(log_handle);
     if (!ok) {
-        error = "CreateProcess failed for " + exe_path.string();
+        error = "CreateProcess failed for " + exe_path.u8string();
         return false;
     }
     CloseHandle(pi.hThread);
@@ -327,7 +377,7 @@ bool launch_detached(const std::string& exe, const std::vector<std::string>& arg
 }
 
 std::string read_file_tail(const std::string& path, size_t max_bytes) {
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    std::ifstream in(std::filesystem::u8path(path), std::ios::binary | std::ios::ate);
     if (!in) return {};
     std::streamoff size = in.tellg();
     if (size <= 0) return {};

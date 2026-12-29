@@ -13,8 +13,10 @@ from pathlib import Path
 
 from . import __version__
 from . import apiindex
+from . import batch
 from . import catalog as catalog_mod
 from . import content as content_mod
+from . import deps
 from . import explain as explain_mod
 from . import inspect as inspect_mod
 from . import locale as locale_mod
@@ -232,6 +234,19 @@ def cmd_info(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- Relink SDK commands
 
 
+def cmd_templates(args: argparse.Namespace) -> int:
+    repo = _relink(args)
+    rows = templates.gallery(repo, args.kind)
+    if args.json:
+        print(json.dumps({"sdk": str(repo.sdk_dir), "templates": rows}, ensure_ascii=False, indent=2))
+    else:
+        for row in rows:
+            status = "ready" if row["available"] else "missing " + ", ".join(row["missing"])
+            print(f"{row['name']:16} {row['kind']:7} {row['description']} [{status}]")
+        print("Create: rmtool new MOD_ID --template NAME --dest DIR")
+    return 0
+
+
 def cmd_new(args: argparse.Namespace) -> int:
     try:
         return templates.create(
@@ -244,7 +259,7 @@ def cmd_new(args: argparse.Namespace) -> int:
             author=args.author,
             description=args.description,
         )
-    except templates.TemplateError as exc:
+    except (templates.TemplateError, OSError, UnicodeError) as exc:
         _print_error(str(exc))
         return 2
 
@@ -288,6 +303,9 @@ def cmd_check(args: argparse.Namespace) -> int:
     repo = _relink(args)
     proc = repo.run_tool("check", tool_args, capture=True)
     results = _parse_check_json(proc.stdout or "")
+    for result in results:
+        messages = list(result["errors"]) + list(result["warnings"])
+        result["hints"] = explain_mod.check_hints(messages)
     payload = {
         "tool": TOOL_VERSION,
         "command": "check",
@@ -542,8 +560,11 @@ def cmd_explain(args: argparse.Namespace) -> int:
 def cmd_locale_report(args: argparse.Namespace) -> int:
     try:
         report, code = locale_mod.report(args.mod, ref=args.ref, langs=args.langs)
-    except locale_mod.LocaleError as exc:
-        _print_error(str(exc))
+    except (locale_mod.LocaleError, OSError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "errors": [str(exc)]}, ensure_ascii=False))
+        else:
+            _print_error(str(exc))
         return 2
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -576,10 +597,14 @@ def cmd_locale_report(args: argparse.Namespace) -> int:
 def cmd_locale_fill(args: argparse.Namespace) -> int:
     try:
         result, code = locale_mod.fill(
-            args.mod, ref=args.ref, to=args.to, write=args.write, create=args.create
+            args.mod, ref=args.ref, to=args.to, write=args.write, create=args.create,
+            replace_empty=args.replace_empty,
         )
-    except locale_mod.LocaleError as exc:
-        _print_error(str(exc))
+    except (locale_mod.LocaleError, OSError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "errors": [str(exc)]}, ensure_ascii=False))
+        else:
+            _print_error(str(exc))
         return 2
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -592,14 +617,18 @@ def cmd_locale_fill(args: argparse.Namespace) -> int:
         added = change["added"]
         if status == "skipped-missing":
             print(f"  {lang}.ini: skipped (missing; pass --create to create it)")
-        elif not added:
+        elif not added and not change["replaced"]:
             print(f"  {lang}.ini: clean")
         else:
-            print(f"  {lang}.ini: {status} (+{len(added)}: {', '.join(added)})")
-    if not args.write and any(change["added"] for change in result["changes"].values()):
+            print(f"  {lang}.ini: {status}")
+            if added:
+                print(f"    added: {', '.join(added)}")
+            if change["replaced"]:
+                print(f"    replaced empty: {', '.join(change['replaced'])}")
+    if not args.write and any(c["added"] or c["replaced"] for c in result["changes"].values()):
         print("locale fill: dry-run only; nothing written")
     elif result["changed"]:
-        print("locale fill: files updated; review and translate the added values")
+        print("locale fill: files updated; review and translate the filled values")
     else:
         print("locale fill: nothing to do")
     return code
@@ -748,6 +777,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=cmd_info)
 
+    p = sub.add_parser("templates", help="list starter templates and missing SDK inputs")
+    _add_common_relink(p)
+    p.add_argument("--kind", choices=("lua", "native", "wasm"), help="filter by mod kind")
+    p.add_argument("--json", action="store_true", help="machine-readable inventory")
+    p.set_defaults(func=cmd_templates)
+
     p = sub.add_parser("new", help="scaffold a Runtime Mod (rmod_new.py kinds or templates)")
     _add_common_relink(p)
     p.add_argument("mod_id", metavar="MOD_ID", help="mod id (directory name / [mod] id)")
@@ -758,6 +793,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--author", help="author metadata")
     p.add_argument("--description", help="description metadata")
     p.set_defaults(func=cmd_new)
+
+    p = deps.add_parser(sub)
+    p.add_argument("--relink", metavar="PATH", default=argparse.SUPPRESS,
+                   help="trusted MHGUXX-Relink checkout (or set MHGUXX_RELINK)")
 
     p = sub.add_parser("list", help="list installed Runtime Mods (delegates to rmod_list.py)")
     _add_common_relink(p)
@@ -816,7 +855,7 @@ def build_parser() -> argparse.ArgumentParser:
     explain_p.set_defaults(func=cmd_explain)
 
     locale_p = sub.add_parser("locale", help="M3 localization: report/fill locales/*.ini (en/es/zh/ko/ja/fr/de/ru)")
-    lsub = locale_p.add_subparsers(dest="locale_command", metavar="ACTION")
+    lsub = locale_p.add_subparsers(dest="locale_command", required=True, metavar="ACTION")
     p = lsub.add_parser("report", help="compare locales/*.ini against a reference language")
     p.add_argument("mod", metavar="MOD_DIR", help="mod directory containing locales/")
     p.add_argument("--ref", default="en", help="reference language (default en)")
@@ -830,11 +869,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--write", action="store_true", help="actually modify locale files (default: dry-run)")
     p.add_argument("--create", action="store_true", help="create target files that do not exist yet")
     p.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    p.add_argument("--replace-empty", action="store_true", help="also fill empty values without changing translations")
     p.set_defaults(func=cmd_locale_fill)
 
     content = sub.add_parser("content", help="M3 content/parameter builder (generates a Lua content mod via mhgu helpers)")
     _add_common_relink(content)
-    csub = content.add_subparsers(dest="content_command", metavar="ACTION")
+    csub = content.add_subparsers(dest="content_command", required=True, metavar="ACTION")
+    p = batch.add_parser(csub)
+    _add_common_relink(p)
+    p.set_defaults(func=lambda args: batch.run(args, _relink))
+
     p = csub.add_parser("new", help="create a Lua content mod for item/armor/weapon and run rmod_check")
     _add_common_relink(p)
     p.add_argument("mod_id", metavar="MOD_ID", help="mod id (directory name / [mod] id)")
@@ -849,17 +893,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--author", default="", help="mod author metadata")
     p.add_argument("--mod-description", default="", help="mod description metadata")
     p.add_argument("--icon-type", type=int, default=20, help="item icon_type (default 20)")
-    p.add_argument("--rarity", type=int, default=1, help="rarity (default 1)")
+    p.add_argument("--rarity", type=int, default=1, help="rarity: item 0..20, weapon 1..11 (default 1)")
     p.add_argument("--sell-price", type=int, default=1, help="item sell_price (default 1)")
     p.add_argument("--max-carry", type=int, default=10, help="item max_carry (default 10)")
     p.add_argument("--part", type=int, default=0, help="armor part 0..4 (default 0)")
     p.add_argument("--model-id", type=int, default=1, help="model id (default 1)")
     p.add_argument("--price", type=int, default=180, help="shop price (default 180)")
-    p.add_argument("--defense", type=int, default=12, help="armor defense (default 12)")
+    p.add_argument("--defense", type=int, default=12, help="armor defense 0..255 (default 12)")
     p.add_argument("--shop", action=argparse.BooleanOptionalAction, default=True, help="armor shop flag (default on)")
     p.add_argument("--weapon-kind", choices=content_mod.WEAPON_KINDS, default="gs", help="weapon kind (default gs)")
     p.add_argument("--attack", type=int, default=82, help="weapon attack (default 82)")
-    p.add_argument("--kire-type", type=int, default=1, help="weapon kire_type (default 1)")
+    p.add_argument("--kire-type", type=int, default=1, help="weapon kire_type 0..163 (default 1)")
     p.set_defaults(func=cmd_content_new)
 
     # Monster-Ports existing tools (vertical builders stay in MHGUXX-Monster-Ports).
@@ -902,6 +946,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Python otherwise encodes redirected Windows output using the ANSI code page.
+    if argv is None and os.name == "nt" and not os.environ.get("PYTHONIOENCODING"):
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure") and not stream.isatty():
+                stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = build_parser()
     args, extras = parser.parse_known_args(argv)
     if extras:

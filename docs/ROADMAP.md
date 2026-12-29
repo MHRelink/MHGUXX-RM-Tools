@@ -33,7 +33,7 @@
 
 - **API 目录（机器可读）**：从 Relink 文档/SDK 提取 `hooks`、`events`、`monster ops`、`content` 字段、`manifest` 键、错误码/常量、示例引用；`rmtool api --json` 可查结构；`rmtool api <symbol>` 给出用法/所在文档/示例。
 - **模板库**：已完成 rmod_new 类 + 7 个 Lua 示例 + wasm-rust；**剩余**：Lua 怪物控制器最小模板、内容批次（weapon/armor/item/quest/map/monster/style）与 `content.json`/`mhgu.lua` 独立模板、native-hello/wasm-hello 带跨平台 build 的模板。
-- **诊断增强**：`check --json` 与 `inspect` 已完成；**剩余**：`audit` JSON 汇总、常见错误解释/修复建议、WASM/Native 更深静态检查（依赖声明、ABI 版本、Native 导出表纯 Python 解析）。
+- **诊断增强**：`check --json` 与 `inspect` 已完成；**剩余**：`audit` JSON 汇总、WASM/Native 更深静态检查（依赖声明、ABI 版本、Native 导出表纯 Python 解析）。
 - **Monster-Ports 工具桥接增强**：`ports list --json` 已完成；**剩余**：`ports doctor`（工具链/ABI 头/NDK 检查）、`ports check --json`、`build`/`menu` 参数校验/预检。
 - **兼容性**：记录/校验目标 Relink 版本与 ABI v17 / 导出 59；不满足时给出明确提示（不静默降级）。
 - **非目标**：不生成 Forge NRO；不复制上游 SDK 实现；不做游戏资产。
@@ -66,7 +66,7 @@
   - 诊断面板：运行 `rmod_check`/`rmod_audit`，按文件/行聚合错误与警告，点击跳转。
   - 构建/打包/运行：调用 `rmod_pack.py` 与 Monster-Ports 的 `build_menu.py`/`build_port.py`；可选启动本地 Relink + 该 mod，抓取 `log.txt`/RM 错误并回显（需要用户自备游戏与 Relink）。
 - 与 `rmtool` 的关系：Workbench 通过 `rmtool` 的 JSON/CLI 或共享 Python 侧逻辑复用同一套定位/检查/检索/`ports` 调用；不重复实现 SDK/移植构建器规则。
-  - API 一键插入代码片段；Monster-Ports 图形化构建表单（目前通用命令输入框+check/render）；代码编辑器语法高亮/撤销；M3 内容/参数构建器。
+  - API 一键插入代码片段；Monster-Ports 图形化构建表单（目前通用命令输入框+check/render）；代码编辑器语法高亮/撤销。
 - 非目标：不做 3D 资产预览/编辑、不做 Forge 插件开发。
 
 ## M3 — 创作加速与本地测试回路（首版进行中）
@@ -75,20 +75,20 @@
   - `rmtool content new MOD_ID --type item|armor|weapon ...`：校验参数（ID 范围/部位/武器种类等），复制上游 `lib/{mhgu,content,registry}.lua`，生成 `mod.ini` + `main.lua`（`mhgu.item`/`mhgu.equipment`/`mhgu.weapon` 声明 + `mhgu.finalize()`）+ README，并自动 `rmod_check`。
   - Workbench **构建（Builder）** 标签页：按类型显示字段 → `Generate content mod`（调 `rmtool content new`）→ 输出/打开目录；`--self-test` 增加 `builder=ok`。
   - 真实 Relink 验证：item/armor/weapon 三个生成模组均 `rmod_check 0/0`、`inspect ok=true`；**未在游戏内加载/验证数值/图标/工房行为**（需要游戏与合法存档；生成器仅保证清单/API 名称/文件结构通过上游静态检查）。
-  - **M3 后续**：风格/控制器/任务/地图/怪物/护石/预设构建器；内容批次 JSON/Lua 输出；模板画廊；图形化表单扩展（目前 item/armor/weapon）。
+  - **M3 后续**：风格/控制器/任务/地图/怪物/护石/预设构建器；图形化表单扩展（目前 item/armor/weapon）。
 - **本地测试辅助（已由 M2 Run 页覆盖首版）**：安装到 `runtime_mods`、detached 启动 Relink、stdout/stderr 日志捕获/自动刷新/错误高亮；工作区自检；不修改存档；进一步可做无头/模拟检查与实时 tail 过滤。
 - **多语言/本地化（首版已完成，2026-12-29）**：
   - `rmtool locale report MOD_DIR [--ref en] [--langs ...] [--json]`：按上游 `rmod_check` 规则（默认/mod 段 `key = value`、`#`/`;` 注释、行内注释、语言 `en/es/zh/ko/ja/fr/de/ru`）报告缺失/多余/空值/重复键/解析错误/未知语言/缺失期望语言；有问题退出 1。
   - `rmtool locale fill MOD_DIR [--from en] [--to zh,ja,...] [--write] [--create] [--json]`：把参考语言缺失键追加到目标语言（默认 dry-run；`--write` 写入；`--create` 新建缺失语言文件；追加块带 `# TODO translate` 注释；保留既有内容/注释）。
   - 真实 `hello-f1`：report OK（en/zh 6 keys）；`--langs en,zh,ja` 正确报缺失；复制后 `fill --to ja,ko --create --write` 生成 6 键并 report OK。
-  - 后续：Workbench 本地化页/一键填充；空值批量替换（当前 fill 只补缺失，不覆盖已有空值）。
-- **依赖/预设**：依赖图/版本范围/冲突预检；预设/示例库；`rmod_new` 模板画廊——待做。
-- **依赖/预设**：依赖图/版本范围/冲突预检；预设/示例库；`rmod_new` 模板画廊——待做。
+  - Workbench 已支持报告、预览和确认写入。`--replace-empty` 可选补空值，保留非空翻译。
+- **依赖与模板**：`deps` 支持依赖图、版本、冲突、停用和顺序预检，导出 JSON / DOT。`templates` 和工作台模板页显示 SDK 可用性。预设库待做。
+- **批量创作**：`content batch` 和工作台 JSON 页面支持物品、防具与武器混合生成。检查页已显示修复建议。见[指南](AUTHORING.md)及[验证记录](evidence/2026-12-29-authoring.md)。
 - **调试（首版已完成，2026-12-29）**：
-  - `rmtool explain [QUERY...]` / `--list` / `--json`：约 18 个主题的知识库（bad-game、bad-api、bad-version、bad-id、bad-kind、bad-section、bad-manifest、bad-entry、bad-wasm、bad-native、bad-lua、lua-unknown-api、locale、deps、content、runtime-init、pack、audit-risk、not-found）；输出原因、修复、参考文档/命令；未知查询退出 2。
+  - `rmtool explain [QUERY...]` / `--list` / `--json`：19 个主题的知识库（bad-game、bad-api、bad-version、bad-id、bad-kind、bad-section、bad-manifest、bad-entry、bad-wasm、bad-native、bad-lua、lua-unknown-api、locale、deps、content、runtime-init、pack、audit-risk、not-found）；输出原因、修复、参考文档/命令；未知查询退出 2。
   - `rmtool explain --check MOD_DIR... [--json]`：运行 `rmod_check` 并把每条 error/warning 映射到主题（优先强匹配）；退出码沿用 check；未命中条目提示 `--list`。
   - 真实 bad mod 实测：unknown section/bad id/bad api/bad game/missing Lua entry/bad version range 均命中对应主题；`--check` 输出清洁。
-  - 后续：Workbench Check 页直接显示 explain 提示/按钮；冲突与审计摘要；与 Monster-Ports registry check 联动；更多运行时错误模式。
+  - 后续：冲突与审计摘要；与 Monster-Ports registry check 联动；更多运行时错误模式。
 
 ## M4 — 分发、审核与文档
 

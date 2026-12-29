@@ -1,4 +1,4 @@
-# 架构说明（M0 + M1 首版 + M2 首版）
+# 架构说明（M0–M3）
 
 ## 1. 定位
 
@@ -83,10 +83,19 @@ Relink 与 Monster-Ports 采用同一优先级：
 | 1 | 检查失败/未找到匹配（`doctor` 有 error、`api` 查询无结果、上游脚本返回 1） |
 | 2 | 用法错误 / 检出未找到 / 核心工具缺失 / `new` 不支持 kind / `ports run` 工具不存在 |
 
-## 4. RM Workbench（M2 首版）
+### 创作与预检
+
+- `templates.gallery` 与 `new` 共用模板名和来源清单。枚举只检查输入文件。`batch.read_spec` 严格解析字段，单条与批量共用 `content.declaration` 和 `write_mod`。批量先在同一文件系统暂存，SDK 校验成功才改名到最终目录。
+- `deps` 显式选择可信 SDK，通过隔离的 Python 子进程加载 `rmod_list.discover` 与 `rmod_check` 的 INI、版本范围函数。按 `enabled.txt` 和声明构图，传播必需依赖失败，用拓扑排序计算顺序。输出仅描述静态约束。
+- `locale.fill` 先解析所有目标，再暂存改动和原文。写入前检查文件是否变化，失败时逆序恢复。工作台对比两次预览的键、动作和参考值。
+- `check --json` 保留原始消息，为每个目标添加 `hints` 数组。知识库匹配只提供建议，不改变 SDK 退出码。
+
+## 4. RM Workbench
+
+`create_panel`、`deps_panel`、`locale_panel` 通过 CLI 获取数据。SDL 原生选择框把结果交给渲染线程应用。`install.cpp` 拒绝重叠目录，先暂存再切换，覆盖时保留上一份模组。
 
 - `workbench/`：C++17 桌面应用，Dear ImGui 1.92.8（核心 + SDL3/SDLRenderer3 后端 + imgui_stdlib）+ SDL3 3.4.18（2D SDLRenderer；Linux/Windows；CMake FetchContent 或系统 SDL3）；`third_party/` vendor 固定版本（MIT；见各自 README/LICENSE）。
-- `workbench/src/rmtool_bridge.*`：通过 `python -m rmtool ... --json`（`catalog`/`check`/`inspect`）获取数据；`PYTHONPATH` 指向 `rmtool/` 源码目录、`PYTHONUTF8=1`、`PYTHONDONTWRITEBYTECODE=1`；跨平台 `popen/_popen` 捕获合并输出；不写临时文件、不写 `/tmp`。
+- `workbench/src/rmtool_bridge.*`：通过 `python -m rmtool ... --json`（`catalog`/`check`/`inspect`）获取数据；`PYTHONPATH` 指向 `rmtool/` 源码目录、`PYTHONUTF8=1`、`PYTHONDONTWRITEBYTECODE=1`；POSIX `popen` 与 Windows `CreateProcessW` 管道 捕获合并输出；不写临时文件、不写 `/tmp`。
 - `workbench/src/rmtool_bridge.*`（Run 扩展）：`launch_detached()`（POSIX double-fork+setsid+execv；Windows `CreateProcessW`+`DETACHED_PROCESS`）+ `read_file_tail()`；可执行文件按路径/`PATH` 解析（Windows 补 `.exe`）。`main.cpp` Run 页：`install_mod()` 复制到 `<game>/runtime_mods/<id>`（可选 Overwrite）、`launch_relink()` 日志写 `.work/workbench-logs/relink-*.log`、`open_path()` 走 `SDL_OpenURL(file://…)`；原生文件选择用 `SDL_ShowOpenFileDialog`。
 - `workbench/src/main.cpp`：SDL3 窗口/渲染器 + ImGui；首屏包含 Workspace Mod 列表、Manifest 编辑/保存、Check/Audit/Inspect 诊断、Pack/Verify、API Catalog 搜索/过滤/条目文档检索、Ports 只读列表（`ports list --json`）、Run 页（install/launch/log tail）、源码 Files 页（内置轻量编辑器 + 外部编辑器）、主题切换（`--theme`/`Ctrl+T`）、Pack 签名（`--ed25519-key`/`--ed25519-pub` + Keygen）、Ports check/render/自定义命令（`split_command_line` 引号解析 + 首 token 白名单）、Run 日志自动刷新/错误高亮、快捷键、原生文件/目录选择（`SDL_ShowOpenFolderDialog`/`SDL_ShowOpenFileDialog`）与日志；**Audit** 调 `rmtool audit --json`（JSON 数组：risk/hits/files），**Pack** 调 `rmtool pack pack/verify`（文本输出+退出码），默认输出 `rmtool-out/<id>.rmod`（未签名）；**中文 UI** 自动探测系统 CJK 字体（Linux Noto CJK/WQY、Windows 微软雅黑/黑体、macOS PingFang），失败回落英文；`--cjk-font`/`--no-cjk-font` 可覆盖。`--self-test` 不初始化 SDL（CI 用；含 audit 与 pack+verify，pack 写 `.work/workbench-selftest/` 后清理），`--screenshot PATH` 在渲染 N 帧后保存首个可用帧（`SDL_RenderReadPixels`+`SDL_SaveBMP`），`--frames N` 用于烟测；`io.IniFilename=nullptr` 避免写 `imgui.ini`。
 - 安全/边界：只读 `mod.ini` 与 WASM/Native 文件（静态解析）；不执行 mod、不修改上游仓库；仅 `Save mod.ini` 显式写用户选中的 mod 文件。
@@ -103,7 +112,7 @@ Relink 与 Monster-Ports 采用同一优先级：
 
 ## 6. 测试与临时文件
 
-- `make test` 导出 `TMPDIR=$(CURDIR)/.work/tmp`，使用 `unittest` + 临时假 Relink/假 Monster-Ports 目录；不依赖网络/游戏数据/上游仓库。37 tests 覆盖 doctor（含 strict/optional ports）、info、new/list/check/audit/pack 透传与退出码、api 搜索/标题/JSON、ports info/list/check/render/reserve/build/menu/map-port/run 与未知工具错误、catalog 各 section/过滤/未知 section、模板（lua 别名、wasm-rust 跨平台生成、Lua 示例模板、冲突与缺失参数）、`check --json` 解析与退出码、`inspect`（WASM 正常/未知导入/缺 rmod_init/坏 magic/缺文件、Lua、Native 格式）、`ports list --json` 解析、content builder（item/armor/weapon 生成与参数校验）、locale report/fill（缺失/空值/重复/未知语言/创建/校验）、explain 主题匹配/--list/--check（强匹配与未命中）、含空格路径。
+- `make test` 导出 `TMPDIR=$(CURDIR)/.work/tmp`，使用 `unittest` + 临时假 Relink/假 Monster-Ports 目录；不依赖网络/游戏数据/上游仓库。测试覆盖 doctor（含 strict/optional ports）、info、new/list/check/audit/pack 透传与退出码、api 搜索/标题/JSON、ports info/list/check/render/reserve/build/menu/map-port/run 与未知工具错误、catalog 各 section/过滤/未知 section、模板（lua 别名、wasm-rust 跨平台生成、Lua 示例模板、冲突与缺失参数）、`check --json` 解析与退出码、`inspect`（WASM 正常/未知导入/缺 rmod_init/坏 magic/缺文件、Lua、Native 格式）、`ports list --json` 解析、content builder（item/armor/weapon 生成与参数校验）、locale report/fill（缺失/空值/重复/未知语言/创建/校验）、explain 主题匹配/--list/--check（强匹配与未命中）、含空格路径。
 - 仓库 `.work/` 为 gitignore 的本地工作目录（临时文件/日志），不提交。
 - 不用 `/tmp` 存构建/测试大文件；本地开发请把 `TMPDIR`/输出目录放在 `.work/` 下（`Makefile` 已设置）。
 
@@ -113,7 +122,7 @@ Relink 与 Monster-Ports 采用同一优先级：
 - **入口**：`python -m rmtool` / `py -3 -m rmtool` 跨平台；`pyproject.toml` 提供可选 `rmtool` console script（`pip install -e .`）；`Makefile` 只是 Linux/macOS/MSYS2 便利封装，不要求 Windows 用户安装 `make`。
 - **Monster-Ports 工具**：它们自身按 host 平台选择 NDK 工具链（`win32`/`linux`/`darwin`）；`rmtool ports` 只负责以正确 cwd 调用，Linux/Windows 均可传 `--cc`（MinGW-w64）与 `--ndk`（Android NDK）路径；含空格路径通过 argv 原样传递。
 - **测试/CI**：`tests/` 使用假 Relink/假 Monster-Ports；CWD 比较使用 `os.path.normcase` + `Path.resolve()`；临时目录 `.work/tmp`（`RMTOOL_TEST_TMP` 可覆盖）；CI 矩阵 `ubuntu-latest` + `windows-latest` × Python 3.10/3.12/3.13。
-- **Workbench（M2）**：C++17/ImGui/SDL3 + CMake；Linux（clang/GCC）与 Windows（MSVC/MinGW-w64）构建；避免 POSIX-only API；`popen`/`_popen`、`filesystem`、UTF-8 子进程；不写 `imgui.ini`/临时文件；后续加 macOS。
+- **Workbench（M2）**：C++17/ImGui/SDL3 + CMake；Linux（clang/GCC）与 Windows（MSVC/MinGW-w64）构建；避免 POSIX-only API；`popen`/`CreateProcessW`、`filesystem`、UTF-8 子进程；不写 `imgui.ini`/临时文件；后续加 macOS。
 - **平台边界**：`rmod_*` 上游工具、Monster-Ports 的 4G 重建依赖（Pillow/texture2ddecoder）等由各自仓库保证；本仓库在双平台只做发现/调用/校验/检索，不假设系统 shell 工具（除可选的 git/rust/clang/wamrc 探测）。
 
 ## 8. 版本/兼容

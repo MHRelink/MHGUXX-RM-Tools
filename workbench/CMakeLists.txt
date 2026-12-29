@@ -31,6 +31,10 @@ endif()
 
 add_executable(rmworkbench
     src/main.cpp
+    src/locale_panel.cpp
+    src/deps_panel.cpp
+    src/create_panel.cpp
+    src/install.cpp
     src/rmtool_bridge.cpp
     ${RM_ROOT}/third_party/imgui/imgui.cpp
     ${RM_ROOT}/third_party/imgui/imgui_draw.cpp
@@ -61,7 +65,8 @@ endif()
 target_link_libraries(rmworkbench PRIVATE ${RM_SDL3_TARGET})
 
 if(WIN32)
+    target_compile_definitions(rmworkbench PRIVATE NOMINMAX)
     # SDL3 static on Windows needs the usual system libs (handled by the SDL3 CMake
     # target); keep the console subsystem so --self-test prints to stdout.
-    target_link_libraries(rmworkbench PRIVATE winmm imm32 setupapi version)
+    target_link_libraries(rmworkbench PRIVATE winmm imm32 setupapi version shell32)
 endif()

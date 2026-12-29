@@ -475,6 +475,30 @@ class RMtoolTest(unittest.TestCase):
         # build.py must be valid Python on every platform (no shell dependency).
         compile((out / "build.py").read_text(encoding="utf-8"), str(out / "build.py"), "exec")
 
+    def test_templates_inventory_and_partial_sdk(self) -> None:
+        sdk = self.relink / "sdk/runtime-mod"
+        (sdk / "examples/wasm-rust/src/lib.rs").unlink()
+        result = self.run_tool("templates", "--kind", "wasm", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = {r["name"]: r for r in json.loads(result.stdout)["templates"]}
+        self.assertEqual(set(rows), {"wasm", "wasm-c", "wasm-rust"})
+        self.assertTrue(rows["wasm-c"]["available"])
+        self.assertEqual(rows["wasm-rust"]["missing"], ["examples/wasm-rust/src/lib.rs"])
+        self.assertFalse(rows["wasm-rust"]["available"])
+        out = self.tmp / "new folder"
+        result = self.run_tool("new", "broken", "--template", "wasm-rust", "--dest", str(out))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("lib.rs", result.stderr)
+        self.assertFalse(out.exists())
+
+    def test_templates_reject_recursion_and_reserved_destinations(self) -> None:
+        src = self.relink / "sdk/runtime-mod/examples/ui-panel"
+        for mod_id, dest in (("recurse", src), ("CON", self.tmp), ("..", self.tmp)):
+            result = self.run_tool("new", mod_id, "--template", "lua-ui", "--dest", str(dest))
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse((src / "recurse").exists())
+
     def test_new_template_validation(self) -> None:
         dest = self.tmp / "mods"
         proc = self.run_tool("new", "x", "--template", "wasm-rust", "--kind", "lua", "--dest", str(dest), "--relink", str(self.relink))
@@ -661,6 +685,14 @@ class RMtoolTest(unittest.TestCase):
         self.assertEqual(mod["rem"], 91180)
 
     # ------------------------------------------------------------------ tests: M3 error explanations
+
+    def test_check_hints_are_strong_bilingual_and_deduplicated(self) -> None:
+        from rmtool.explain import check_hints
+        hints = check_hints(["missing Lua entry 'a.lua'", "missing Lua entry 'b.lua'", "example error"])
+        self.assertEqual([h["id"] for h in hints], ["bad-entry"])
+        self.assertIn("a.lua", hints[0]["message"])
+        self.assertIn("文件", hints[0]["fix"])
+        self.assertIn("filename", hints[0]["fix_en"])
 
     def test_explain_topics(self) -> None:
         proc = self.run_tool("explain", "bad-game", "--json")
