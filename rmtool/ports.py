@@ -1603,7 +1603,14 @@ def _analyze_map_port(
         issues.append(_issue("error", "template-not-found", "--template path is empty"))
     else:
         template_path = _resolved_tool_path(root, template_raw)
-        if re.fullmatch(r"q([0-9]{7})\.arc", template_path.name) is None:
+        # Reject wrong spelling before considering filesystem case-folding (on Windows
+        # ``Q0011210.arc`` resolves to an existing lowercase ``q0011210.arc`` file);
+        # also keep the resolved-name check for symlinks pointing at a non-matching name.
+        raw_template_name = Path(template_raw).name
+        if (
+            re.fullmatch(r"q([0-9]{7})\.arc", raw_template_name) is None
+            or re.fullmatch(r"q([0-9]{7})\.arc", template_path.name) is None
+        ):
             issues.append(
                 _issue(
                     "error",

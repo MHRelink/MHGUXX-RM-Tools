@@ -100,7 +100,9 @@ class DistributionTest(unittest.TestCase):
             loc = mod / "locales"
             loc.mkdir(exist_ok=True)
             for filename, text in locales.items():
-                (loc / filename).write_text(text, encoding="utf-8", newline="\n")
+                # Keep the fixture's platform-native newlines so the fake text-mode install
+                # (which writes with `write_text`) round-trips bytes on Windows too.
+                (loc / filename).write_text(text, encoding="utf-8")
         for rel, text in (extra_files or {}).items():
             target = mod / rel
             target.parent.mkdir(parents=True, exist_ok=True)
