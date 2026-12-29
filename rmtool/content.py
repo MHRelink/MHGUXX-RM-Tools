@@ -9,6 +9,14 @@ Capabilities
 ------------
 * ``item`` / ``armor`` / ``weapon`` declarations built on the upstream
   ``mhgu.item`` / ``mhgu.equipment`` / ``mhgu.weapon`` helpers.
+* Static ``style`` declarations built on the upstream ``mhgu.style`` helper:
+  localized name/description, native GU base style (``guild``, ``striker``,
+  ``alchemy``, ``aerial``, ``adept``, ``valor`` or 0..5), allowed hunter kinds
+  (all 14 builder aliases or numeric 7..21), optional ``art_slots`` (0..3),
+  ``arts`` (Hunter Art IDs 0..65535) and global ``style_id`` (10..65535).
+  Styles have no native integer row ID; the default content key is
+  ``<mod-id-lower>:style``.  This is the static (non-``custom``) style slice:
+  no native style rows, moves, controllers, gauge HUD or Lua callbacks.
 * Localized names and descriptions: upstream accepts either a plain string or a
   locale table (``name = { en = "...", zh = "..." }``,
   ``description = { ... }``).  ``name_locales`` / ``description_locales`` emit
@@ -36,6 +44,18 @@ Upstream alignment and limits
 Field names and accepted ranges were verified against
 ``sdk/runtime-mod/lib/mhgu.lua`` (``STAT_KEYS`` / ``check_stat_row``),
 ``docs/RUNTIME-MODS-API.md`` §5.2 / §5.3.8, and the GU backend manifest code.
+Style fields were verified against ``STYLE_FIELDS`` / ``validate_style`` /
+``check_kind_value`` / ``STYLE_IDS`` / ``KIND_ALIASES`` in the same file and
+``docs/RUNTIME-MODS-API.md`` §5.1: base names (``guild``=0 .. ``valor``=5) or
+indexes 0..5, ``kinds`` 7..21, ``art_slots`` 0..3, ``arts`` IDs 0..65535 and
+``style_id`` 10..65535.  The builder resolves all 14 hunter-kind aliases to
+numeric kinds before emitting Lua because ``mhgu.lua`` itself only accepts the
+seven verified alias strings (``gs``, ``ls``, ``hbg``, ``lbg``, ``gl``,
+``bow``, ``cb``).  A generated style-only mod declares no weapon, so
+``mhgu.finalize()`` installs no runtime hooks and produces no native
+registration batch; only the style registry entry and ``style_id`` content
+metadata are emitted (bind the style from a hand-written non-native weapon in
+the same mod to activate it).
 Builder validation follows the documented ``mhgu`` metadata ranges; the native
 GU backend applies additional limits at registration time (for example native
 weapon ``kire_level <= 12``, ``kire_type < 164`` without an exact sharpness
@@ -44,10 +64,11 @@ non-decreasing, at most 21 armor levels).  ``rmod_check.py`` only validates the
 manifest/Lua statically, so those native limits are documented in the generated
 README for single-entry builds. JSON batches enforce them before staging any files.
 
-This is intentionally a bounded slice: item / armor / weapon declarations with
-safe, documented fields.  Complex content (styles, controllers, quests, maps,
-monsters, amulets, presets) still belongs in hand-written content or dedicated
-builders; see ``docs/ROADMAP.md``.
+This is intentionally a bounded slice: item / armor / weapon declarations plus
+static (non-``custom``) style metadata with safe, documented fields.  Complex
+content (custom native styles with moves/controllers, gauge HUD and callbacks,
+quests, maps, monsters, amulets, presets) still belongs in hand-written content
+or dedicated builders; see ``docs/ROADMAP.md``.
 """
 
 from __future__ import annotations
@@ -61,11 +82,49 @@ from pathlib import Path
 
 from .relink import RelinkRepo
 
+#: Types handled by ``content batch`` and the original ``content new`` slice.
+#: ``batch.py`` indexes its per-type field table by these names, so ``style`` is
+#: deliberately kept out of ``TYPES`` (a batch entry with type style is rejected
+#: cleanly as unsupported instead of raising a KeyError).
 TYPES = ("item", "armor", "weapon")
+
+#: Content type for static ``mhgu.style`` declarations.
+STYLE_TYPE = "style"
+
+#: All content types accepted by the single-entry builder (``content new``).
+CONTENT_TYPES = TYPES + (STYLE_TYPE,)
 
 #: CLI shorthand. lib/mhgu.lua accepts only seven strings, the rest use kind = class + 7.
 WEAPON_KINDS = ("gs", "ls", "sns", "db", "hammer", "hh", "lance", "gl", "sa", "cb", "ig", "lbg", "hbg", "bow")
 _NUMERIC_KINDS = {"sns": 8, "hammer": 9, "lance": 10, "sa": 15, "db": 18, "hh": 19, "ig": 20}
+
+#: Every hunter-kind alias -> GU kind (7 + class; class 5 / kind 12 is unused).
+#: ``mhgu.lua`` validates kind values 7..21 and accepts only the verified alias
+#: strings in ``KIND_ALIASES``; style declarations are emitted as numeric kinds,
+#: so every builder alias below becomes a value upstream accepts.
+WEAPON_KIND_IDS: dict[str, int] = {
+    "gs": 7, "sns": 8, "hammer": 9, "lance": 10, "hbg": 11,
+    "lbg": 13, "ls": 14, "sa": 15, "gl": 16, "bow": 17,
+    "db": 18, "hh": 19, "ig": 20, "cb": 21,
+}
+
+#: GU native hunting-style names; the tuple index is the native style index
+#: (``mhgu.lua`` ``STYLE_IDS``: guild=0, striker=1, alchemy=2, aerial=3,
+#: adept=4, valor=5; record+0x4d9).
+STYLE_BASES = ("guild", "striker", "alchemy", "aerial", "adept", "valor")
+STYLE_BASE_IDS = {name: index for index, name in enumerate(STYLE_BASES)}
+
+#: Inclusive ranges accepted by upstream ``mhgu.lua`` ``validate_style``.
+STYLE_BASE_RANGE = (0, 5)
+STYLE_KIND_RANGE = (7, 21)
+STYLE_ART_SLOTS_RANGE = (0, 3)
+STYLE_ART_ID_RANGE = (0, 65535)
+STYLE_CUSTOM_ID_RANGE = (10, 65535)
+
+#: Defaults used when the style parameters are omitted: a native guild base
+#: style for great swords (mirrors the weapon builder's ``gs`` default).
+DEFAULT_STYLE_BASE = "guild"
+DEFAULT_STYLE_KINDS = "gs"
 
 #: Locale keys accepted in localized ``name`` / ``description`` tables.
 #: Order is canonical for emitted Lua tables and CLI error messages.
@@ -138,9 +197,29 @@ def validate_mod_metadata(field: str, value: object) -> str:
 
 
 @dataclass(frozen=True)
+class StyleSpec:
+    """Validated static ``mhgu.style`` fields emitted by :func:`_style_lua`.
+
+    ``base`` is the canonical lowercase GU base style name (or ``None`` when
+    omitted) and ``base_index`` its native index 0..5.  ``kinds`` is the
+    normalized numeric hunter-kind tuple (empty means "all kinds": the
+    ``kinds`` field is omitted from Lua).  ``art_slots`` / ``arts`` /
+    ``style_id`` are the optional fields exactly as validated; ``None`` /
+    empty means omitted.
+    """
+
+    base: str | None
+    base_index: int | None
+    kinds: tuple[int, ...]
+    art_slots: int | None
+    arts: tuple[int, ...]
+    style_id: int | None
+
+
+@dataclass(frozen=True)
 class Declaration:
     ctype: str
-    native_id: int
+    native_id: int | None
     key: str
     lua: str
     name: tuple[str, dict[str, str]]
@@ -150,6 +229,8 @@ class Declaration:
     part: int | None = None
     # Shared series fields in runtime/gu/src/equipment/manifest.rs::merge_into.
     armor_series: tuple[int, int, tuple[int, ...], bool] | None = None
+    # Static style details (``ctype == "style"``) used by the generated README.
+    style: StyleSpec | None = None
 
 
 def lua_string(value: str) -> str:
@@ -415,6 +496,234 @@ def default_content_key(mod_id: str, suffix: str) -> str:
     return key
 
 
+def _style_base_error() -> str:
+    return (
+        "--base must be one of "
+        + ", ".join(STYLE_BASES)
+        + " or an integer 0..5 (omit the base override with base=None / --base \"\")"
+    )
+
+
+def _normalize_style_base(value: object) -> tuple[str | None, int | None]:
+    """Normalize a GU base style name/index to ``(canonical_name, index)``.
+
+    ``None`` or an empty/whitespace string omits the ``base`` field
+    (metadata-only style; ``mhgu.lua`` then leaves ``apply`` false and does not
+    patch the native style byte).  Names are case-insensitive
+    (``mhgu.lua`` lowercases them) and numeric input 0..5 or ``"0"``..``"5"``
+    is normalized to the canonical name so emitted Lua is stable.
+    """
+    if value is None:
+        return None, None
+    if isinstance(value, bool):
+        raise ContentError(_style_base_error() + f": {value!r}")
+    if isinstance(value, int):
+        index = value
+        if not (STYLE_BASE_RANGE[0] <= index <= STYLE_BASE_RANGE[1]):
+            raise ContentError(f"--base out of range {STYLE_BASE_RANGE[0]}..{STYLE_BASE_RANGE[1]}: {index}")
+        return STYLE_BASES[index], index
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None, None
+        lowered = text.lower()
+        if lowered in STYLE_BASE_IDS:
+            index = STYLE_BASE_IDS[lowered]
+            return STYLE_BASES[index], index
+        if re.fullmatch(r"[+-]?\d+", text):
+            index = int(text, 10)
+            if not (STYLE_BASE_RANGE[0] <= index <= STYLE_BASE_RANGE[1]):
+                raise ContentError(f"--base out of range {STYLE_BASE_RANGE[0]}..{STYLE_BASE_RANGE[1]}: {index}")
+            return STYLE_BASES[index], index
+        raise ContentError(_style_base_error() + f": {value!r}")
+    raise ContentError(_style_base_error() + f": {value!r}")
+
+
+def _style_kind_error(flag: str) -> str:
+    return (
+        f"{flag} must be a hunter-kind alias ("
+        + ", ".join(WEAPON_KINDS)
+        + ") or an integer 7..21"
+    )
+
+
+def _style_kind_number(flag: str, value: object) -> int:
+    """Resolve one hunter-kind alias or numeric kind 7..21 (per ``check_kind_value``)."""
+    if isinstance(value, bool):
+        raise ContentError(_style_kind_error(flag) + f": {value!r}")
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, str):
+        token = value.strip()
+        if token in WEAPON_KIND_IDS:
+            return WEAPON_KIND_IDS[token]
+        try:
+            number = int(token, 0)
+        except ValueError:
+            raise ContentError(
+                f"{flag}: unknown weapon kind alias {token!r} (use one of: "
+                + ", ".join(WEAPON_KINDS)
+                + ", or a numeric hunter kind 7..21)"
+            ) from None
+    else:
+        raise ContentError(_style_kind_error(flag) + f": {value!r}")
+    if not (STYLE_KIND_RANGE[0] <= number <= STYLE_KIND_RANGE[1]):
+        raise ContentError(f"{flag} out of range {STYLE_KIND_RANGE[0]}..{STYLE_KIND_RANGE[1]}: {number}")
+    return number
+
+
+def _normalize_style_kinds(value: object) -> tuple[int, ...]:
+    """Normalize style ``kinds`` (comma string / int / sequence) to numeric kinds.
+
+    ``None``, an empty string, or an empty sequence omits the ``kinds`` field:
+    upstream ``mhgu.lua`` then lets the style accept every hunter kind 7..21.
+    Aliases are resolved to numeric kinds and duplicates are dropped while
+    preserving first-seen order.  Numeric 12 is accepted because
+    ``check_kind_value`` accepts all of 7..21 (GU class 5 is unused, and
+    ``content new --type weapon`` never emits it).
+    """
+    if value is None:
+        return ()
+    if isinstance(value, bool):
+        raise ContentError(_style_kind_error("--kinds") + f": {value!r}")
+    if isinstance(value, int):
+        return (_style_kind_number("--kinds", value),)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return ()
+        tokens = [part.strip() for part in text.split(",")]
+        if any(not token for token in tokens):
+            raise ContentError(f"--kinds has an empty value in comma-separated list: {value!r}")
+        values: list[object] = tokens
+        labelled = False
+    elif isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+        values = list(value)
+        if not values:
+            return ()
+        labelled = True
+    else:
+        raise ContentError(_style_kind_error("--kinds") + f": {value!r}")
+
+    kinds: list[int] = []
+    for index, item in enumerate(values, 1):
+        flag = f"--kinds (entry {index})" if labelled else "--kinds"
+        number = _style_kind_number(flag, item)
+        if number not in kinds:
+            kinds.append(number)
+    return tuple(kinds)
+
+
+def _style_kind_label(kind: int) -> str:
+    for alias, value in WEAPON_KIND_IDS.items():
+        if value == kind:
+            return f"{kind} ({alias})"
+    return f"{kind} (unused class 5)"
+
+
+def _normalize_style_art_slots(value: object) -> int | None:
+    """Validate optional ``art_slots`` 0..3 (``None`` / empty string omits it)."""
+    if value is None:
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    return _require_int("art-slots", value, *STYLE_ART_SLOTS_RANGE)
+
+
+def _normalize_style_arts(value: object) -> tuple[int, ...]:
+    """Normalize optional Hunter Art IDs (scalar, sequence or comma string) 0..65535."""
+    if value is None:
+        return ()
+    if isinstance(value, bool):
+        raise ContentError(f"--arts must be an integer or a sequence of integers: {value!r}")
+    if isinstance(value, int):
+        return (_require_int("arts", value, *STYLE_ART_ID_RANGE),)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return ()
+        tokens = [part.strip() for part in text.split(",")]
+        if any(not token for token in tokens):
+            raise ContentError(f"--arts has an empty value in comma-separated list: {value!r}")
+        if len(tokens) == 1:
+            return (_require_int("arts", tokens[0], *STYLE_ART_ID_RANGE),)
+        return tuple(
+            _require_int(f"arts (entry {index})", token, *STYLE_ART_ID_RANGE)
+            for index, token in enumerate(tokens, 1)
+        )
+    if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+        values = list(value)
+        if not values:
+            return ()
+        return tuple(
+            _require_int(f"arts (entry {index})", item, *STYLE_ART_ID_RANGE)
+            for index, item in enumerate(values, 1)
+        )
+    raise ContentError(f"--arts must be an integer or a sequence of integers: {value!r}")
+
+
+def _normalize_style_id(value: object) -> int | None:
+    """Validate optional global ``style_id`` 10..65535 (``None`` / ``""`` omits it)."""
+    if value is None:
+        return None
+    if isinstance(value, str) and not value.strip():
+        return None
+    return _require_int("style-id", value, *STYLE_CUSTOM_ID_RANGE)
+
+
+def _prepare_style(
+    *,
+    base: object,
+    kinds: object,
+    weapon_kinds: object,
+    art_slots: object,
+    arts: object,
+    style_id: object,
+) -> StyleSpec:
+    """Validate the static style parameters and return a :class:`StyleSpec`."""
+    # ``weapon_kinds`` is an alias for ``kinds`` (the CLI exposes ``--kinds``).
+    # It wins over the default ``gs``; two explicit conflicting values are an
+    # error instead of silently picking one.
+    if weapon_kinds is not None:
+        if kinds in (None, DEFAULT_STYLE_KINDS) or kinds == weapon_kinds:
+            kinds = weapon_kinds
+        else:
+            raise ContentError(f"--kinds and --weapon-kinds conflict: {kinds!r} vs {weapon_kinds!r}")
+    base_name, base_index = _normalize_style_base(base)
+    kinds_v = _normalize_style_kinds(kinds)
+    return StyleSpec(
+        base=base_name,
+        base_index=base_index,
+        kinds=kinds_v,
+        art_slots=_normalize_style_art_slots(art_slots),
+        arts=_normalize_style_arts(arts),
+        style_id=_normalize_style_id(style_id),
+    )
+
+
+def _style_lua(
+    key: str,
+    *,
+    name: tuple[str, dict[str, str]],
+    description: tuple[str, dict[str, str]],
+    style: StyleSpec,
+) -> str:
+    """Render the static ``mhgu.style`` declaration (fields accepted by ``validate_style``)."""
+    lines = [f"mhgu.style({lua_string(key)}, {{", *_text_field_lines(name, description)]
+    if style.base is not None:
+        lines.append(f"    base = {lua_string(style.base)},")
+    if style.kinds:
+        lines.append("    kinds = { " + ", ".join(str(kind) for kind in style.kinds) + " },")
+    if style.art_slots is not None:
+        lines.append(f"    art_slots = {style.art_slots},")
+    if style.arts:
+        lines.append("    arts = { " + ", ".join(str(art) for art in style.arts) + " },")
+    if style.style_id is not None:
+        lines.append(f"    style_id = {style.style_id},")
+    lines.append("})")
+    return "\n".join(lines)
+
+
 def _item_lua(
     key: str,
     *,
@@ -522,10 +831,16 @@ def _build_readme(
     description: tuple[str, dict[str, str]],
     level_summary: str | None,
     level_note: str | None,
+    style: StyleSpec | None = None,
 ) -> str:
     name_plain, name_locales = name
     desc_plain, desc_locales = description
-    declared = [f"- Content key: `{key}`; type: `{ctype}`; native ID: `{native_id}`."]
+    if ctype == STYLE_TYPE:
+        declared = [
+            f"- Content key: `{key}`; type: `style`; native ID: none (styles have no native integer ID; `--id` is ignored)."
+        ]
+    else:
+        declared = [f"- Content key: `{key}`; type: `{ctype}`; native ID: `{native_id}`."]
     if name_locales:
         declared.append(f"- Name: locale table with languages: {_locale_names(name_locales)} (emitted as `name = {{ ... }}`).")
     else:
@@ -538,21 +853,102 @@ def _build_readme(
         declared.append("- Description: plain string.")
     else:
         declared.append("- Description: not set.")
-    if level_summary:
+    if ctype == STYLE_TYPE:
+        if style is None:  # pragma: no cover - declaration() always supplies it
+            raise ContentError("style declaration is missing its validated style details")
+        if style.base is not None:
+            declared.append(
+                f"- Base style: `{style.base}` (native GU index {style.base_index}; emitted as `base = \"{style.base}\"`)."
+            )
+        else:
+            declared.append(
+                "- Base style: not set (no `base` field; `mhgu.style` leaves `apply` false and does not patch the native style byte)."
+            )
+        if style.kinds:
+            declared.append(
+                "- Weapon kinds: "
+                + ", ".join(_style_kind_label(kind) for kind in style.kinds)
+                + " (emitted as numeric `kinds = { ... }`)."
+            )
+        else:
+            declared.append("- Weapon kinds: not restricted (no `kinds` field; the style accepts every hunter kind 7..21).")
+        if style.art_slots is None:
+            declared.append("- Hunter Art slots: not set (no `art_slots` field; native `art_capacity` stays unchanged).")
+        else:
+            declared.append(
+                f"- Hunter Art slots: {style.art_slots} (emitted as `art_slots = {style.art_slots}`; overrides native "
+                "`art_capacity` while the style is active, and 0 disables `art_ready`)."
+            )
+        if style.arts:
+            declared.append(
+                "- Compatible Hunter Arts: "
+                + ", ".join(str(art) for art in style.arts)
+                + f" (emitted as numeric `arts = {{ {', '.join(str(art) for art in style.arts)} }}`; a non-empty list "
+                "filters native `art_compatible` while the style is active)."
+            )
+        else:
+            declared.append("- Compatible Hunter Arts: not set (no `arts` field; native `art_compatible` stays unchanged).")
+        if style.style_id is not None:
+            declared.append(
+                f"- Global style ID: `{style.style_id}` (emitted as `style_id = {style.style_id}`; claimed through "
+                "`rm.content_claim` when the host provides it and written to `style_id` content metadata)."
+            )
+        else:
+            declared.append(
+                "- Global style ID: auto-allocated at `mhgu.finalize()` from 10..65535 (host allocator when present, "
+                "otherwise the local registry; written to `style_id` content metadata)."
+            )
+    elif level_summary:
         declared.append(level_summary)
 
-    notes = [
-        f"- Native ID used: `{native_id}`. Game IDs must not collide with vanilla rows, other mods or existing saves; check",
-        "  `docs/RUNTIME-MODS-API.md` §5.3.8 and back up saves before testing.",
-        "- Install by copying this folder into `runtime_mods/<id>/` (next to the game executable), restart Relink, then check",
-        "  `log.txt` for `[rm] ... registered` / load messages.",
-        "- Re-run validation: `python -m rmtool check . --relink <path-to-MHGUXX-Relink>`.",
-        "- Localized `name`/`description` tables are resolved by upstream `mhgu.lua` (`mhgu.locale`, default `zh`; fallback",
-        "  order `zh`, `en`, `ja`, `zhT`, `ko`, then any string value). `rmod_check` does not validate locale text; the",
-        f"  builder accepts exactly `{', '.join(LOCALES)}`.",
-    ]
-    if level_note:
-        notes.append(level_note)
+    if ctype == STYLE_TYPE:
+        notes = [
+            "- Styles have no native game-row ID: the content key defaults to `<mod-id>:style`; `style_id` (10..65535; GU",
+            "  native styles are 0..5) is the global numeric style identity and is auto-allocated when omitted. Game IDs must",
+            "  not collide with vanilla rows, other mods or existing saves; check `docs/RUNTIME-MODS-API.md` §5.1 / §5.3.8",
+            "  and back up saves before testing.",
+            "- This builder emits a static (non-`custom`) Lua style only: `name`/`description`, optional `base`, `kinds`,",
+            "  `art_slots`, `arts` and `style_id`. It does not emit `custom=true` native style rows, `moves`/`hunter_arts`/",
+            "  `motion_banks`, a `controller`/`controller_input`, a `gauge` HUD, `commands`, `rules`, `notes` or Lua callbacks",
+            "  (`on_frame`/`on_hit`/`on_equip`/`on_unequip`/`on_damage`/`on_settle`); hand-write `mhgu.style(...)` or start",
+            "  from the `content-style-weapon` preset / `examples/regdemo` for those.",
+            "- A style declaration alone activates nothing: bind it from a hand-written non-native weapon in the same mod",
+            "  (`mhgu.weapon(..., { style = \"<key>\", ... })`; native weapons with `native = true` cannot bind a Lua style, and",
+            "  `mhgu.finalize()` validates the weapon kind against `kinds`). While that weapon is equipped, the base style index",
+            "  is patched into hunter record `+0x4d9` and restored on unequip; `art_slots`/`arts` drive the GU `art_capacity`/",
+            "  `art_ready`/`art_compatible` hooks. With no weapon in the mod, `mhgu.finalize()` installs no hooks and produces no",
+            "  native registration batch: only the `mhgu` style registry entry and `style_id` content metadata (`rm.content_meta`",
+            "  / `rm.content_list(\"style_id\")`) are produced.",
+            "- Defaults: `base` defaults to `guild` (index 0) and `kinds` defaults to `gs` (kind 7), mirroring the weapon",
+            "  builder's `gs` default. Pass `--base \"\"` (`base=None`) to omit the base override, and `--kinds \"\"` (`kinds=()`",
+            "  or an empty sequence) to omit `kinds` and allow every hunter kind 7..21.",
+            "- Builder validation follows upstream `mhgu.lua` (`STYLE_FIELDS` / `validate_style` / `check_kind_value` /",
+            "  `STYLE_IDS` / `KIND_ALIASES`): base names (case-insensitive, emitted lowercase) or indexes 0..5; `kinds` accepts",
+            "  all 14 builder aliases (`gs`, `ls`, `sns`, `db`, `hammer`, `hh`, `lance`, `gl`, `sa`, `cb`, `ig`, `lbg`, `hbg`,",
+            "  `bow`) or numeric 7..21 (`mhgu.lua` itself only accepts the verified aliases `gs`, `ls`, `hbg`, `lbg`, `gl`,",
+            "  `bow`, `cb`, so the builder resolves aliases and emits numeric kinds); `art_slots` 0..3; `arts` IDs 0..65535;",
+            "  `style_id` 10..65535. Numeric kind 12 (GU class 5) is unused by the game and by `content new --type weapon`, but",
+            "  `mhgu.lua` accepts it in `kinds`. `custom=true` styles use stricter `arts` 1..190 and are out of scope here.",
+            "- Install by copying this folder into `runtime_mods/<id>/` (next to the game executable), restart Relink, then check",
+            "  `log.txt` for `[rm] ... registered` / `mhgu: finalized: ... 1 style(s)` / style activation messages.",
+            "- Re-run validation: `python -m rmtool check . --relink <path-to-MHGUXX-Relink>`.",
+            "- Localized `name`/`description` tables are resolved by upstream `mhgu.lua` (`mhgu.locale`, default `zh`; fallback",
+            "  order `zh`, `en`, `ja`, `zhT`, `ko`, then any string value). `rmod_check` does not validate locale text; the",
+            f"  builder accepts exactly `{', '.join(LOCALES)}`.",
+        ]
+    else:
+        notes = [
+            f"- Native ID used: `{native_id}`. Game IDs must not collide with vanilla rows, other mods or existing saves; check",
+            "  `docs/RUNTIME-MODS-API.md` §5.3.8 and back up saves before testing.",
+            "- Install by copying this folder into `runtime_mods/<id>/` (next to the game executable), restart Relink, then check",
+            "  `log.txt` for `[rm] ... registered` / load messages.",
+            "- Re-run validation: `python -m rmtool check . --relink <path-to-MHGUXX-Relink>`.",
+            "- Localized `name`/`description` tables are resolved by upstream `mhgu.lua` (`mhgu.locale`, default `zh`; fallback",
+            "  order `zh`, `en`, `ja`, `zhT`, `ko`, then any string value). `rmod_check` does not validate locale text; the",
+            f"  builder accepts exactly `{', '.join(LOCALES)}`.",
+        ]
+        if level_note:
+            notes.append(level_note)
 
     return (
         f"# {mod_display}\n\n"
@@ -572,7 +968,7 @@ def declaration(
     mod_id: str,
     *,
     ctype: str,
-    native_id: int,
+    native_id: int | None = None,
     name: str | None = None,
     description: str | None = "",
     name_locales: dict[str, str] | None = None,
@@ -596,16 +992,32 @@ def declaration(
     kire_levels: int | Sequence[int] | None = None,
     slots: int | Sequence[int] | None = None,
     affinities: int | Sequence[int] | None = None,
+    base: str | int | None = DEFAULT_STYLE_BASE,
+    kinds: str | Sequence[str | int] | None = DEFAULT_STYLE_KINDS,
+    weapon_kinds: str | Sequence[str | int] | None = None,
+    art_slots: int | str | None = None,
+    arts: int | Sequence[int] | str | None = None,
+    style_id: int | str | None = None,
     native_limits: bool = True,
 ) -> Declaration:
-    """Render a validated registration. Batches also enforce GU backend limits."""
-    if ctype not in TYPES:
-        raise ContentError("--type must be one of: " + ", ".join(TYPES))
+    """Render a validated registration. Batches also enforce GU backend limits.
+
+    ``item`` / ``armor`` / ``weapon`` require ``native_id`` (the native game
+    row / weapon ``data_id``).  ``style`` ignores ``native_id`` (styles have no
+    native integer row ID) and validates ``base`` / ``kinds`` / ``art_slots`` /
+    ``arts`` / ``style_id`` instead; see :func:`create_content_mod` for the
+    parameter documentation.
+    """
+    if ctype not in CONTENT_TYPES:
+        raise ContentError("--type must be one of: " + ", ".join(CONTENT_TYPES))
+    if ctype != STYLE_TYPE and native_id is None:
+        raise ContentError("--id is required for item/armor/weapon content")
     name_info = _prepare_name(name, name_locales)
     description_info = _prepare_description(description, description_locales)
     key = _content_key(mod_id, ctype, content_key)
     part_v = None
     armor_series = None
+    style_info: StyleSpec | None = None
     level_summary: str | None = None
     level_note: str | None = None
 
@@ -660,7 +1072,7 @@ def declaration(
             "  Upstream GU native limits (enforced at registration, not by `rmod_check`): 1..21 levels, non-decreasing\n"
             "  `defense`, and `defense <= 255` (u8); the builder validates `defense` 0..9999 per mhgu metadata."
         )
-    else:
+    elif ctype == "weapon":
         if weapon_kind not in WEAPON_KINDS:
             raise ContentError("--kind must be one of: " + ", ".join(WEAPON_KINDS))
         native_id_v = _require_int("id", native_id, 256, 65535)
@@ -714,8 +1126,25 @@ def declaration(
             "  not by `rmod_check`): rarity 1..11, `kire_level <= 12`, `kire_type < 164` without an exact sharpness table,\n"
             "  `defense <= 255`, and 1..255 levels; builder validation uses the mhgu metadata ranges (e.g. `kire_level` 0..20)."
         )
+    else:
+        # Static (non-custom) mhgu.style declaration; no native integer row ID.
+        style_info = _prepare_style(
+            base=base,
+            kinds=kinds,
+            weapon_kinds=weapon_kinds,
+            art_slots=art_slots,
+            arts=arts,
+            style_id=style_id,
+        )
+        native_id_v = None
+        body = _style_lua(
+            key,
+            name=name_info,
+            description=description_info,
+            style=style_info,
+        )
     return Declaration(ctype, native_id_v, key, body, name_info, description_info,
-                       level_summary, level_note, part_v, armor_series)
+                       level_summary, level_note, part_v, armor_series, style=style_info)
 
 
 def write_mod(
@@ -755,10 +1184,17 @@ def write_mod(
     ini += ["kind = lua", "api = 1", "game = 1.4.0", "lua = main.lua"]
     (out / "mod.ini").write_bytes(("\n".join(ini) + "\n").encode("utf-8"))
 
-    main_lua = (
+    header = (
         f"-- Generated by `rmtool content {command}` (M3 content builder).\n"
         "-- Declarative content via the upstream mhgu helper library; IDs must not collide with vanilla or other mods.\n"
-        "local mhgu = assert(load(rm.asset_read('lib/mhgu.lua')))()\n\n"
+    )
+    if any(entry.ctype == STYLE_TYPE for entry in entries):
+        header += (
+            "-- Styles have no native integer ID: `style_id` (10..65535) is the global style identity, auto-allocated when omitted.\n"
+        )
+    main_lua = (
+        header
+        + "local mhgu = assert(load(rm.asset_read('lib/mhgu.lua')))()\n\n"
         + "\n\n".join(entry.lua for entry in entries)
         + "\n\nmhgu.finalize()\n"
     )
@@ -775,9 +1211,14 @@ def write_mod(
             description=entry.description,
             level_summary=entry.level_summary,
             level_note=entry.level_note,
+            style=entry.style,
         )
     else:
-        inventory = "\n".join(f"- {entry.ctype} `{entry.key}` (native ID `{entry.native_id}`)" for entry in entries)
+        inventory = "\n".join(
+            f"- {entry.ctype} `{entry.key}`"
+            + (f" (native ID `{entry.native_id}`)" if entry.native_id is not None else " (no native ID)")
+            for entry in entries
+        )
         readme = f"""# {mod_display}
 
 Generated by `rmtool content {command}`. Directory: `{mod_id}`.
@@ -807,7 +1248,7 @@ def create_content_mod(
     mod_id: str,
     *,
     ctype: str,
-    native_id: int,
+    native_id: int | None = None,
     name: str | None = None,
     description: str | None = "",
     name_locales: dict[str, str] | None = None,
@@ -835,6 +1276,12 @@ def create_content_mod(
     kire_levels: int | Sequence[int] | None = None,
     slots: int | Sequence[int] | None = None,
     affinities: int | Sequence[int] | None = None,
+    base: str | int | None = DEFAULT_STYLE_BASE,
+    kinds: str | Sequence[str | int] | None = DEFAULT_STYLE_KINDS,
+    weapon_kinds: str | Sequence[str | int] | None = None,
+    art_slots: int | str | None = None,
+    arts: int | Sequence[int] | str | None = None,
+    style_id: int | str | None = None,
 ) -> int:
     """Create a content mod and run upstream rmod_check; returns exit code.
 
@@ -845,9 +1292,11 @@ def create_content_mod(
     Args:
         repo: Located MHGUXX-Relink checkout whose SDK ``lib/`` exists.
         mod_id: Mod id / output directory name (``[A-Za-z0-9._-]{1,48}``).
-        ctype: ``item``, ``armor`` or ``weapon``.
+        ctype: ``item``, ``armor``, ``weapon`` or ``style``.
         native_id: Native game row id (item 2991..65534, armor 1287..65535,
-            weapon ``data_id`` 256..65535).
+            weapon ``data_id`` 256..65535).  Optional and ignored for
+            ``style`` (styles have no native integer row ID; content key
+            defaults to ``<mod-id-lower>:style``).
         name: Plain display name (whitespace collapsed).  Required unless
             ``name_locales`` supplies at least one language; when both are given
             the plain name is added as ``en`` if ``en`` is absent.
@@ -876,6 +1325,51 @@ def create_content_mod(
         slots: Optional per-level ``slots`` (0..3); scalar broadcasts.
         affinities: Optional per-level ``affinity`` (-100..100); scalar
             broadcasts.
+        base: Style base: native GU hunting style name (``guild``=0,
+            ``striker``=1, ``alchemy``=2, ``aerial``=3, ``adept``=4, ``valor``=5;
+            case-insensitive) or index 0..5.  Emitted as the canonical lowercase
+            name (``base = "valor"``).  Defaults to ``guild``; ``None`` or an
+            empty string omits ``base`` (metadata-only style; ``mhgu.style``
+            then leaves ``apply`` false and does not patch the native style
+            byte).  Style only.
+        kinds: Style allowed hunter kinds: comma-separated string, single
+            alias/int, or sequence of aliases/ints.  All 14 builder aliases
+            (``gs``, ``ls``, ``sns``, ``db``, ``hammer``, ``hh``, ``lance``,
+            ``gl``, ``sa``, ``cb``, ``ig``, ``lbg``, ``hbg``, ``bow``) and
+            numeric kinds 7..21 are accepted and emitted as numeric
+            ``kinds = { ... }`` (duplicates dropped; 12 = unused class 5 is
+            accepted like upstream ``check_kind_value``).  Defaults to ``gs``
+            (kind 7).  ``None``, an empty string or an empty sequence omits
+            ``kinds`` (the style then accepts every hunter kind).  Style only.
+        weapon_kinds: Alias for ``kinds`` for callers whose flag is named
+            ``--weapon-kinds``/``--kinds``; when given it overrides the default
+            ``gs``, and two explicit conflicting values raise ``ContentError``.
+            Style only.
+        art_slots: Optional Hunter Art slot count 0..3; emitted as
+            ``art_slots = N``.  ``None`` or an empty string omits it.  With a
+            bound active weapon, ``mhgu.lua`` overrides GU ``art_capacity`` and
+            ``art_slots = 0`` disables ``art_ready``.  Style only.
+        arts: Optional Hunter Art IDs 0..65535 (single int, sequence, or
+            comma-separated string); emitted as numeric ``arts = { ... }``.
+            A non-empty list makes ``mhgu.lua`` filter GU ``art_compatible`` to
+            those IDs while the style is active; empty/omitted keeps native
+            behavior.  Style only (``custom=true`` styles use stricter 1..190
+            IDs and are not emitted by this builder).
+        style_id: Optional global custom style ID 10..65535 (GU native styles
+            are 0..5); emitted as ``style_id = N`` and claimed through
+            ``rm.content_claim`` when the host provides it.  ``None`` or an
+            empty string omits it and ``mhgu.finalize()`` auto-allocates one
+            from 10..65535.  Style only.
+
+    Style declarations are static (non-``custom``) ``mhgu.style`` entries:
+    they cover ``name``/``description``, ``base``, ``kinds``, ``art_slots``,
+    ``arts`` and ``style_id`` only.  No native style rows/moves/controller,
+    gauge HUD, commands, rules or Lua callbacks are emitted.  A style-only mod
+    binds no weapon, so ``mhgu.finalize()`` installs no hooks and emits only
+    the style registry entry and ``style_id`` content metadata; bind the style
+    from a hand-written non-native weapon in the same mod to activate it.
+    Style parameters are ignored for item/armor/weapon, and item/armor/weapon
+    parameters are ignored for style, so a CLI may forward all flags.
 
     Returns:
         0 when the mod was generated and ``rmod_check`` passed; otherwise the
@@ -893,6 +1387,8 @@ def create_content_mod(
         model_id=model_id, price=price, defense=defense, defenses=defenses, shop=shop,
         weapon_kind=weapon_kind, attack=attack, kire_type=kire_type, attacks=attacks,
         kire_types=kire_types, kire_levels=kire_levels, slots=slots, affinities=affinities,
+        base=base, kinds=kinds, weapon_kinds=weapon_kinds,
+        art_slots=art_slots, arts=arts, style_id=style_id,
         native_limits=False,
     )
     try:
@@ -903,5 +1399,15 @@ def create_content_mod(
         raise ContentError(str(exc)) from exc
     if result.returncode != 0:
         return int(result.returncode)
-    print(f"created {out} ({entry.ctype} content mod; key={entry.key}, native id={entry.native_id})")
+    if entry.ctype == STYLE_TYPE and entry.style is not None:
+        style = entry.style
+        base_text = style.base if style.base is not None else "none"
+        kinds_text = ", ".join(_style_kind_label(kind) for kind in style.kinds) if style.kinds else "all"
+        style_id_text = str(style.style_id) if style.style_id is not None else "auto"
+        print(
+            f"created {out} (style content mod; key={entry.key}, base={base_text}, "
+            f"kinds={kinds_text}, style id={style_id_text})"
+        )
+    else:
+        print(f"created {out} ({entry.ctype} content mod; key={entry.key}, native id={entry.native_id})")
     return 0

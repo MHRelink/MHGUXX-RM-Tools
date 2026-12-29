@@ -18,9 +18,21 @@ import unittest
 from pathlib import Path
 
 try:  # ``unittest discover -s tests`` imports test modules as top-level modules.
-    from test_release import _FAKE_AUDIT, _FAKE_CHECK, _FAKE_PACK
+    from test_release import (
+        HAS_CRYPTO,
+        _FAKE_AUDIT,
+        _FAKE_CHECK,
+        _FAKE_PACK,
+        _verify_index_signature_independent,
+    )
 except ImportError:  # ``python -m unittest tests.test_rmtool`` (namespace package).
-    from tests.test_release import _FAKE_AUDIT, _FAKE_CHECK, _FAKE_PACK
+    from tests.test_release import (
+        HAS_CRYPTO,
+        _FAKE_AUDIT,
+        _FAKE_CHECK,
+        _FAKE_PACK,
+        _verify_index_signature_independent,
+    )
 
 REPO = Path(__file__).resolve().parents[1]
 TMP_ROOT = Path(os.environ.get("RMTOOL_TEST_TMP") or os.environ.get("TMPDIR") or (REPO / ".work" / "tmp"))
@@ -1165,6 +1177,67 @@ class RMtoolTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn("length", proc.stderr.lower())
 
+    def test_content_builder_style_cli(self) -> None:
+        dest = self.tmp / "content-style"
+        proc = self.run_tool(
+            "content", "new", "valor-ls", "--type", "style", "--name", "Valor LS", "--base", "valor",
+            "--kinds", "ls", "--art-slots", "3", "--arts", "100,200", "--style-id", "60001",
+            "--dest", str(dest), "--relink", str(self.relink),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        main = (dest / "valor-ls" / "main.lua").read_text(encoding="utf-8")
+        self.assertIn('mhgu.style("valor-ls:style", {', main)
+        self.assertIn('base = "valor"', main)
+        self.assertIn("kinds = { 14 }", main)
+        self.assertIn("art_slots = 3", main)
+        self.assertIn("arts = { 100, 200 }", main)
+        self.assertIn("style_id = 60001", main)
+        self.assertIn("mhgu.finalize()", main)
+
+        proc = self.run_tool(
+            "content", "new", "guild-style", "--type", "style", "--name", "Guild Style",
+            "--dest", str(dest), "--relink", str(self.relink),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        main = (dest / "guild-style" / "main.lua").read_text(encoding="utf-8")
+        self.assertIn('base = "guild"', main)
+        self.assertIn("kinds = { 7 }", main)
+
+        proc = self.run_tool(
+            "content", "new", "meta-style", "--type", "style", "--name", "Meta Style",
+            "--base", "", "--kinds", "", "--dest", str(dest), "--relink", str(self.relink),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        main = (dest / "meta-style" / "main.lua").read_text(encoding="utf-8")
+        self.assertNotIn("base =", main)
+        self.assertNotIn("kinds =", main)
+
+        # item/armor/weapon still require --id
+        proc = self.run_tool(
+            "content", "new", "no-id", "--type", "item", "--name", "x", "--dest", str(dest), "--relink", str(self.relink),
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--id", proc.stderr)
+        # style ignores --id; incompatible flags are rejected with clear messages
+        proc = self.run_tool(
+            "content", "new", "id-style", "--type", "style", "--id", "999", "--name", "Style",
+            "--dest", str(dest), "--relink", str(self.relink),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        for args, needle in (
+            (["--base", "foo"], "--base"),
+            (["--kinds", "banana"], "--kinds"),
+            (["--style-id", "9"], "--style-id"),
+            (["--art-slots", "4"], "--art-slots"),
+            (["--arts", "70000"], "--arts"),
+        ):
+            proc = self.run_tool(
+                "content", "new", "bad-style", "--type", "style", "--name", "Bad", *args,
+                "--dest", str(dest), "--relink", str(self.relink),
+            )
+            self.assertEqual(proc.returncode, 2, (args, proc.stdout, proc.stderr))
+            self.assertIn(needle, proc.stderr)
+
     def test_content_builder_validation(self) -> None:
         dest = self.tmp / "content-mods"
         cases = [
@@ -1253,6 +1326,10 @@ class ReleaseCiCliTest(unittest.TestCase):
             errors="replace",
         )
 
+    def clear_log(self) -> None:
+        if self.cmd_log.exists():
+            self.cmd_log.unlink()
+
     def write_mod(
         self,
         name: str = "hello-f1",
@@ -1282,15 +1359,24 @@ class ReleaseCiCliTest(unittest.TestCase):
     def test_release_and_ci_help(self) -> None:
         proc = self.run_cli("release", "--help")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        for needle in ("MOD_DIR", "--report-only", "--out", "--key", "--pub", "--force", "--with-index", "--siblings", "--json"):
+        for needle in (
+            "MOD_DIR", "--report-only", "--out", "--key", "--pub", "--force",
+            "--with-index", "--siblings", "--json", "index.json.sig",
+        ):
             self.assertIn(needle, proc.stdout, needle)
         proc = self.run_cli("index", "--help")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        for needle in ("DIR", "--out", "--key", "--pub", "--force", "--json", "exclusive"):
+        for needle in (
+            "DIR", "--out", "--sign-key", "--sig-out", "--key", "--pub", "--force",
+            "--json", "exclusive", "index.json.sig",
+        ):
             self.assertIn(needle, proc.stdout, needle)
         proc = self.run_cli("install", "--help")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        for needle in ("INDEX", "ID", "--dest", "--key", "--pub", "--force", "--dry-run", "--json", "exclusive"):
+        for needle in (
+            "INDEX", "ID", "--dest", "--index-sig", "--key", "--pub", "--force",
+            "--dry-run", "--json", "exclusive",
+        ):
             self.assertIn(needle, proc.stdout, needle)
         proc = self.run_cli("ci", "init", "--help")
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -1443,6 +1529,7 @@ class ReleaseCiCliTest(unittest.TestCase):
 
     # ------------------------------------------------------------------ release --with-index CLI
 
+    @unittest.skipUnless(HAS_CRYPTO, "cryptography is required for Ed25519 index signing")
     def test_release_with_index_cli(self) -> None:
         mod = self.write_mod("release-index-cli")
         keys = self.tmp / "keys"
@@ -1465,13 +1552,20 @@ class ReleaseCiCliTest(unittest.TestCase):
         self.assertTrue(payload["archive"]["verified"])
         index = payload["index"]
         index_path = out_dir / "index.json"
+        sig_path = out_dir / "index.json.sig"
         self.assertEqual(
             sorted(path.name for path in out_dir.iterdir()),
-            ["RELEASE.md", "index.json", "release-index-cli-1.0.0.rmod", "release.json"],
+            ["RELEASE.md", "index.json", "index.json.sig", "release-index-cli-1.0.0.rmod", "release.json"],
         )
         self.assertEqual(index["path"], str(index_path.resolve()))
         self.assertEqual(index["count"], 1)
         self.assertEqual(index["returncode"], 0)
+        self.assertEqual(
+            index["signature"],
+            {"path": str(sig_path.resolve()), "alg": "ed25519", "signed": True},
+        )
+        self.assertTrue(sig_path.is_file())
+        _verify_index_signature_independent(self, index_path, sig_path, pub)
         entry = index["entries"][0]
         self.assertEqual(entry["id"], "release-index-cli")
         self.assertEqual(entry["file"], "release-index-cli-1.0.0.rmod")
@@ -1483,6 +1577,8 @@ class ReleaseCiCliTest(unittest.TestCase):
         markdown = (out_dir / "RELEASE.md").read_text(encoding="utf-8")
         self.assertIn("## Index", markdown)
         self.assertIn("- status: OK", markdown)
+        self.assertIn(f"- signature: `{sig_path.resolve()}` (alg `ed25519`, signed)", markdown)
+        self.assertIn("--index-sig", markdown)
         self.assertIn(entry["sha256"], markdown)
         entries = [json.loads(line) for line in self.cmd_log.read_text(encoding="utf-8").splitlines() if line.strip()]
         self.assertEqual([item[0] for item in entries], ["pack", "verify", "index"])
@@ -1492,6 +1588,7 @@ class ReleaseCiCliTest(unittest.TestCase):
 
         # Without --force the existing archive/index are refused (fatal 2, stderr only).
         before = index_path.read_bytes()
+        sig_before = sig_path.read_bytes()
         proc = self.run_cli(
             "release", str(mod), "--out", str(out_dir), "--with-index", "--json", "--relink", str(self.relink)
         )
@@ -1500,8 +1597,10 @@ class ReleaseCiCliTest(unittest.TestCase):
         self.assertIn("output already exists", proc.stderr)
         self.assertIn("--force", proc.stderr)
         self.assertEqual(index_path.read_bytes(), before)
+        self.assertEqual(sig_path.read_bytes(), sig_before)
 
-        # --force re-packs, re-indexes and overwrites all four artifacts.
+        # --force without --key re-packs/re-indexes unsigned and removes the
+        # now-stale signature (no signature can appear valid for the new index).
         proc = self.run_cli(
             "release", str(mod), "--out", str(out_dir), "--with-index", "--force", "--json",
             "--relink", str(self.relink),
@@ -1510,6 +1609,8 @@ class ReleaseCiCliTest(unittest.TestCase):
         payload = json.loads(proc.stdout)
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["index"]["returncode"], 0)
+        self.assertIsNone(payload["index"]["signature"])
+        self.assertFalse(sig_path.exists())
         self.assertEqual(list(self.tmp.glob(".*.rmtool-release-*")), [])
 
         # Human output carries the index lines.
@@ -1519,6 +1620,7 @@ class ReleaseCiCliTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn(f"index: {index_path.resolve()}", proc.stdout)
         self.assertIn("mods: 1", proc.stdout)
+        self.assertIn("signature: none", proc.stdout)
         self.assertIn("release: OK (packed)", proc.stdout)
 
         # --with-index cannot be combined with --report-only (fatal 2, stderr only).
@@ -1785,6 +1887,217 @@ class ReleaseCiCliTest(unittest.TestCase):
         proc = self.run_cli("install", str(index))
         self.assertEqual(proc.returncode, 2)
         self.assertIn("ID", proc.stderr)
+
+    # ------------------------------------------------------------------ signed index / index-sig CLI
+
+    @unittest.skipUnless(HAS_CRYPTO, "cryptography is required for Ed25519 index signing")
+    def test_signed_index_and_install_index_sig_cli(self) -> None:
+        env = {**self.env, "STUB_CMD_LOG": str(self.cmd_log)}
+        keys = self.tmp / "signed-index-keys"
+        proc = self.run_cli("--relink", str(self.relink), "pack", "keygen", "--out", str(keys))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        key, pub = keys / "ed25519.key", keys / "ed25519.pub"
+        mod = self.write_mod("signed-cli-mod", locales=False)
+        dist = self.tmp / "signed-index-dist"
+        dist.mkdir()
+        arc = dist / "signed-cli-mod-1.0.0.rmod"
+        proc = self.run_cli(
+            "--relink", str(self.relink), "pack", "pack", str(mod), "-o", str(arc),
+            "--ed25519-key", str(key), env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+        # rmtool index --sign-key writes the detached signature; --pub verifies
+        # the signed archive in the same run (options are independent).
+        proc = self.run_cli(
+            "index", str(dist), "--sign-key", str(key), "--pub", str(pub),
+            "--json", "--relink", str(self.relink), env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["ok"])
+        index = dist / "index.json"
+        sig = dist / "index.json.sig"
+        self.assertEqual(
+            payload["signature"],
+            {"path": str(sig.resolve()), "alg": "ed25519", "signed": True},
+        )
+        self.assertTrue(index.is_file())
+        self.assertTrue(sig.is_file())
+        _verify_index_signature_independent(self, index, sig, pub)
+
+        # install --index-sig + --pub verifies the index signature before any
+        # archive check/install; --dry-run writes nothing.
+        dest = self.tmp / "runtime_mods"
+        proc_dry = self.run_cli(
+            "install", str(index), "signed-cli-mod", "--dest", str(dest),
+            "--index-sig", str(sig), "--pub", str(pub), "--dry-run", "--json",
+            "--relink", str(self.relink), env=env,
+        )
+        self.assertEqual(proc_dry.returncode, 0, proc_dry.stderr)
+        self.assertEqual(proc_dry.stderr, "")
+        dry = json.loads(proc_dry.stdout)
+        self.assertTrue(dry["ok"])
+        self.assertEqual(
+            dry["index_signature"],
+            {"path": str(sig.resolve()), "alg": "ed25519", "verified": True},
+        )
+        self.assertTrue(dry["archive"]["signed"])
+        self.assertTrue(dry["archive"]["verified"])
+        self.assertFalse(dry["installed"])
+        self.assertFalse(dest.exists())
+
+        # Human output mentions the verified index signature.
+        proc_human = self.run_cli(
+            "install", str(index), "signed-cli-mod", "--dest", str(dest),
+            "--index-sig", str(sig), "--pub", str(pub), "--dry-run",
+            "--relink", str(self.relink), env=env,
+        )
+        self.assertEqual(proc_human.returncode, 0, proc_human.stderr)
+        self.assertIn(f"index signature: {sig.resolve()} (ed25519, verified)", proc_human.stdout)
+        self.assertFalse(dest.exists())
+
+        # Actual install verifies the signed index and installs the signed archive.
+        proc = self.run_cli(
+            "install", str(index), "signed-cli-mod", "--dest", str(dest),
+            "--index-sig", str(sig), "--pub", str(pub), "--json",
+            "--relink", str(self.relink), env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(
+            payload["index_signature"],
+            {"path": str(sig.resolve()), "alg": "ed25519", "verified": True},
+        )
+        self.assertTrue(payload["installed"])
+        self.assertTrue(payload["verified"])
+        self.assertTrue(payload["check"]["ok"])
+        self.assertTrue((dest / "signed-cli-mod" / "mod.ini").is_file())
+
+        # Tampered index byte: exit 1 signature mismatch, no upstream call/writes.
+        tampered = dist / "tampered-index.json"
+        tampered.write_bytes(index.read_bytes() + b" ")
+        dest_tampered = self.tmp / "runtime_mods_tampered"
+        self.clear_log()
+        proc = self.run_cli(
+            "install", str(tampered), "signed-cli-mod", "--dest", str(dest_tampered),
+            "--index-sig", str(sig), "--pub", str(pub), "--json",
+            "--relink", str(self.relink), env=env,
+        )
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        payload = json.loads(proc.stdout)
+        self.assertFalse(payload["ok"])
+        self.assertIsNone(payload["index_signature"])
+        self.assertFalse(payload["installed"])
+        self.assertTrue(any("ed25519 signature mismatch" in message for message in payload["errors"]), payload["errors"])
+        self.assertFalse(dest_tampered.exists())
+        self.assertFalse(self.cmd_log.exists() and self.cmd_log.read_text(encoding="utf-8").strip())
+
+        # --index-sig requires --pub (fatal 2, structured JSON error payload).
+        proc = self.run_cli(
+            "install", str(index), "signed-cli-mod", "--dest", str(dest),
+            "--index-sig", str(sig), "--json", "--relink", str(self.relink), env=env,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--index-sig requires --pub", proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertFalse(payload["ok"])
+        self.assertIsNone(payload["index_signature"])
+        self.assertIn("--index-sig requires --pub", " ".join(payload["errors"]))
+
+    def test_missing_cryptography_cli_hints_and_release_index_failure(self) -> None:
+        # Shadow ``cryptography`` on PYTHONPATH so the lazy import fails even
+        # when the real package is installed (and reproduces absence locally).
+        shadow = self.tmp / "no-crypto-shadow"
+        shadow.mkdir()
+        (shadow / "cryptography.py").write_text(
+            'raise ImportError("simulated missing cryptography package")\n',
+            encoding="utf-8",
+        )
+        shadow_env = self.env.copy()
+        existing = shadow_env.get("PYTHONPATH", "")
+        shadow_env["PYTHONPATH"] = str(shadow) + (os.pathsep + existing if existing else "")
+
+        # Under the shadow, the fake pack keygen falls back to test-token keys
+        # (as it does on environments where cryptography is genuinely absent).
+        keys = self.tmp / "nocrypto-keys"
+        proc = self.run_cli("--relink", str(self.relink), "pack", "keygen", "--out", str(keys), env=shadow_env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        key, pub = keys / "ed25519.key", keys / "ed25519.pub"
+
+        # rmtool index --sign-key: fatal 2 with the pip hint, structured JSON,
+        # signature null, and no upstream index call.
+        dist = self.tmp / "nocrypto-dist"
+        dist.mkdir()
+        self.clear_log()
+        proc = self.run_cli(
+            "index", str(dist), "--sign-key", str(key), "--json", "--relink", str(self.relink),
+            env={**shadow_env, "STUB_CMD_LOG": str(self.cmd_log)},
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("python -m pip install cryptography", proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertFalse(payload["ok"])
+        self.assertIsNone(payload["signature"])
+        self.assertTrue(any("python -m pip install cryptography" in m for m in payload["errors"]), payload["errors"])
+        self.assertFalse((dist / "index.json").exists())
+        self.assertFalse(self.cmd_log.exists() and self.cmd_log.read_text(encoding="utf-8").strip())
+
+        # rmtool install --index-sig: fatal 2 with the pip hint (before reading
+        # the signature/parsing the index), structured JSON, nothing written.
+        index = dist / "index.json"
+        index.write_text(json.dumps({"format": 1, "mods": []}), encoding="utf-8")
+        dest = self.tmp / "runtime_mods_nocrypto"
+        proc = self.run_cli(
+            "install", str(index), "hello-f1", "--dest", str(dest),
+            "--index-sig", str(self.tmp / "missing.sig"), "--pub", str(pub), "--json",
+            "--relink", str(self.relink), env=shadow_env,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("python -m pip install cryptography", proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertFalse(payload["ok"])
+        self.assertIsNone(payload["index_signature"])
+        self.assertTrue(any("python -m pip install cryptography" in m for m in payload["errors"]), payload["errors"])
+        self.assertFalse(dest.exists())
+
+        # rmtool release --with-index --key: signing failure is an index failure
+        # (exit 1), archive/index/reports persist, no signature file, error hint.
+        mod = self.write_mod("nocrypto-release", locales=False)
+        out_dir = self.tmp / "dist-nocrypto"
+        self.clear_log()
+        proc = self.run_cli(
+            "release", str(mod), "--out", str(out_dir), "--key", str(key), "--pub", str(pub),
+            "--with-index", "--json", "--relink", str(self.relink),
+            env={**shadow_env, "STUB_CMD_LOG": str(self.cmd_log)},
+        )
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        payload = json.loads(proc.stdout)
+        self.assertFalse(payload["ok"])
+        self.assertIsNotNone(payload["archive"])
+        self.assertEqual(payload["index"]["returncode"], 0)
+        self.assertIsNone(payload["index"]["signature"])
+        self.assertTrue(any(
+            "index: failed to sign index" in message
+            and "python -m pip install cryptography" in message
+            for message in payload["errors"]
+        ), payload["errors"])
+        self.assertTrue((out_dir / "nocrypto-release-1.0.0.rmod").is_file())
+        self.assertTrue((out_dir / "index.json").is_file())
+        self.assertFalse((out_dir / "index.json.sig").exists())
+        self.assertTrue((out_dir / "release.json").is_file())
+        self.assertEqual(json.loads((out_dir / "release.json").read_text(encoding="utf-8")), payload)
+        markdown = (out_dir / "RELEASE.md").read_text(encoding="utf-8")
+        self.assertIn("- status: FAILED (see Errors)", markdown)
+        self.assertIn("- signature: none", markdown)
+        self.assertIn("failed to sign index", markdown)
+        entries = [json.loads(line) for line in self.cmd_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual([item[0] for item in entries], ["pack", "verify", "index"])
 
     # ------------------------------------------------------------------ ci init CLI
 

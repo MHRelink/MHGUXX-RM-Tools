@@ -34,10 +34,21 @@ normal (pack) mode
     ``RELEASE.md``; without the flag neither output changes.  ``--with-index``
     cannot be combined with ``--report-only`` (fatal, exit 2), and an existing
     ``index.json`` is refused like the other outputs unless ``--force`` is
-    passed.  If indexing itself fails (upstream skipped an invalid archive,
-    returned a non-zero status, or produced a missing/invalid index), the
-    archive and reports are still published with ``ok: false`` and the failure
-    recorded under ``errors`` + ``index``; the command exits 1.
+    passed.  When ``--key`` is also given, a successfully generated valid index
+    is signed with the same Ed25519 private key into the detached file
+    ``<out>/index.json.sig`` (ASCII ``ed25519:<base64(raw signature over the
+    exact index.json bytes)>\\n``, matching ``rmtool index --sign-key``); the
+    signature is recorded under ``index.signature`` and printed in
+    ``RELEASE.md``'s ``## Index`` section.  Without ``--key`` no signature file
+    is written and ``index.signature`` is ``null``.  A stale
+    ``<out>/index.json.sig`` counts as an existing output (refused without
+    ``--force``) and is removed before re-indexing under ``--force``.  If
+    indexing itself fails (upstream skipped an invalid archive, returned a
+    non-zero status, or produced a missing/invalid index) or signing the index
+    fails (missing ``cryptography`` package, bad key, I/O error), the archive
+    and reports are still published with ``ok: false`` and the failure recorded
+    under ``errors`` + ``index`` (no signature file is left behind); the
+    command exits 1.
 
 Exit codes: 0 ok, 1 validation/verification failure (JSON report is printed),
 2 fatal (bad arguments/paths, tool failure, write/publish failure; error on
@@ -60,7 +71,9 @@ The JSON report contract (consumed by the Workbench Release tab)::
       },
       "archive": null | {"path", "sha256", "size", "signed", "verified"},
       "index": {"path", "count", "entries": [object], "returncode",
-                "stdout", "stderr"}   # additive; only when --with-index is used
+                "stdout", "stderr", "signature": null | {"path", "alg":
+                "ed25519", "signed": true}}
+                # additive; only when --with-index is used
       "errors": [str], "warnings": [str], "manual_checklist": [str]
     }
 """
@@ -524,19 +537,31 @@ def _run_release_index(
     archive_name: str,
     archive_sha: str,
     pub: Path | None,
+    key: Path | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Run upstream ``pack index <out> -o <out>/index.json`` after publishing.
 
     Returns ``(index_record, errors)``; *index_record* always has the shape
-    ``{path, count, entries, returncode, stdout, stderr}``.  Any failure is
-    reported through *errors* (the caller marks the release ``ok: false`` and
-    exits 1); the upstream output, when it wrote one, is preserved as-is.
+    ``{path, count, entries, returncode, stdout, stderr, signature}``.  Any
+    failure is reported through *errors* (the caller marks the release
+    ``ok: false`` and exits 1); the upstream output, when it wrote one, is
+    preserved as-is.  When *key* is given and indexing succeeds (rc 0, valid
+    index containing the released archive), the exact ``index.json`` bytes are
+    signed into ``<out>/index.json.sig`` with the same Ed25519 key used for the
+    archive; any signing failure is recorded as an index error (exit 1) and no
+    signature file is left behind.
     """
     # Local import: distribution imports parse_check_json from this module, so a
-    # top-level import here would be circular.  The index document helpers live
-    # in distribution so ``rmtool index``, ``rmtool install`` and ``release
-    # --with-index`` all validate index files identically.
-    from .distribution import normalize_index_entry, read_index_document, skipped_count
+    # top-level import here would be circular.  The index document helpers and
+    # the detached index-signature helpers live in distribution so ``rmtool
+    # index``, ``rmtool install`` and ``release --with-index`` all share one
+    # implementation/format.
+    from .distribution import (
+        normalize_index_entry,
+        read_index_document,
+        sign_index_file,
+        skipped_count,
+    )
 
     index_path = out / "index.json"
     argv = ["index", str(out), "-o", str(index_path)]
@@ -549,6 +574,7 @@ def _run_release_index(
         "returncode": -1,
         "stdout": "",
         "stderr": "",
+        "signature": None,
     }
     errors: list[str] = []
 
@@ -614,6 +640,26 @@ def _run_release_index(
             errors.append(
                 f"index: generated index sha256 for {archive_name} does not match the packed archive"
             )
+
+    if proc.returncode == 0 and not errors and key is not None:
+        # Sign only a successful, structurally valid index that includes the
+        # released archive; sign the exact bytes that were written to disk.
+        sig_path = out / "index.json.sig"
+        try:
+            signed_path = sign_index_file(index_path, key, sig_path)
+        except Exception as exc:  # noqa: BLE001 - any signing failure is an index failure (exit 1)
+            errors.append(f"index: failed to sign index: {exc}")
+            try:
+                if os.path.lexists(sig_path) and (sig_path.is_symlink() or sig_path.is_file()):
+                    sig_path.unlink()
+            except OSError:
+                pass
+        else:
+            record["signature"] = {
+                "path": str(signed_path),
+                "alg": "ed25519",
+                "signed": True,
+            }
     return record, errors
 
 
@@ -739,7 +785,14 @@ def _publish(
         except OSError as exc:
             raise ReleaseError(f"cannot create output directory {out}: {exc}") from exc
         index_path = out / "index.json"
-        targets = [out / archive_name, out / "release.json", out / "RELEASE.md", index_path]
+        sig_path = out / "index.json.sig"
+        targets = [
+            out / archive_name,
+            out / "release.json",
+            out / "RELEASE.md",
+            index_path,
+            sig_path,
+        ]
         if not force:
             existing = [target for target in targets if os.path.lexists(target)]
             if existing:
@@ -764,6 +817,18 @@ def _publish(
                     raise ReleaseError(f"cannot overwrite directory: {index_path}")
             except OSError as exc:
                 raise ReleaseError(f"cannot replace existing index file {index_path}: {exc}") from exc
+        if os.path.lexists(sig_path):
+            # A stale signature must never survive a re-index (whether or not
+            # this run signs): remove it before regenerating the index.
+            try:
+                if sig_path.is_symlink() or sig_path.is_file():
+                    sig_path.unlink()
+                else:
+                    raise ReleaseError(f"cannot overwrite directory: {sig_path}")
+            except OSError as exc:
+                raise ReleaseError(
+                    f"cannot replace existing index signature {sig_path}: {exc}"
+                ) from exc
 
         index_record, index_errors = _run_release_index(
             repo,
@@ -771,6 +836,7 @@ def _publish(
             archive_name=archive_name,
             archive_sha=sha256,
             pub=pub,
+            key=key,
         )
         payload["index"] = index_record
         if index_errors:
@@ -884,6 +950,14 @@ def _index_lines(payload: dict[str, Any]) -> list[str]:
     entries = index.get("entries") if isinstance(index.get("entries"), list) else []
     lines = [f"index: {index.get('path')}"]
     lines.append(f"  mods: {index.get('count', 0)}")
+    signature = index.get("signature")
+    if isinstance(signature, dict):
+        lines.append(
+            f"  signature: {signature.get('path') or '?'} "
+            f"({signature.get('alg') or 'ed25519'}, signed)"
+        )
+    else:
+        lines.append("  signature: none")
     for entry in entries:
         if not isinstance(entry, dict):
             continue
@@ -994,12 +1068,20 @@ def render_markdown(payload: dict[str, Any]) -> str:
     if isinstance(index, dict):
         index_entries = index.get("entries") if isinstance(index.get("entries"), list) else []
         index_ok = payload.get("ok") and index.get("returncode") == 0
+        index_signature = index.get("signature")
         lines.append("## Index")
         lines.append("")
         lines.append(f"- path: `{index.get('path')}`")
         lines.append(f"- count: {index.get('count', 0)}")
         lines.append(f"- upstream returncode: `{index.get('returncode')}`")
         lines.append(f"- status: {'OK' if index_ok else 'FAILED (see Errors)'}")
+        if isinstance(index_signature, dict):
+            lines.append(
+                f"- signature: `{index_signature.get('path')}` "
+                f"(alg `{index_signature.get('alg') or 'ed25519'}`, signed)"
+            )
+        else:
+            lines.append("- signature: none")
         if index_entries:
             lines.append("- entries:")
             for entry in index_entries:
@@ -1012,10 +1094,16 @@ def render_markdown(payload: dict[str, Any]) -> str:
                 )
         else:
             lines.append("- entries: none")
-        lines.append(
+        install_line = (
             f"- install: `rmtool install \"{index.get('path')}\" \"{mod['id']}\" --dest runtime_mods` "
             "(add `--pub PUBLIC.pem` to verify a signed archive)"
         )
+        if isinstance(index_signature, dict):
+            install_line += (
+                f"; add `--index-sig \"{index_signature.get('path')}\"` "
+                "to verify the index signature"
+            )
+        lines.append(install_line)
         lines.append("")
     lines.append("## Validation summary")
     lines.append("")
@@ -1131,6 +1219,10 @@ def _prepare(args: Any) -> dict[str, Any]:
         targets = [out / archive, out / "release.json", out / "RELEASE.md"]
         if with_index:
             targets.append(out / "index.json")
+            # A stale detached signature is treated like any other output: it
+            # is refused without --force and removed before regeneration with
+            # --force (see _publish).
+            targets.append(out / "index.json.sig")
         for target in targets:
             if os.path.lexists(target):
                 if target.is_dir():

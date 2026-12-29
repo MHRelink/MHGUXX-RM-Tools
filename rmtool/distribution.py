@@ -13,13 +13,25 @@ logic; it adds the guard rails a distribution channel needs:
 * a post-install ``rmod_check.py`` run against the installed target, so a
   successful copy is not mistaken for a working mod,
 * a human-readable summary with next steps (``enabled.txt`` is optional for
-  Runtime Mods; mods are drop-in).
+  Runtime Mods; mods are drop-in),
+* optional Ed25519 signing of the generated index (``rmtool index --sign-key``
+  / ``rmtool release --with-index --key``) as a detached signature file
+  ``<index>.sig`` (``index.json.sig``) containing one ASCII line::
+
+      ed25519:<base64(raw 64-byte signature over the exact index.json bytes)>\\n
+
+  and verification of that detached signature before an index is parsed or
+  used (``rmtool install --index-sig FILE --pub PUBLIC.pem``).
 
 Exit codes: 0 ok, 1 index/archive/verification/install/check failure (a report
 is printed on stdout: JSON with ``--json``, a human summary otherwise), 2 fatal
 (bad arguments, unsafe id, missing/invalid index or key, output overwrite
 refused, upstream tool could not run; an error is printed on stderr and, with
-``--json``, a structured error payload is printed on stdout).
+``--json``, a structured error payload is printed on stdout).  Missing
+``cryptography`` (needed for index signing/verification) is fatal (exit 2) with
+the hint ``python -m pip install cryptography`` for ``index``/``install``; for
+``release --with-index --key`` a signing failure is an index failure (exit 1,
+archive/index/reports are kept as with any other index failure).
 
 ``returncode`` in the ``index`` report is the process exit code of the run:
 the upstream tool's return code when it ran, or 2 for fatal pre-run errors.
@@ -32,15 +44,30 @@ the upstream tool's return code when it ran, or 2 for fatal pre-run errors.
       "entries": [{"id", "version", "kind", "api", "game", "file",
                    "sha256", "size", "signed", "signature"}],
       "count": int, "skipped": int,
+      "signature": null | {"path", "alg": "ed25519", "signed": true},
       "stdout": str, "stderr": str, "errors": [str], "warnings": [str]
     }
+
+``index --sign-key PRIVATE.pem`` signs the exact bytes of the generated index
+only when the upstream index run succeeds (exit 0 and a valid index document);
+when archives were skipped (exit 1) or the output is invalid no signature is
+written and ``signature`` stays ``null`` (a warning records why).  The default
+signature path is ``<out>.sig`` (``index.json.sig``); ``--sig-out FILE``
+overrides it and requires ``--sign-key``.  An existing signature is refused
+without ``--force`` (before any upstream call); with ``--force`` it is
+overwritten.  With ``--force`` and no ``--sign-key`` a stale sibling
+``<out>.sig`` is removed so an old signature can never appear to belong to the
+new index (reported in ``warnings``).  ``--sign-key`` is independent from the
+archive-verification options ``--key`` / ``--pub``.
 
 ``rmtool install`` report::
 
     {
       "tool": "rmtool 0.1.0", "command": "install", "ok": bool,
       "mode": "dry-run" | "install",
-      "index": str, "index_dir": str, "mod_id": str,
+      "index": str, "index_dir": str,
+      "index_signature": null | {"path", "alg": "ed25519", "verified": true},
+      "mod_id": str,
       "dest": str, "target": str, "already_exists": bool,
       "archive": null | {"file", "sha256", "size", "signed", "signature", "verified"},
       "installed": bool, "verified": bool,
@@ -57,6 +84,18 @@ independently checked.  In install mode ``check`` is the ``rmod_check.py`` run
 against the installed target; a check failure keeps ``installed`` true but sets
 ``ok`` false and exits 1 so a broken install is never reported as a success.
 
+With ``--index-sig FILE`` the detached signature is verified against the exact
+``INDEX`` bytes and ``--pub`` **before** the index is parsed, any archive is
+hashed, any upstream tool runs, or anything is written.  ``--index-sig``
+requires ``--pub`` (fatal 2 otherwise); a missing/malformed signature, a bad
+public key, a signature mismatch, an unsupported algorithm or a missing
+``cryptography`` package (fatal 2 with the pip hint) are reported clearly.
+Verification failures are exit 1 with the normal stdout report and
+``index_signature: null``; on success ``index_signature`` records
+``{"path", "alg": "ed25519", "verified": true}`` and the human summary mentions
+the verified signature.  Without ``--index-sig`` neither output changes except
+for the additive ``index_signature: null`` field.
+
 All paths inside the report are absolute.  Temporary files created by the
 upstream scripts honour the caller's ``TMPDIR``; rmtool itself writes only the
 requested index / installed target.
@@ -64,11 +103,14 @@ requested index / installed target.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
@@ -83,6 +125,14 @@ DEFAULT_DEST = "runtime_mods"
 
 #: Index document format understood by upstream ``rmod_pack.py``.
 INDEX_FORMAT = 1
+
+#: Detached index signature format (mirrors upstream archive signatures).
+INDEX_SIGNATURE_ALG = "ed25519"
+INDEX_SIGNATURE_PREFIX = "ed25519:"
+INDEX_SIGNATURE_SUFFIX = ".sig"
+
+#: Install hint shown whenever the optional ``cryptography`` package is missing.
+CRYPTO_INSTALL_HINT = "python -m pip install cryptography"
 
 #: Mod ids are also directory names: allow a conservative portable alphabet only.
 _ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,48}$")
@@ -109,6 +159,14 @@ class FatalError(RuntimeError):
 
 class EntryError(RuntimeError):
     """Index-entry / archive problem (exit code 1, report is printed)."""
+
+
+class CryptoUnavailable(RuntimeError):
+    """The optional ``cryptography`` package required for Ed25519 is unavailable."""
+
+
+class SignatureError(RuntimeError):
+    """Detached index signature signing/verification failure."""
 
 
 # --------------------------------------------------------------------------- small helpers
@@ -225,8 +283,8 @@ def normalize_index_entry(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def read_index_document(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
-    """Read and structurally validate an ``index.json``.
+def parse_index_document(raw: bytes) -> tuple[list[dict[str, Any]], list[str]]:
+    """Parse and structurally validate ``index.json`` *exact bytes*.
 
     Returns ``(mods, errors)`` where *mods* are the raw entry objects from the
     document (each a ``dict``) and *errors* is empty on success.  Only the
@@ -234,9 +292,9 @@ def read_index_document(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
     ``format: 1`` and a ``mods`` list of objects.
     """
     try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        return [], [f"cannot read {path}: {exc}"]
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return [], [f"invalid UTF-8: {exc}"]
     try:
         data = json.loads(text)
     except json.JSONDecodeError as exc:
@@ -255,10 +313,224 @@ def read_index_document(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
     return mods, []
 
 
+def read_index_document(path: Path) -> tuple[list[dict[str, Any]], list[str]]:
+    """Read and structurally validate an ``index.json``.
+
+    Returns ``(mods, errors)`` where *mods* are the raw entry objects from the
+    document (each a ``dict``) and *errors* is empty on success.  Only the
+    structure consumed by the SDK is validated: a JSON object with
+    ``format: 1`` and a ``mods`` list of objects.
+    """
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        return [], [f"cannot read {path}: {exc}"]
+    return parse_index_document(raw)
+
+
 def skipped_count(stdout: str) -> int:
     """Number of archives upstream reported as skipped (0 when unreported)."""
     match = _SKIPPED_RE.search(stdout or "")
     return int(match.group(1)) if match else 0
+
+
+# --------------------------------------------------------------------------- index signatures
+
+
+def default_index_sig_path(index_path: Path) -> Path:
+    """Default detached signature path for an index: ``<index>.sig``."""
+    return index_path.with_name(index_path.name + INDEX_SIGNATURE_SUFFIX)
+
+
+def _load_ed25519() -> tuple[Any, Any, Any, Any]:
+    """Lazy-import ``cryptography`` Ed25519 primitives.
+
+    ``cryptography`` is an optional dependency: importing it only when signing
+    or verifying an index keeps the rest of rmtool runnable without it.  The
+    returned tuple is ``(serialization, Ed25519PrivateKey, Ed25519PublicKey,
+    InvalidSignature)``.
+    """
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+            Ed25519PrivateKey,
+            Ed25519PublicKey,
+        )
+    except Exception as exc:
+        raise CryptoUnavailable(
+            "Ed25519 index signatures need the Python 'cryptography' package: "
+            f"{CRYPTO_INSTALL_HINT}"
+        ) from exc
+    return serialization, Ed25519PrivateKey, Ed25519PublicKey, InvalidSignature
+
+
+def _load_signing_key(path: Path) -> Any:
+    """Load and validate an Ed25519 private key PEM for index signing."""
+    serialization, Ed25519PrivateKey, _, _ = _load_ed25519()
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise SignatureError(f"cannot read signing key {path}: {exc}") from exc
+    try:
+        key = serialization.load_pem_private_key(raw, password=None)
+    except Exception as exc:
+        raise SignatureError(f"invalid signing key {path}: {exc}") from exc
+    if not isinstance(key, Ed25519PrivateKey):
+        raise SignatureError(f"invalid signing key {path}: not an Ed25519 private key")
+    return key
+
+
+def format_index_signature(raw_signature: bytes) -> bytes:
+    """Format a raw 64-byte Ed25519 signature as ``ed25519:<base64>\\n`` bytes."""
+    if not isinstance(raw_signature, (bytes, bytearray)) or len(raw_signature) != 64:
+        length = len(raw_signature) if isinstance(raw_signature, (bytes, bytearray)) else 0
+        raise SignatureError(f"invalid Ed25519 signature: expected 64 bytes, got {length}")
+    encoded = base64.b64encode(bytes(raw_signature)).decode("ascii")
+    return (INDEX_SIGNATURE_PREFIX + encoded + "\n").encode("ascii")
+
+
+def parse_index_signature(sig_bytes: bytes) -> bytes:
+    """Parse and validate a detached index signature file's exact bytes."""
+    if not isinstance(sig_bytes, (bytes, bytearray)):
+        raise SignatureError("invalid index signature: expected bytes")
+    try:
+        text = bytes(sig_bytes).decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise SignatureError("invalid index signature: not ASCII text") from exc
+    line = text
+    if line.endswith("\r\n"):
+        line = line[:-2]
+    elif line.endswith("\n"):
+        line = line[:-1]
+    if "\n" in line or "\r" in line:
+        raise SignatureError("invalid index signature: expected a single line")
+    if not line:
+        raise SignatureError("invalid index signature: empty file")
+    if ":" not in line:
+        raise SignatureError(
+            f"invalid index signature: missing {INDEX_SIGNATURE_PREFIX!r} algorithm prefix"
+        )
+    alg, payload = line.split(":", 1)
+    if alg != INDEX_SIGNATURE_ALG:
+        raise SignatureError(
+            f"invalid index signature: unsupported algorithm {alg!r} (expected {INDEX_SIGNATURE_ALG!r})"
+        )
+    if not payload:
+        raise SignatureError("invalid index signature: empty signature payload")
+    try:
+        raw_signature = base64.b64decode(payload.encode("ascii"), validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise SignatureError("invalid index signature: bad base64 payload") from exc
+    if len(raw_signature) != 64:
+        raise SignatureError(
+            f"invalid index signature: expected 64 signature bytes, got {len(raw_signature)}"
+        )
+    return raw_signature
+
+
+def _verify_index_signature_loaded(
+    data: bytes,
+    sig_bytes: bytes,
+    pub_path: Path,
+    loaded: tuple[Any, Any, Any, Any],
+) -> None:
+    serialization, _, Ed25519PublicKey, InvalidSignature = loaded
+    raw_signature = parse_index_signature(sig_bytes)
+    try:
+        raw_pub = pub_path.read_bytes()
+    except OSError as exc:
+        raise SignatureError(f"cannot read public key {pub_path}: {exc}") from exc
+    try:
+        key = serialization.load_pem_public_key(raw_pub)
+    except Exception as exc:
+        raise SignatureError(f"invalid public key {pub_path}: {exc}") from exc
+    if not isinstance(key, Ed25519PublicKey):
+        raise SignatureError(f"invalid public key {pub_path}: not an Ed25519 public key")
+    try:
+        key.verify(raw_signature, data)
+    except InvalidSignature:
+        raise SignatureError(
+            f"index signature mismatch: ed25519 signature mismatch for {pub_path}"
+        ) from None
+    except Exception as exc:
+        raise SignatureError(f"index signature verification failed: {exc}") from exc
+
+
+def verify_index_signature_bytes(
+    data: bytes, sig_bytes: bytes, pub_path: Path, *, loaded: tuple[Any, Any, Any, Any] | None = None
+) -> None:
+    """Verify *sig_bytes* over the exact *data* bytes with an Ed25519 public key.
+
+    Raises ``CryptoUnavailable`` when ``cryptography`` is missing and
+    ``SignatureError`` for any malformed signature, bad key or mismatch.
+    """
+    if loaded is None:
+        loaded = _load_ed25519()
+    _verify_index_signature_loaded(data, sig_bytes, pub_path, loaded)
+
+
+def sign_index_bytes(data: bytes, private_key_path: Path) -> bytes:
+    """Sign *data* with an Ed25519 private key PEM; return ``ed25519:<b64>\\n``."""
+    key = _load_signing_key(private_key_path)
+    try:
+        raw_signature = key.sign(data)
+    except Exception as exc:
+        raise SignatureError(f"failed to sign index with {private_key_path}: {exc}") from exc
+    return format_index_signature(raw_signature)
+
+
+def _write_index_signature_file(sig_path: Path, sig_bytes: bytes) -> None:
+    """Write signature bytes atomically next to the target signature file."""
+    parent = sig_path.parent
+    fd: int | None = None
+    tmp_path: Path | None = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{sig_path.name}.", suffix=".tmp", dir=str(parent)
+        )
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "wb") as handle:
+            fd = None
+            handle.write(sig_bytes)
+        try:
+            os.chmod(tmp_path, 0o644)
+        except OSError:
+            pass
+        os.replace(tmp_path, sig_path)
+        tmp_path = None
+    except OSError as exc:
+        raise SignatureError(f"cannot write index signature {sig_path}: {exc}") from exc
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def sign_index_file(
+    index_path: Path, private_key_path: Path, sig_path: Path | None = None
+) -> Path:
+    """Sign the exact bytes of *index_path* into a detached signature file.
+
+    Returns the absolute signature path.  ``sig_path`` defaults to
+    ``<index>.sig``.  Raises ``CryptoUnavailable`` when ``cryptography`` is
+    missing and ``SignatureError`` for an invalid key or any read/write error.
+    """
+    target = sig_path if sig_path is not None else default_index_sig_path(index_path)
+    try:
+        data = index_path.read_bytes()
+    except OSError as exc:
+        raise SignatureError(f"cannot read index {index_path} for signing: {exc}") from exc
+    sig_bytes = sign_index_bytes(data, private_key_path)
+    _write_index_signature_file(target, sig_bytes)
+    return target
 
 
 # --------------------------------------------------------------------------- argument validation
@@ -339,6 +611,7 @@ class _IndexState:
         self.out: str | None = None
         self.entries: list[dict[str, Any]] = []
         self.skipped = 0
+        self.signature: dict[str, Any] | None = None
         self.returncode = 2
         self.stdout = ""
         self.stderr = ""
@@ -357,6 +630,7 @@ class _IndexState:
             "entries": self.entries,
             "count": len(self.entries),
             "skipped": self.skipped,
+            "signature": self.signature,
             "stdout": self.stdout,
             "stderr": self.stderr,
             "errors": self.errors,
@@ -369,6 +643,14 @@ def format_index_text(payload: dict[str, Any]) -> str:
     lines: list[str] = []
     lines.append(f"index: {payload.get('dir') or '?'}")
     lines.append(f"  out: {payload.get('out') or '?'}")
+    index_signature = payload.get("signature")
+    if isinstance(index_signature, dict):
+        lines.append(
+            f"  signature: {index_signature.get('path') or '?'} "
+            f"({index_signature.get('alg') or INDEX_SIGNATURE_ALG}, signed)"
+        )
+    else:
+        lines.append("  signature: none")
     entries = payload.get("entries") if isinstance(payload.get("entries"), list) else []
     lines.append(f"  archives: {payload.get('count', len(entries))}")
     for entry in entries:
@@ -446,7 +728,46 @@ def _prefill_index_paths(args: Any, state: _IndexState) -> None:
         state.out = str(Path(state.dir) / "index.json")
 
 
-def _prepare_index_run(args: Any, state: _IndexState, force: bool) -> None:
+def _validate_sign_args(args: Any) -> Path | None:
+    """Validate ``--sign-key`` / ``--sig-out`` before touching the filesystem."""
+    raw_key = getattr(args, "sign_key", None)
+    raw_sig_out = getattr(args, "sig_out", None)
+    if raw_sig_out is not None and not str(raw_sig_out).strip():
+        raise FatalError("--sig-out must name a file")
+    if raw_key is None:
+        if raw_sig_out is not None:
+            raise FatalError("--sig-out requires --sign-key")
+        return None
+    sign_key = _resolve_path(raw_key, "--sign-key")
+    if not sign_key.is_file():
+        raise FatalError(f"signing key not found: {sign_key}")
+    try:
+        _load_signing_key(sign_key)
+    except CryptoUnavailable as exc:
+        raise FatalError(str(exc)) from exc
+    except SignatureError as exc:
+        raise FatalError(str(exc)) from exc
+    return sign_key
+
+
+def _discard_stale_signature(path: Path | None, state: _IndexState) -> None:
+    """Remove a signature that no longer matches the index; report the outcome."""
+    if path is None or not os.path.lexists(path):
+        return
+    if path.is_dir() and not path.is_symlink():
+        state.warnings.append(f"stale signature path is a directory; not removed: {path}")
+        return
+    try:
+        path.unlink()
+    except OSError as exc:
+        state.warnings.append(f"cannot remove stale signature {path}: {exc}")
+    else:
+        state.warnings.append(f"removed stale signature: {path}")
+
+
+def _prepare_index_run(
+    args: Any, state: _IndexState, force: bool, sign_key: Path | None
+) -> Path | None:
     raw_dir = getattr(args, "dir", None)
     dir_text = "" if raw_dir is None else str(raw_dir).strip()
     if not dir_text:
@@ -475,14 +796,45 @@ def _prepare_index_run(args: Any, state: _IndexState, force: bool) -> None:
             raise FatalError(f"--out is a directory: {out_path}")
         if not force:
             raise FatalError(f"output already exists: {out_path} (pass --force to overwrite)")
+
+    sig_path: Path | None = None
+    if sign_key is not None:
+        raw_sig_out = getattr(args, "sig_out", None)
+        if raw_sig_out is None:
+            sig_path = default_index_sig_path(out_path)
+        else:
+            sig_path = _resolve_path(raw_sig_out, "--sig-out")
+        if sig_path == out_path:
+            raise FatalError("--sig-out must differ from --out")
+        if sig_path.is_symlink():
+            raise FatalError(
+                f"--sig-out is a symbolic link (refusing to write through it): {sig_path}"
+            )
+        if os.path.lexists(sig_path):
+            if sig_path.is_dir():
+                raise FatalError(f"--sig-out is a directory: {sig_path}")
+            if not force:
+                raise FatalError(
+                    f"signature already exists: {sig_path} (pass --force to overwrite)"
+                )
+
+    sig_parent = sig_path.parent if sig_path is not None else None
     parent = out_path.parent
+    if parent.exists() and not parent.is_dir():
+        raise FatalError(f"output directory is not a directory: {parent}")
+    if sig_parent is not None and sig_parent.exists() and not sig_parent.is_dir():
+        raise FatalError(f"signature directory is not a directory: {sig_parent}")
     if parent != dir_path and not parent.exists():
         try:
             parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             raise FatalError(f"cannot create output directory {parent}: {exc}") from exc
-    if parent.exists() and not parent.is_dir():
-        raise FatalError(f"output directory is not a directory: {parent}")
+    if sig_parent is not None and not sig_parent.exists():
+        try:
+            sig_parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise FatalError(f"cannot create signature directory {sig_parent}: {exc}") from exc
+    return sig_path
 
 
 def run_index(args: Any, relink_resolver: Callable[[Any], RelinkRepo]) -> int:
@@ -494,7 +846,8 @@ def run_index(args: Any, relink_resolver: Callable[[Any], RelinkRepo]) -> int:
 
     try:
         key, pub = _key_pair(args)
-        _prepare_index_run(args, state, force)
+        sign_key = _validate_sign_args(args)
+        sig_path = _prepare_index_run(args, state, force, sign_key)
     except FatalError as exc:
         return _emit_index_fatal(state, str(exc), as_json)
 
@@ -515,6 +868,11 @@ def run_index(args: Any, relink_resolver: Callable[[Any], RelinkRepo]) -> int:
     state.returncode = proc.returncode
 
     if proc.returncode not in (0, 1):
+        if sign_key is not None:
+            state.warnings.append(
+                f"index signature not written: upstream index failed (exit {proc.returncode})"
+            )
+            _discard_stale_signature(sig_path, state)
         detail = _detail(proc)
         message = f"index failed (exit {proc.returncode})"
         if detail:
@@ -550,6 +908,40 @@ def run_index(args: Any, relink_resolver: Callable[[Any], RelinkRepo]) -> int:
             if message not in state.errors:
                 state.errors.append(message)
     state.ok = proc.returncode == 0 and not parse_errors
+
+    if sign_key is not None and sig_path is not None:
+        if state.ok:
+            try:
+                sign_index_file(out_path, sign_key, sig_path)
+            except CryptoUnavailable as exc:
+                _discard_stale_signature(sig_path, state)
+                return _emit_index_fatal(state, f"failed to sign index: {exc}", as_json)
+            except (SignatureError, OSError) as exc:
+                _discard_stale_signature(sig_path, state)
+                return _emit_index_fatal(state, f"failed to sign index: {exc}", as_json)
+            state.signature = {
+                "path": str(sig_path),
+                "alg": INDEX_SIGNATURE_ALG,
+                "signed": True,
+            }
+        else:
+            if parse_errors:
+                reason = "index output is invalid"
+            elif proc.returncode != 0:
+                reason = f"upstream index failed (exit {proc.returncode})"
+            else:
+                reason = "index build did not succeed"
+            state.warnings.append(f"index signature not written: {reason}")
+            _discard_stale_signature(sig_path, state)
+    elif force and proc.returncode in (0, 1):
+        _discard_stale_signature(default_index_sig_path(out_path), state)
+    elif proc.returncode in (0, 1):
+        stale = default_index_sig_path(out_path)
+        if os.path.lexists(stale):
+            state.warnings.append(
+                f"stale signature file exists: {stale} "
+                "(pass --force to remove it; the new index is unsigned)"
+            )
     return _emit_index(state, as_json)
 
 
@@ -562,6 +954,7 @@ class _InstallState:
         self.mod_id = mod_id
         self.index: str | None = None
         self.index_dir: str | None = None
+        self.index_signature: dict[str, Any] | None = None
         self.dest: str | None = None
         self.target: str | None = None
         self.already_exists = False
@@ -583,6 +976,7 @@ class _InstallState:
             "mode": self.mode,
             "index": self.index,
             "index_dir": self.index_dir,
+            "index_signature": self.index_signature,
             "mod_id": self.mod_id,
             "dest": self.dest,
             "target": self.target,
@@ -626,6 +1020,12 @@ def format_install_text(payload: dict[str, Any]) -> str:
         header = f"install: {mod_id}"
     lines: list[str] = [header]
     lines.append(f"  index: {payload.get('index') or '?'}")
+    index_signature = payload.get("index_signature")
+    if isinstance(index_signature, dict):
+        lines.append(
+            f"  index signature: {index_signature.get('path') or '?'} "
+            f"({index_signature.get('alg') or INDEX_SIGNATURE_ALG}, verified)"
+        )
     archive = payload.get("archive")
     if isinstance(archive, dict):
         bits = [f"sha256 {archive.get('sha256') or '?'}"]
@@ -840,6 +1240,15 @@ def run_install(args: Any, relink_resolver: Callable[[Any], RelinkRepo]) -> int:
     # ---- pre-flight: options, mod id, destination, index document
     try:
         key, pub = _key_pair(args)
+        raw_index_sig = getattr(args, "index_sig", None)
+        index_sig: Path | None = None
+        if raw_index_sig is not None:
+            if pub is None:
+                raise FatalError(
+                    "--index-sig requires --pub PUBLIC.pem: provide the Ed25519 public key "
+                    "used to verify the index signature"
+                )
+            index_sig = _resolve_path(raw_index_sig, "--index-sig")
         mod_id = validate_mod_id(raw_id)
         state.mod_id = mod_id
 
@@ -866,7 +1275,38 @@ def run_install(args: Any, relink_resolver: Callable[[Any], RelinkRepo]) -> int:
             raise FatalError(f"index not found: {index_path}")
         if not index_path.is_file():
             raise FatalError(f"index is not a file: {index_path}")
-        mods, index_errors = read_index_document(index_path)
+        if index_sig is not None:
+            # Verify the detached signature over the exact index bytes BEFORE
+            # parsing the index or touching any archive/upstream tool/destination.
+            try:
+                index_bytes = index_path.read_bytes()
+            except OSError as exc:
+                raise FatalError(f"invalid index {index_path}: cannot read: {exc}") from exc
+            try:
+                loaded = _load_ed25519()
+            except CryptoUnavailable as exc:
+                raise FatalError(str(exc)) from exc
+            try:
+                sig_bytes = index_sig.read_bytes()
+            except FileNotFoundError:
+                state.errors.append(f"index signature not found: {index_sig}")
+                return _emit_install(state, as_json)
+            except OSError as exc:
+                state.errors.append(f"index signature: cannot read file {index_sig}: {exc}")
+                return _emit_install(state, as_json)
+            try:
+                _verify_index_signature_loaded(index_bytes, sig_bytes, pub, loaded)
+            except SignatureError as exc:
+                state.errors.append(str(exc))
+                return _emit_install(state, as_json)
+            state.index_signature = {
+                "path": str(index_sig),
+                "alg": INDEX_SIGNATURE_ALG,
+                "verified": True,
+            }
+            mods, index_errors = parse_index_document(index_bytes)
+        else:
+            mods, index_errors = read_index_document(index_path)
         if index_errors:
             raise FatalError(f"invalid index {index_path}: {'; '.join(index_errors)}")
     except FatalError as exc:

@@ -1,0 +1,83 @@
+{
+  "mod_id": "workshop-kit-armor-set",
+  "mod_name": "Workshop Kit Armor Set",
+  "author": "MHGUXX-RM-Tools examples",
+  "mod_description": "One armor series across all five parts plus two related quest items.",
+  "entries": [
+    {
+      "type": "item",
+      "id": 5303,
+      "name": "Workshop Armor Voucher",
+      "description": "Exchange voucher for the Workshop armor series.",
+      "icon_type": 20,
+      "rarity": 4,
+      "sell_price": 300,
+      "max_carry": 5
+    },
+    {
+      "type": "item",
+      "id": 5304,
+      "name": "Workshop Armor Polish",
+      "description": "Used to upgrade Workshop armor at the smithy.",
+      "icon_type": 20,
+      "rarity": 2,
+      "sell_price": 20,
+      "max_carry": 10
+    },
+    {
+      "type": "armor",
+      "id": 1420,
+      "part": 0,
+      "name": "Workshop Helm",
+      "description": "Head piece of the Workshop armor series.",
+      "model_id": 16,
+      "price": 1600,
+      "defense": [20, 30, 40],
+      "shop": true
+    },
+    {
+      "type": "armor",
+      "id": 1420,
+      "part": 1,
+      "name": "Workshop Mail",
+      "description": "Chest piece of the Workshop armor series.",
+      "model_id": 16,
+      "price": 1600,
+      "defense": [20, 30, 40],
+      "shop": true
+    },
+    {
+      "type": "armor",
+      "id": 1420,
+      "part": 2,
+      "name": "Workshop Vambraces",
+      "description": "Arm piece of the Workshop armor series.",
+      "model_id": 16,
+      "price": 1600,
+      "defense": [20, 30, 40],
+      "shop": true
+    },
+    {
+      "type": "armor",
+      "id": 1420,
+      "part": 3,
+      "name": "Workshop Coil",
+      "description": "Waist piece of the Workshop armor series.",
+      "model_id": 16,
+      "price": 1600,
+      "defense": [20, 30, 40],
+      "shop": true
+    },
+    {
+      "type": "armor",
+      "id": 1420,
+      "part": 4,
+      "name": "Workshop Greaves",
+      "description": "Leg piece of the Workshop armor series.",
+      "model_id": 16,
+      "price": 1600,
+      "defense": [20, 30, 40],
+      "shop": true
+    }
+  ]
+}

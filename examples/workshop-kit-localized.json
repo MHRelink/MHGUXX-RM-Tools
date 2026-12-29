@@ -1,0 +1,97 @@
+{
+  "mod_id": "workshop-kit-localized",
+  "mod_name": "Workshop Kit Localized",
+  "author": "MHGUXX-RM-Tools examples",
+  "mod_description": "Localized item, armor series and multi-level weapon built from one JSON batch.",
+  "entries": [
+    {
+      "type": "item",
+      "id": 5302,
+      "name": "Workshop Token",
+      "name_locales": {"en": "Workshop Token", "zh": "工坊徽记", "ja": "工房の証"},
+      "description": "A token exchanged at the Workshop.",
+      "description_locales": {
+        "en": "A token exchanged at the Workshop.",
+        "zh": "在工坊兑换物品用的徽记。",
+        "ja": "工房で交換に使う証。"
+      },
+      "icon_type": 20,
+      "rarity": 3,
+      "sell_price": 120,
+      "max_carry": 20
+    },
+    {
+      "type": "armor",
+      "id": 1411,
+      "part": 0,
+      "name": "Workshop Crown",
+      "name_locales": {"en": "Workshop Crown", "zh": "工坊头冠", "ja": "工房クラウン"},
+      "description": "Part of the Workshop armor series.",
+      "description_locales": {
+        "en": "Part of the Workshop armor series.",
+        "zh": "工坊防具系列的头部件。",
+        "ja": "工房防具シリーズの頭防具。"
+      },
+      "model_id": 12,
+      "price": 900,
+      "defense": [16, 24, 32],
+      "shop": true
+    },
+    {
+      "type": "armor",
+      "id": 1411,
+      "part": 1,
+      "name": "Workshop Mail",
+      "name_locales": {"en": "Workshop Mail", "zh": "工坊铠甲", "ja": "工房メイル"},
+      "description": "Part of the Workshop armor series.",
+      "description_locales": {
+        "en": "Part of the Workshop armor series.",
+        "zh": "工坊防具系列的胴部件。",
+        "ja": "工房防具シリーズの胴防具。"
+      },
+      "model_id": 12,
+      "price": 900,
+      "defense": [16, 24, 32],
+      "shop": true
+    },
+    {
+      "type": "armor",
+      "id": 1411,
+      "part": 2,
+      "name": "Workshop Vambraces",
+      "name_locales": {"en": "Workshop Vambraces", "zh": "工坊臂甲", "ja": "工房アーム"},
+      "description": "Part of the Workshop armor series.",
+      "description_locales": {
+        "en": "Part of the Workshop armor series.",
+        "zh": "工坊防具系列的腕部件。",
+        "ja": "工房防具シリーズの腕防具。"
+      },
+      "model_id": 12,
+      "price": 900,
+      "defense": [16, 24, 32],
+      "shop": true
+    },
+    {
+      "type": "weapon",
+      "id": 31002,
+      "name": "Workshop Cleavers",
+      "name_locales": {"en": "Workshop Cleavers", "zh": "工坊双刃", "ja": "工房クリーヴァー"},
+      "description": "Four-level Dual Blades with per-level stats.",
+      "description_locales": {
+        "en": "Four-level Dual Blades with per-level stats.",
+        "zh": "四级工坊双刀，逐级配置攻击、斩味、孔位、会心与防御。",
+        "ja": "4段階の工房双剣。攻撃・斬れ味・スロット・会心・防御を段階ごとに設定。"
+      },
+      "weapon_kind": "db",
+      "model_id": 7,
+      "price": 1800,
+      "rarity": 4,
+      "attack": [182, 196, 210, 224],
+      "kire_type": [133, 134, 134, 135],
+      "kire_level": [4, 6, 8, 10],
+      "slots": [1, 2, 2, 3],
+      "affinity": [0, 5, 10, 15],
+      "defense": [0, 0, 2, 4]
+    }
+  ]
+}

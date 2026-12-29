@@ -1,0 +1,22 @@
+# runtime_mods/enabled.txt — 启停与加载顺序示例 / enablement and load-order example
+#
+# 每行一个模组目录名（与 runtime_mods/<id> 的目录名一致）。
+# 首次出现的顺序即优先加载顺序；依赖项和 [load_order] 约束仍会先满足。
+# One mod directory name per line. First mention sets priority; dependencies
+# and [load_order] constraints are still respected.
+#
+# 未列出的模组默认启用，排在已列出项之后（Relink 会自动启用新放入的模组）。
+# Unlisted mods stay enabled and sort after the listed ones (Relink
+# auto-enables newly installed folders).
+demo-settings
+workshop-kit-localized
+workshop-kit-armor-set
+demo-armor
+demo-item
+# demo-weapon is intentionally unlisted: it stays enabled after the listed mods.
+#
+# 以 "# off: " 开头的行禁用该模组；它不会进入启用加载顺序。
+# A line starting with "# off: " disables the mod; it is left out of the
+# enabled load order.
+# off: workshop-kit
+# off: demo-basic

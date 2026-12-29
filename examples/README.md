@@ -1,0 +1,29 @@
+# Examples · 示例清单
+
+本目录是可复制、可校验的 RM 模组输入示例。所有命令在仓库根目录运行；`RELINK` 指向可信的 `MHGUXX-Relink` 检出。示例里的原生 ID 与内容键只用于演示，安装前请核对原版表、其他模组与存档占用。
+
+Copy these inputs and validate them from the repository root. `RELINK` must point at a trusted `MHGUXX-Relink` checkout. Example native IDs and content keys are illustrative; check vanilla rows, other mods and existing saves before installing.
+
+| 文件 / File | 演示内容 / What it shows | 运行 / Run |
+| --- | --- | --- |
+| [`workshop-kit.json`](workshop-kit.json) | 最小混合批次：1 个 item、1 件 armor、1 把单级 weapon。<br>Smallest mixed batch: one item, one armor piece and one single-level weapon. | `python3 -B -m rmtool content batch examples/workshop-kit.json --out .work/tutorial/rmtool-out --relink "$RELINK"` |
+| [`workshop-kit-localized.json`](workshop-kit-localized.json) | 多语言（en/zh/ja）+ 3 个部位的防具系列 + 4 级武器（`attack` / `kire_type` / `kire_level` / `slots` / `affinity` / `defense` 数组）。<br>Localized item, three-part armor series and a four-level weapon with per-level stat arrays. | `python3 -B -m rmtool content batch examples/workshop-kit-localized.json --out .work/tutorial/rmtool-out --relink "$RELINK"` |
+| [`workshop-kit-armor-set.json`](workshop-kit-armor-set.json) | 同一防具系列覆盖 5 个部位（共用 `model_id` / `price` / `defense` / `shop`），外加 2 个配套 item。<br>One armor series across all five parts sharing `model_id` / `price` / `defense` / `shop`, plus two related quest items. | `python3 -B -m rmtool content batch examples/workshop-kit-armor-set.json --out .work/tutorial/rmtool-out --relink "$RELINK"` |
+| [`enabled.txt.example`](enabled.txt.example) | `runtime_mods/enabled.txt` 的启停与顺序：首次出现优先、`# off: id` 禁用、未列出项默认启用并排在后面。<br>Enablement and load-order template: first mention sets priority, `# off: id` disables, unlisted mods stay enabled after listed ones. | `python3 -B -m rmtool load-plan .work/tutorial/rmtool-out`（先 `cp examples/enabled.txt.example .work/tutorial/rmtool-out/enabled.txt`；详见 [教程](../docs/TUTORIAL.md) 第 4 步） |
+
+## 说明 · Notes
+
+- 三个 JSON 都可直接交给 `content batch SPEC --out DIR [--json]`；成功时生成 `DIR/<mod_id>/`，内含 `mod.ini`、`main.lua`、`lib/{mhgu,content,registry}.lua`、`README.md`，并已运行 `rmod_check`。
+  All three JSON files work with `content batch SPEC --out DIR [--json]`. On success a single `DIR/<mod_id>/` folder is created and checked with `rmod_check`.
+- `style`（`mhgu.style`）不在 JSON 批量范围内：用 `rmtool content new --type style ...` 生成静态风格（无原生 ID；需同模组手写非 native 武器绑定 `style` 才会生效；详见 [教程](../docs/TUTORIAL.md) 第 2 步）。JSON 批量仍只支持 `item` / `armor` / `weapon`，并按原生上限校验：weapon `rarity` 1..11、`kire_type` 0..163、`kire_level` 0..12、`defense` 0..255；armor `defense` 0..255、非递减、最多 21 级；同系列防具必须共用 `model_id` / `price` / `defense` / `shop`；同类型 ID 与内容键不得重复。
+  Batch mode supports `item` / `armor` / `weapon` only and enforces native limits: weapon `rarity` 1..11, `kire_type` 0..163, `kire_level` 0..12, `defense` 0..255; armor `defense` 0..255, non-decreasing and at most 21 levels; armor parts in one series must share `model_id` / `price` / `defense` / `shop`; IDs and content keys must be unique per type.
+- 每条内容必须有 `type` 与整数 `id`；`name` 可省略，但此时必须提供至少一种 `name_locales`（`en/es/zh/ko/ja/fr/de/ru`）。`name`/`description` 与 `*_locales` 同时提供且 locales 未含 `en` 时，plain 文本会作为 `en` 合并。
+  Each entry needs `type` and integer `id`. `name` is optional when `name_locales` supplies at least one language. When both plain and localized text are present and `en` is missing from the locales, the plain value is merged as `en`.
+- `enabled.txt.example` 里的模组名对应 [教程](../docs/TUTORIAL.md) 生成的 `.work/tutorial/rmtool-out/` 模组集合（`demo-settings`、`demo-basic`、`demo-item`、`demo-armor`、`demo-weapon`、`workshop-kit*`）。只装其中一部分时，未出现的名字会被忽略；把文件复制到自己的 `runtime_mods/enabled.txt` 后按实际目录名修改。
+  The names in `enabled.txt.example` match the tutorial's `.work/tutorial/rmtool-out/` mod set. Names that are not installed are simply ignored; adjust them to your actual directory names when copying to `runtime_mods/enabled.txt`.
+- 这些示例不包含 Forge 内容，也不需要游戏数据即可校验；真实游戏内效果、ID 冲突与存档兼容性仍需手动验证。
+  No Forge content and no game data are required for validation. In-game behaviour, ID collisions and save compatibility still need manual testing.
+
+更多字段、退出码与限制见 [创作指南](../docs/AUTHORING.md)；完整流程见 [教程](../docs/TUTORIAL.md)；本次验证记录见 [evidence](../docs/evidence/2026-12-30-tutorial-examples.md)。
+
+See the [authoring guide](../docs/AUTHORING.md) for fields, exit codes and limits, the [tutorial](../docs/TUTORIAL.md) for the full walkthrough, and the [evidence record](../docs/evidence/2026-12-30-tutorial-examples.md) for this validation run.

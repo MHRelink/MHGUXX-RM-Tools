@@ -493,6 +493,11 @@ def cmd_content_new(args: argparse.Namespace) -> int:
             kire_levels=args.kire_level,
             slots=args.slots,
             affinities=args.affinity,
+            base=args.base,
+            kinds=args.kinds,
+            art_slots=args.art_slots,
+            arts=args.arts,
+            style_id=args.style_id,
         )
     except content_mod.ContentError as exc:
         _print_error(str(exc))
@@ -971,7 +976,8 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Run check, audit, inspect, locale and deps; by default pack + verify "
             "<out>/<mod-id>-<version>.rmod and write release.json + RELEASE.md. "
-            "With --with-index also generate <out>/index.json via upstream pack index. "
+            "With --with-index also generate <out>/index.json via upstream pack index; "
+            "with --key, sign it into the detached <out>/index.json.sig. "
             "With --report-only nothing is written. Exit 0 ok, 1 validation/verification "
             "failure, 2 fatal."
         ),
@@ -979,14 +985,21 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_relink(rel)
     rel.add_argument("mod", metavar="MOD_DIR", help="mod directory (or its mod.ini)")
     rel.add_argument("--out", metavar="DIR", default="dist", help="output directory, cwd-relative (default: dist)")
-    rel.add_argument("--key", metavar="PRIVATE.pem", help="Ed25519 private key PEM for signing (rmod_pack.py keygen)")
+    rel.add_argument(
+        "--key",
+        metavar="PRIVATE.pem",
+        help="Ed25519 private key PEM for signing the archive and, with --with-index, the index (rmod_pack.py keygen)",
+    )
     rel.add_argument("--pub", metavar="PUBLIC.pem", help="Ed25519 public key PEM to verify the signature (requires --key)")
     rel.add_argument("--report-only", action="store_true", help="run validations and print the checklist; write nothing")
     rel.add_argument("--force", action="store_true", help="overwrite existing archive/release.json/RELEASE.md in --out")
     rel.add_argument(
         "--with-index",
         action="store_true",
-        help="also generate <out>/index.json via upstream pack index (pack mode only; cannot be combined with --report-only)",
+        help=(
+            "also generate <out>/index.json via upstream pack index; with --key also sign it "
+            "into <out>/index.json.sig (pack mode only; cannot be combined with --report-only)"
+        ),
     )
     rel.add_argument("--siblings", metavar="DIR", help="sibling mods root for dependency analysis (default: parent of MOD_DIR)")
     rel.add_argument("--json", action="store_true", help="machine-readable report")
@@ -994,31 +1007,48 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser(
         "index",
-        help="M4: build an index.json for a directory of .rmod archives (safe wrapper around rmod_pack.py index)",
+        help="M4: build (and optionally sign) an index.json for a directory of .rmod archives",
         description=(
             "Verify every *.rmod in DIR with the upstream index tool and write an index.json "
             "(default: DIR/index.json; pass --pub or --key to verify archive signatures). "
-            "Refuses to overwrite an existing index unless --force. Exit 0 ok, 1 skipped/invalid "
+            "Pass --sign-key PRIVATE.pem to also write a detached Ed25519 signature "
+            "(ed25519:<base64> over the exact index bytes; default <out>.sig = index.json.sig; "
+            "--sig-out overrides). Signing happens only when upstream index succeeds (exit 0 "
+            "and a valid index); skipped/invalid archives leave no signature. Refuses to "
+            "overwrite an existing index or signature unless --force; --force without "
+            "--sign-key removes a stale sibling signature. Exit 0 ok, 1 skipped/invalid "
             "archives or invalid index output, 2 fatal."
         ),
     )
     _add_common_relink(p)
     p.add_argument("dir", metavar="DIR", help="directory containing .rmod archives")
     p.add_argument("--out", metavar="FILE", help="index path (default: DIR/index.json; cwd-relative)")
-    p.add_argument("--key", metavar="HMAC_KEY_FILE", help="HMAC key file to verify HMAC-signed archives (exclusive with --pub)")
-    p.add_argument("--pub", metavar="PUBLIC.pem", help="Ed25519 public key PEM to verify signed archives (exclusive with --key)")
-    p.add_argument("--force", action="store_true", help="overwrite an existing index file")
+    p.add_argument(
+        "--sign-key",
+        metavar="PRIVATE.pem",
+        help="Ed25519 private key PEM to sign the generated index into a detached <out>.sig signature",
+    )
+    p.add_argument(
+        "--sig-out",
+        metavar="FILE",
+        help="detached signature path for --sign-key (default: <out>.sig, e.g. index.json.sig)",
+    )
+    p.add_argument("--key", metavar="HMAC_KEY_FILE", help="HMAC key file to verify HMAC-signed archives (exclusive with --pub; independent of --sign-key)")
+    p.add_argument("--pub", metavar="PUBLIC.pem", help="Ed25519 public key PEM to verify signed archives (exclusive with --key; independent of --sign-key)")
+    p.add_argument("--force", action="store_true", help="overwrite an existing index/signature; remove a stale signature when not signing")
     p.add_argument("--json", action="store_true", help="machine-readable report")
     p.set_defaults(func=cmd_index)
 
     p = sub.add_parser(
         "install",
-        help="M4: install a mod from an index.json into runtime_mods (safe wrapper around rmod_pack.py install)",
+        help="M4: install a mod from an index.json into runtime_mods (optionally verifying a signed index)",
         description=(
             "Validate INDEX + ID, verify the archive sha256 and signature (--pub/--key), then "
             "install <id> from the index into --dest (default: runtime_mods, cwd-relative) and "
-            "run rmod_check on the installed target. --dry-run verifies only and writes nothing. "
-            "Refuses to overwrite an existing target unless --force. Exit 0 ok, 1 "
+            "run rmod_check on the installed target. With --index-sig FILE and --pub PUBLIC.pem, "
+            "verify the detached Ed25519 index signature over the exact INDEX bytes before the "
+            "index is parsed or any upstream tool/write runs. --dry-run verifies only and writes "
+            "nothing. Refuses to overwrite an existing target unless --force. Exit 0 ok, 1 "
             "missing/unsafe/verification/install/check failure, 2 fatal."
         ),
     )
@@ -1026,8 +1056,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("index", metavar="INDEX", help="path to index.json produced by rmtool index / release --with-index")
     p.add_argument("mod_id", metavar="ID", help="mod id to install ([A-Za-z0-9._-]{1,48}, no path separators or '..')")
     p.add_argument("--dest", metavar="DIR", default=None, help="destination mods directory, cwd-relative (default: runtime_mods)")
+    p.add_argument(
+        "--index-sig",
+        metavar="FILE",
+        help="detached Ed25519 index signature file (ed25519:<base64>) to verify with --pub before reading INDEX",
+    )
     p.add_argument("--key", metavar="HMAC_KEY_FILE", help="HMAC key file to verify HMAC-signed archives (exclusive with --pub)")
-    p.add_argument("--pub", metavar="PUBLIC.pem", help="Ed25519 public key PEM to verify signed archives (exclusive with --key)")
+    p.add_argument("--pub", metavar="PUBLIC.pem", help="Ed25519 public key PEM to verify signed archives and, with --index-sig, the index signature (exclusive with --key; required by --index-sig)")
     p.add_argument("--force", action="store_true", help="overwrite an existing target directory")
     p.add_argument("--dry-run", action="store_true", help="verify the archive and report the planned target; write nothing")
     p.add_argument("--json", action="store_true", help="machine-readable report")
@@ -1126,12 +1161,12 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_relink(p)
     p.set_defaults(func=lambda args: batch.run(args, _relink))
 
-    p = csub.add_parser("new", help="create a Lua content mod for item/armor/weapon and run rmod_check")
+    p = csub.add_parser("new", help="create a Lua content mod for item/armor/weapon/style and run rmod_check")
     _add_common_relink(p)
     p.add_argument("mod_id", metavar="MOD_ID", help="mod id (directory name / [mod] id)")
-    p.add_argument("--type", choices=content_mod.TYPES, required=True, help="content type")
-    p.add_argument("--id", dest="native_id", type=int, required=True, metavar="NATIVE_ID",
-                   help="native game ID (item 2991..65534, armor 1287..65535, weapon data_id 256..65535)")
+    p.add_argument("--type", choices=content_mod.CONTENT_TYPES, required=True, help="content type (item/armor/weapon/style)")
+    p.add_argument("--id", dest="native_id", type=int, default=None, metavar="NATIVE_ID",
+                   help="native game ID (required for item/armor/weapon: item 2991..65534, armor 1287..65535, weapon data_id 256..65535; ignored for style)")
     p.add_argument("--name", default=None, help="display name of the item/armor/weapon (or use --name-locale)")
     p.add_argument("--name-locale", action="append", default=[], metavar="LANG=TEXT",
                    help="localized name entry (repeatable; en/es/zh/ko/ja/fr/de/ru)")
@@ -1158,6 +1193,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="weapon attack per level (default 82); N or N,N,N")
     p.add_argument("--kire-type", type=str, default=None, metavar="N[,N...]",
                    help="weapon kire_type per level (default 1); N or N,N,N")
+    p.add_argument("--base", default=content_mod.DEFAULT_STYLE_BASE, metavar="STYLE",
+                   help="style base: guild|striker|alchemy|aerial|adept|valor or 0..5 (default guild; pass \"\" to omit base; style only)")
+    p.add_argument("--kinds", default=content_mod.DEFAULT_STYLE_KINDS, metavar="K[,K...]",
+                   help="style weapon kinds/aliases (gs,ls,sns,db,hammer,hh,lance,gl,sa,cb,ig,lbg,hbg,bow) or 7..21; pass \"\" for all kinds (default gs; style only)")
+    p.add_argument("--art-slots", dest="art_slots", type=int, default=None, metavar="N", help="style Hunter Art slots 0..3 (optional; style only)")
+    p.add_argument("--arts", default=None, metavar="ID[,ID...]", help="style compatible Hunter Art IDs 0..65535, comma-separated (optional; style only)")
+    p.add_argument("--style-id", dest="style_id", type=int, default=None, metavar="ID", help="global custom style ID 10..65535 (optional; auto-allocated from 10 when omitted; style only)")
     p.add_argument("--kire-level", type=str, default=None, metavar="N[,N...]", help="optional weapon kire_level per level")
     p.add_argument("--slots", type=str, default=None, metavar="N[,N...]", help="optional weapon slots per level")
     p.add_argument("--affinity", type=str, default=None, metavar="N[,N...]", help="optional weapon affinity per level")

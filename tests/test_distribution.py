@@ -13,6 +13,7 @@ Temporary directories live under ``$TMPDIR`` (``.work/tmp`` by default), never
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import hashlib
 import io
@@ -30,9 +31,21 @@ from rmtool import distribution
 from rmtool.relink import RelinkNotFound, RelinkRepo
 
 try:  # ``unittest discover -s tests`` imports test modules as top-level modules.
-    from test_release import _FAKE_AUDIT, _FAKE_CHECK, _FAKE_PACK
+    from test_release import (
+        HAS_CRYPTO,
+        _FAKE_AUDIT,
+        _FAKE_CHECK,
+        _FAKE_PACK,
+        _verify_index_signature_independent,
+    )
 except ImportError:  # ``python -m unittest tests.test_distribution`` (namespace package).
-    from tests.test_release import _FAKE_AUDIT, _FAKE_CHECK, _FAKE_PACK
+    from tests.test_release import (
+        HAS_CRYPTO,
+        _FAKE_AUDIT,
+        _FAKE_CHECK,
+        _FAKE_PACK,
+        _verify_index_signature_independent,
+    )
 
 REPO = Path(__file__).resolve().parents[1]
 TMP_ROOT = Path(os.environ.get("RMTOOL_TEST_TMP") or os.environ.get("TMPDIR") or (REPO / ".work" / "tmp"))
@@ -40,13 +53,13 @@ TMP_ROOT.mkdir(parents=True, exist_ok=True)
 
 INDEX_KEYS = [
     "tool", "command", "ok", "returncode", "dir", "out", "entries", "count",
-    "skipped", "stdout", "stderr", "errors", "warnings",
+    "skipped", "signature", "stdout", "stderr", "errors", "warnings",
 ]
 ENTRY_KEYS = ["id", "version", "kind", "api", "game", "file", "sha256", "size", "signed", "signature"]
 INSTALL_KEYS = [
-    "tool", "command", "ok", "mode", "index", "index_dir", "mod_id", "dest",
-    "target", "already_exists", "archive", "installed", "verified", "check",
-    "stdout", "stderr", "errors", "warnings",
+    "tool", "command", "ok", "mode", "index", "index_dir", "index_signature",
+    "mod_id", "dest", "target", "already_exists", "archive", "installed",
+    "verified", "check", "stdout", "stderr", "errors", "warnings",
 ]
 ARCHIVE_KEYS = ["file", "sha256", "size", "signed", "signature", "verified"]
 CHECK_KEYS = ["ok", "returncode", "errors", "warnings", "stdout", "stderr"]
@@ -220,6 +233,8 @@ class DistributionTest(unittest.TestCase):
         base: dict[str, object] = {
             "dir": None,
             "out": None,
+            "sign_key": None,
+            "sig_out": None,
             "key": None,
             "pub": None,
             "force": False,
@@ -234,6 +249,7 @@ class DistributionTest(unittest.TestCase):
             "index": str(index),
             "mod_id": mod_id,
             "dest": str(self.tmp / "runtime_mods"),
+            "index_sig": None,
             "key": None,
             "pub": None,
             "force": False,
@@ -305,6 +321,7 @@ class DistributionTest(unittest.TestCase):
         self.assertTrue(expected_out.is_file())
         self.assertEqual(payload["count"], 2)
         self.assertEqual(payload["skipped"], 0)
+        self.assertIsNone(payload["signature"])
         self.assertEqual(payload["errors"], [])
         self.assertEqual(payload["warnings"], [])
         self.assertIn("index: 2 mod(s) -> " + str(expected_out), payload["stdout"])
@@ -338,6 +355,7 @@ class DistributionTest(unittest.TestCase):
         self.assertEqual(stderr, "")
         self.assertIn(f"index: {archives.resolve()}", human)
         self.assertIn("archives: 2", human)
+        self.assertIn("signature: none", human)
         self.assertIn("- alpha 1.0.0 (lua, api 1, game 1.4.0) alpha-1.0.0.rmod [signed: none]", human)
         self.assertIn("upstream returncode: 0", human)
         self.assertIn("index: OK (2 mod(s) -> ", human)
@@ -726,6 +744,7 @@ class DistributionTest(unittest.TestCase):
         self.assertFalse(payload["installed"])
         self.assertTrue(payload["verified"])
         self.assertIsNone(payload["check"])
+        self.assertIsNone(payload["index_signature"])
         self.assertIn("ok: " + str(arc.resolve()), payload["stdout"])
         self.assertEqual(payload["stderr"], "")
         self.assertEqual(payload["errors"], [])
@@ -739,6 +758,7 @@ class DistributionTest(unittest.TestCase):
         self.assertEqual(code, 0, stderr)
         self.assertEqual(stderr, "")
         self.assertIn("install: hello-f1 (dry-run; no files written)", human)
+        self.assertNotIn("index signature:", human)
         self.assertIn(f"archive: {arc.name} (sha256 ", human)
         self.assertIn("unsigned, verified", human)
         self.assertIn(f"target: {target.resolve()} (new)", human)
@@ -1548,6 +1568,847 @@ class DistributionTest(unittest.TestCase):
         self.assertTrue(any("did not create" in message or "was not created" in message for message in payload["errors"]), payload["errors"])
         self.assertFalse((dest / "fail-mod").exists())
         self.assertEqual([e[0] for e in self.log_entries()], ["install"])
+
+    # ------------------------------------------------------------------ index signing (Ed25519)
+
+    @unittest.skipUnless(HAS_CRYPTO, "cryptography is required for Ed25519 index signing")
+    def test_index_sign_ed25519_signature_format_and_json(self) -> None:
+        key, pub = self.keygen()
+        archives = self.tmp / "signed-dist"
+        mod = self.write_mod("signed-index-mod", root=self.tmp / "mods")
+        self.pack_mod(mod, archives, key=key)
+        self.clear_log()
+
+        with mock.patch.dict(os.environ, self._env()):
+            code, stdout, stderr = self.run_index(dir=str(archives), sign_key=str(key), pub=str(pub))
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(stderr, "")
+        payload = json.loads(stdout)
+        self.assertEqual(list(payload), INDEX_KEYS)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["returncode"], 0)
+        self.assertEqual(payload["errors"], [])
+        self.assertEqual(payload["warnings"], [])
+        index_path = archives / "index.json"
+        sig_path = archives / "index.json.sig"
+        self.assertEqual(
+            payload["signature"],
+            {"path": str(sig_path.resolve()), "alg": "ed25519", "signed": True},
+        )
+        self.assertTrue(index_path.is_file())
+        self.assertTrue(sig_path.is_file())
+
+        # Exact detached format: one ASCII line ``ed25519:<base64(raw 64 bytes)>\n``.
+        sig_text = sig_path.read_text(encoding="ascii")
+        self.assertTrue(sig_text.startswith("ed25519:"), sig_text)
+        self.assertTrue(sig_text.endswith("\n"), sig_text)
+        self.assertEqual(sig_text.count("\n"), 1)
+        raw_sig = base64.b64decode(sig_text[len("ed25519:") : -1], validate=True)
+        self.assertEqual(len(raw_sig), 64)
+        _verify_index_signature_independent(self, index_path, sig_path, pub)
+
+        # --sign-key is independent from --pub: upstream only gets the archive
+        # verification flag; rmtool itself writes the index signature.
+        self.assertEqual(
+            self.log_entries(),
+            [
+                [
+                    "index",
+                    str(archives.resolve()),
+                    "-o",
+                    str(index_path.resolve()),
+                    "--ed25519-pub",
+                    str(pub.resolve()),
+                ]
+            ],
+        )
+        self.assertTrue(payload["entries"][0]["signed"])
+        self.assertEqual(payload["entries"][0]["signature"], "ed25519")
+
+        # Human output mentions the signed index.
+        with mock.patch.dict(os.environ, self._env()):
+            code, human, stderr = self.run_index(
+                dir=str(archives), sign_key=str(key), pub=str(pub), force=True, json=False
+            )
+        self.assertEqual(code, 0, stderr)
+        self.assertIn(f"signature: {sig_path.resolve()} (ed25519, signed)", human)
+        self.assertIn("index: OK", human)
+
+        # Custom --out: default signature is <out>.sig next to the index.
+        out2 = self.tmp / "nested" / "custom-index.json"
+        with mock.patch.dict(os.environ, self._env()):
+            code, stdout, stderr = self.run_index(
+                dir=str(archives), out=str(out2), sign_key=str(key)
+            )
+        self.assertEqual(code, 0, stderr)
+        payload2 = json.loads(stdout)
+        sig2 = Path(str(out2.resolve()) + ".sig")
+        self.assertEqual(
+            payload2["signature"], {"path": str(sig2), "alg": "ed25519", "signed": True}
+        )
+        self.assertTrue(sig2.is_file())
+        _verify_index_signature_independent(self, out2, sig2, pub)
+
+        # --sig-out overrides the signature path (parents are created).
+        out3 = self.tmp / "other" / "third-index.json"
+        sig3 = self.tmp / "custom-sigs" / "manual.sig"
+        with mock.patch.dict(os.environ, self._env()):
+            code, stdout, stderr = self.run_index(
+                dir=str(archives), out=str(out3), sign_key=str(key), sig_out=str(sig3)
+            )
+        self.assertEqual(code, 0, stderr)
+        payload3 = json.loads(stdout)
+        self.assertEqual(
+            payload3["signature"],
+            {"path": str(sig3.resolve()), "alg": "ed25519", "signed": True},
+        )
+        _verify_index_signature_independent(self, out3, sig3, pub)
+        self.assertFalse((out3.parent / (out3.name + ".sig")).exists())
+
+    @unittest.skipUnless(HAS_CRYPTO, "cryptography is required for Ed25519 index signing")
+    def test_index_sign_refuses_existing_signature_and_force_overwrites(self) -> None:
+        key, pub = self.keygen()
+        archives = self.tmp / "sig-overwrite"
+        mod = self.write_mod("sig-overwrite-mod", root=self.tmp / "mods")
+        self.pack_mod(mod, archives)
+        index_path = archives / "index.json"
+        sig_path = archives / "index.json.sig"
+        self.clear_log()
+
+        with mock.patch.dict(os.environ, self._env()):
+            code, stdout, stderr = self.run_index(dir=str(archives), sign_key=str(key))
+        self.assertEqual(code, 0, stderr)
+        first_index = index_path.read_bytes()
+        first_sig = sig_path.read_bytes()
+        self.assertTrue(first_sig.startswith(b"ed25519:"))
+        _verify_index_signature_independent(self, index_path, sig_path, pub)
+
+        # Existing index (and signature) without --force: refused before upstream.
+        self.clear_log()
+        with mock.patch.dict(os.environ, self._env()):
+            code, stdout, stderr = self.run_index(dir=str(archives), sign_key=str(key))
+        self.assertEqual(code, 2)
+        self.assertIn("output already exists", stderr)
+        self.assertIn("--force", stderr)
+        error_payload = json.loads(stdout)
+        self.assertFalse(error_payload["ok"])
+        self.assertIsNone(error_payload["signature"])
+        self.assertEqual(
+            error_payload["errors"],
+            [f"output already exists: {index_path.resolve()} (pass --force to overwrite)"],
+        )
+        self.assertEqual(index_path.read_bytes(), first_index)
+        self.assertEqual(sig_path.read_bytes(), first_sig)
+        self.assertEqual(self.log_entries(), [])
+
+        # --force overwrites both index and signature with a fresh valid pair.
+        self.clear_log()
+        with mock.patch.dict(os.environ, self._env()):
+            code, stdout, stderr = self.run_index(
+                dir=str(archives), sign_key=str(key), force=True
+            )
+        self.assertEqual(code, 0, stderr)
+        payload = json.loads(stdout)
+        self.assertTrue(payload["ok"])
+        self.assertIsNotNone(payload["signature"])
+        _verify_index_signature_independent(self, index_path, sig_path, pub)
+        self.assertEqual(len(self.log_entries()), 1)
+
+        # Index absent but a signature already exists: refused without --force
+        # (before any upstream call); sentinel signature is preserved.
+        index_path.unlink()
+        sig_path.write_text("sentinel-old-signature\n", encoding="ascii")
+        self.clear_log()
+        with mock.patch.dict(os.environ, self._env()):
+            code, stdout, stderr = self.run_index(dir=str(archives), sign_key=str(key))
+        self.assertEqual(code, 2)
+        self.assertIn("signature already exists", stderr)
+        self.assertIn(str(sig_path.resolve()), stderr)
+        self.assertIn("--force", stderr)
+        error_payload = json.loads(stdout)
+        self.assertFalse(error_payload["ok"])
+        self.assertIsNone(error_payload["signature"])
+        self.assertEqual(
+            error_payload["errors"],
+            [f"signature already exists: {sig_path.resolve()} (pass --force to overwrite)"],
+        )
+        self.assertFalse(index_path.exists())
+        self.assertEqual(sig_path.read_text(encoding="ascii"), "sentinel-old-signature\n")
+        self.assertEqual(self.log_entries(), [])
+
+        # --force replaces the sentinel with a valid signature over the new index.
+        self.clear_log()
+        with mock.patch.dict(os.environ, self._env()):
+            code, stdout, stderr = self.run_index(
+                dir=str(archives), sign_key=str(key), force=True
+            )
+        self.assertEqual(code, 0, stderr)
+        self.assertNotEqual(sig_path.read_text(encoding="ascii"), "sentinel-old-signature\n")
+        _verify_index_signature_independent(self, index_path, sig_path, pub)
+        self.assertEqual(len(self.log_entries()), 1)
+
+        # Custom --sig-out that already exists is refused without --force too.
+        other_out = self.tmp / "other-out" / "index.json"
+        custom_sig = self.tmp / "other-out" / "existing.sig"
+        custom_sig.parent.mkdir(parents=True, exist_ok=True)
+        custom_sig.write_text("sentinel-custom\n", encoding="ascii")
+        self.clear_log()
+        with mock.patch.dict(os.environ, self._env()):
+            code, stdout, stderr = self.run_index(
+                dir=str(archives),
+                out=str(other_out),
+                sign_key=str(key),
+                sig_out=str(custom_sig),
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("signature already exists", stderr)
+        self.assertIn(str(custom_sig.resolve()), stderr)
+        error_payload = json.loads(stdout)
+        self.assertFalse(error_payload["ok"])
+        self.assertIsNone(error_payload["signature"])
+        self.assertFalse(other_out.exists())
+        self.assertEqual(custom_sig.read_text(encoding="ascii"), "sentinel-custom\n")
+        self.assertEqual(self.log_entries(), [])
+
+    @unittest.skipUnless(HAS_CRYPTO, "cryptography is required for Ed25519 index signing")
+    def test_index_sign_is_independent_from_archive_hmac_key(self) -> None:
+        key, pub = self.keygen()
+        archives = self.tmp / "hmac-sign"
+        mod = self.write_mod("hmac-sign-mod", root=self.tmp / "mods")
+        keyfile = self.tmp / "hmac.key"
+        keyfile.write_text("FAKE-HMAC-KEY:0123456789abcdef", encoding="utf-8")
+        self.make_archive_fixture(
+            archives, mod, "hmac-sign-mod-1.0.0.rmod", sig="FAKE-HMAC:0123456789abcdef"
+        )
+        self.clear_log()
+
+        with mock.patch.dict(os.environ, self._env()):
+            code, stdout, stderr = self.run_index(
+                dir=str(archives), key=str(keyfile), sign_key=str(key)
+            )
+        self.assertEqual(code, 0, stderr)
+        payload = json.loads(stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["entries"][0]["signature"], "hmac-sha256")
+        self.assertIsNotNone(payload["signature"])
+        index = archives / "index.json"
+        sig = archives / "index.json.sig"
+        self.assertEqual(
+            payload["signature"],
+            {"path": str(sig.resolve()), "alg": "ed25519", "signed": True},
+        )
+        _verify_index_signature_independent(self, index, sig, pub)
+        # Upstream only receives the HMAC archive-verification key; the Ed25519
+        # index signature is produced by rmtool.
+        self.assertEqual(
+            self.log_entries(),
+            [[
+                "index",
+                str(archives.resolve()),
+                "-o",
+                str(index.resolve()),
+                "--key",
+                str(keyfile.resolve()),
+            ]],
+        )
+
+    @unittest.skipUnless(HAS_CRYPTO, "cryptography is required for Ed25519 index signing")
+    def test_index_sign_skips_on_rc1_invalid_output_and_rc2(self) -> None:
+        key, _pub = self.keygen()
+        archives = self.tmp / "skip-sign"
+        good = self.write_mod("good-sign-mod", root=self.tmp / "mods")
+        self.pack_mod(good, archives)
+        (archives / "bad-one.rmod").write_text("not an archive", encoding="utf-8")
+        index_path = archives / "index.json"
+        sig_path = archives / "index.json.sig"
+        self.clear_log()
+
+        # Upstream skipped an invalid archive (rc 1): index is written, but no
+        # signature is created (sign only valid, rc-0 indexes).
+        with mock.patch.dict(os.environ, self._env()):
+            code, stdout, stderr = self.run_index(dir=str(archives), sign_key=str(key))
+        self.assertEqual(code, 1, stderr)
+        self.assertEqual(stderr, "")
+        payload = json.loads(stdout)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["returncode"], 1)
+        self.assertIsNone(payload["signature"])
+        self.assertFalse(sig_path.exists())
+        self.assertTrue(index_path.is_file())
+        self.assertTrue(
+            any("index signature not written" in message for message in payload["warnings"]),
+            payload["warnings"],
+        )
+        self.assertEqual(len(self.log_entries()), 1)
+
+        # Sign a clean index, then break the directory again and re-index with
+        # --force: the skipped-archive run removes the now-stale signature.
+        (archives / "bad-one.rmod").unlink()
+        with mock.patch.dict(os.environ, self._env()):
+            code, stdout, stderr = self.run_index(
+                dir=str(archives), sign_key=str(key), force=True
+            )
+        self.assertEqual(code, 0, stderr)
+        self.assertTrue(sig_path.is_file())
+        _verify_index_signature_independent(self, index_path, sig_path, _pub)
+
+        (archives / "bad-one.rmod").write_text("not an archive", encoding="utf-8")
+        self.clear_log()
+        with mock.patch.dict(os.environ, self._env()):
+            code, stdout, stderr = self.run_index(
+                dir=str(archives), sign_key=str(key), force=True
+            )
+        self.assertEqual(code, 1, stderr)
+        payload = json.loads(stdout)
+        self.assertFalse(payload["ok"])
+        self.assertIsNone(payload["signature"])
+        self.assertFalse(sig_path.exists(), "stale signature must be removed when signing is skipped")
+        self.assertTrue(any("index signature not written" in m for m in payload["warnings"]), payload["warnings"])
+        self.assertTrue(any("removed stale signature" in m for m in payload["warnings"]), payload["warnings"])
+
+        # Upstream rc 0 but invalid JSON output: no signature, warning, exit 1.
+        invalid_dir = self.tmp / "invalid-sign"
+        invalid_mod = self.write_mod("invalid-sign-mod", root=self.tmp / "mods")
+        self.pack_mod(invalid_mod, invalid_dir)
+        self.clear_log()
+        with mock.patch.dict(os.environ, self._env(STUB_INDEX_INVALID="1")):
+            code, stdout, stderr = self.run_index(
+                dir=str(invalid_dir), sign_key=str(key)
+            )
+        self.assertEqual(code, 1, stderr)
+        self.assertEqual(stderr, "")
+        payload = json.loads(stdout)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["returncode"], 0)
+        self.assertIsNone(payload["signature"])
+        self.assertFalse((invalid_dir / "index.json.sig").exists())
+        self.assertTrue(any("index signature not written" in m for m in payload["warnings"]), payload["warnings"])
+        self.assertTrue(any("invalid index output" in m for m in payload["errors"]), payload["errors"])
+
+        # Upstream rc 2: fatal 2, no signature; an existing signature (with
+        # --force) is discarded so it cannot be paired with a possibly-changed index.
+        self.clear_log()
+        (archives / "bad-one.rmod").unlink()
+        with mock.patch.dict(os.environ, self._env()):
+            code, stdout, stderr = self.run_index(
+                dir=str(archives), sign_key=str(key), force=True
+            )
+        self.assertEqual(code, 0, stderr)
+        self.assertTrue(sig_path.is_file())
+        self.clear_log()
+        with mock.patch.dict(os.environ, self._env(STUB_INDEX_RC="2")):
+            code, stdout, stderr = self.run_index(
+                dir=str(archives), sign_key=str(key), force=True
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("index failed (exit 2)", stderr)
+        payload = json.loads(stdout)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["returncode"], 2)
+        self.assertIsNone(payload["signature"])
+        self.assertFalse(sig_path.exists())
+        self.assertTrue(any("index signature not written" in m for m in payload["warnings"]), payload["warnings"])
+        self.assertTrue(any("removed stale signature" in m for m in payload["warnings"]), payload["warnings"])
+
+    def test_index_sign_fatal_setup_errors(self) -> None:
+        archives = self.tmp / "fatal-sign"
+        mod = self.write_mod("fatal-sign-mod", root=self.tmp / "mods")
+        self.pack_mod(mod, archives)
+        key, _pub = self.keygen()
+        self.clear_log()
+
+        # Missing signing key file: fatal 2, structured JSON with signature null,
+        # no upstream call and no output written.
+        missing = self.tmp / "missing-sign.key"
+        code, stdout, stderr = self.run_index(dir=str(archives), sign_key=str(missing))
+        self.assertEqual(code, 2)
+        self.assertIn("signing key not found", stderr)
+        payload = json.loads(stdout)
+        self.assertEqual(list(payload), INDEX_KEYS)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["returncode"], 2)
+        self.assertIsNone(payload["signature"])
+        self.assertEqual(payload["errors"], [f"signing key not found: {missing.resolve()}"])
+        self.assertFalse((archives / "index.json").exists())
+        self.assertFalse((archives / "index.json.sig").exists())
+        self.assertEqual(self.log_entries(), [])
+
+        # Human fatal: stderr only, stdout empty.
+        code, stdout, stderr = self.run_index(
+            dir=str(archives), sign_key=str(missing), json=False
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(stdout, "")
+        self.assertIn("signing key not found", stderr)
+
+        # Empty --sign-key path.
+        code, stdout, stderr = self.run_index(dir=str(archives), sign_key="")
+        self.assertEqual(code, 2)
+        self.assertIn("--sign-key must name a path", stderr)
+        self.assertIsNone(json.loads(stdout)["signature"])
+        self.assertEqual(self.log_entries(), [])
+
+        # --sig-out requires --sign-key; empty --sig-out must name a file.
+        code, stdout, stderr = self.run_index(dir=str(archives), sig_out=str(self.tmp / "x.sig"))
+        self.assertEqual(code, 2)
+        self.assertIn("--sig-out requires --sign-key", stderr)
+        self.assertIsNone(json.loads(stdout)["signature"])
+        code, stdout, stderr = self.run_index(dir=str(archives), sign_key=str(key), sig_out="")
+        self.assertEqual(code, 2)
+        self.assertIn("--sig-out must name a file", stderr)
+        self.assertEqual(self.log_entries(), [])
+
+        if HAS_CRYPTO:
+            # --sig-out equal to --out is refused.
+            same = archives / "same.json"
+            code, stdout, stderr = self.run_index(
+                dir=str(archives), out=str(same), sign_key=str(key), sig_out=str(same)
+            )
+            self.assertEqual(code, 2)
+            self.assertIn("--sig-out must differ from --out", stderr)
+            self.assertFalse(same.exists())
+            self.assertEqual(self.log_entries(), [])
+
+            # --sig-out pointing at a directory is fatal before upstream.
+            sig_dir = self.tmp / "sig-is-dir"
+            sig_dir.mkdir()
+            code, stdout, stderr = self.run_index(
+                dir=str(archives), sign_key=str(key), sig_out=str(sig_dir)
+            )
+            self.assertEqual(code, 2)
+            self.assertIn("--sig-out is a directory", stderr)
+            self.assertFalse((archives / "index.json").exists())
+            self.assertEqual(self.log_entries(), [])
+
+        # --sign-key stays independent from archive verification options, but
+        # --key/--pub are still mutually exclusive.
+        keyfile = self.tmp / "hmac.key"
+        keyfile.write_text("FAKE-HMAC-KEY:0123456789abcdef", encoding="utf-8")
+        code, stdout, stderr = self.run_index(
+            dir=str(archives), sign_key=str(key), key=str(keyfile), pub=str(self.tmp / "x.pub")
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("mutually exclusive", stderr)
+        self.assertIsNone(json.loads(stdout)["signature"])
+        self.assertEqual(self.log_entries(), [])
+
+        # Missing cryptography (index signing): fatal 2 with the pip hint.
+        with mock.patch.object(
+            distribution,
+            "_load_ed25519",
+            side_effect=distribution.CryptoUnavailable(
+                "Ed25519 index signatures need the Python 'cryptography' package: "
+                "python -m pip install cryptography"
+            ),
+        ):
+            code, stdout, stderr = self.run_index(dir=str(archives), sign_key=str(key))
+        self.assertEqual(code, 2)
+        self.assertIn("python -m pip install cryptography", stderr)
+        payload = json.loads(stdout)
+        self.assertFalse(payload["ok"])
+        self.assertIsNone(payload["signature"])
+        self.assertTrue(
+            any("python -m pip install cryptography" in message for message in payload["errors"]),
+            payload["errors"],
+        )
+        self.assertFalse((archives / "index.json").exists())
+        self.assertEqual(self.log_entries(), [])
+
+    @unittest.skipUnless(HAS_CRYPTO, "cryptography is required for Ed25519 key parsing")
+    def test_index_sign_invalid_key_is_fatal(self) -> None:
+        archives = self.tmp / "bad-key-sign"
+        mod = self.write_mod("bad-key-mod", root=self.tmp / "mods")
+        self.pack_mod(mod, archives)
+        key, pub = self.keygen()
+        self.clear_log()
+
+        bad = self.tmp / "bad.key"
+        bad.write_text("this is not a private key\n", encoding="utf-8")
+        for label, key_path in (("garbage", bad), ("public-key", pub)):
+            with self.subTest(key=label):
+                code, stdout, stderr = self.run_index(
+                    dir=str(archives), sign_key=str(key_path)
+                )
+                self.assertEqual(code, 2)
+                self.assertIn("invalid signing key", stderr)
+                payload = json.loads(stdout)
+                self.assertFalse(payload["ok"])
+                self.assertIsNone(payload["signature"])
+                self.assertTrue(any("invalid signing key" in m for m in payload["errors"]), payload["errors"])
+                self.assertFalse((archives / "index.json").exists())
+                self.assertFalse((archives / "index.json.sig").exists())
+                self.assertEqual(self.log_entries(), [])
+
+    def test_index_force_without_sign_key_removes_stale_signature_and_warns(self) -> None:
+        archives = self.tmp / "stale-unsigned"
+        mod = self.write_mod("stale-unsigned-mod", root=self.tmp / "mods")
+        self.pack_mod(mod, archives)
+        index_path = archives / "index.json"
+        sig_path = archives / "index.json.sig"
+        index_path.write_text("old index sentinel", encoding="utf-8")
+        sig_path.write_text("old signature sentinel\n", encoding="ascii")
+        self.clear_log()
+
+        # --force without --sign-key rewrites the unsigned index and removes the
+        # stale sibling signature (reported as a warning; signature stays null).
+        with mock.patch.dict(os.environ, self._env()):
+            code, stdout, stderr = self.run_index(
+                dir=str(archives), force=True
+            )
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(stderr, "")
+        payload = json.loads(stdout)
+        self.assertTrue(payload["ok"])
+        self.assertIsNone(payload["signature"])
+        self.assertFalse(sig_path.exists())
+        self.assertTrue(index_path.is_file())
+        self.assertNotEqual(index_path.read_text(encoding="utf-8"), "old index sentinel")
+        self.assertTrue(
+            any("removed stale signature" in message and str(sig_path.resolve()) in message
+                for message in payload["warnings"]),
+            payload["warnings"],
+        )
+        self.assertFalse(any("index signature not written" in message for message in payload["warnings"]))
+        human = distribution.format_index_text(payload)
+        self.assertIn("signature: none", human)
+        self.assertIn("removed stale signature", human)
+        self.assertEqual(len(self.log_entries()), 1)
+
+        # Custom --out uses its own sibling <out>.sig for stale removal.
+        custom_out = self.tmp / "custom-stale" / "my-index.json"
+        custom_sig = Path(str(custom_out) + ".sig")
+        custom_sig.parent.mkdir(parents=True, exist_ok=True)
+        custom_out.write_text("old custom index", encoding="utf-8")
+        custom_sig.write_text("old custom sig\n", encoding="ascii")
+        with mock.patch.dict(os.environ, self._env()):
+            code, stdout, stderr = self.run_index(
+                dir=str(archives), out=str(custom_out), force=True
+            )
+        self.assertEqual(code, 0, stderr)
+        payload = json.loads(stdout)
+        self.assertIsNone(payload["signature"])
+        self.assertFalse(custom_sig.exists())
+        self.assertTrue(
+            any("removed stale signature" in message and str(custom_sig.resolve()) in message
+                for message in payload["warnings"]),
+            payload["warnings"],
+        )
+
+        # Without --force, an orphan stale signature next to a brand-new index
+        # is left alone (refused only when signing would overwrite it) but a
+        # warning tells the user the new index is unsigned.
+        orphan = self.tmp / "orphan-sig"
+        orphan_mod = self.write_mod("orphan-mod", root=self.tmp / "mods")
+        self.pack_mod(orphan_mod, orphan)
+        orphan_sig = orphan / "index.json.sig"
+        orphan_sig.write_text("orphan-sentinel\n", encoding="ascii")
+        with mock.patch.dict(os.environ, self._env()):
+            code, stdout, stderr = self.run_index(dir=str(orphan))
+        self.assertEqual(code, 0, stderr)
+        payload = json.loads(stdout)
+        self.assertIsNone(payload["signature"])
+        self.assertTrue(orphan_sig.is_file(), "stale signature must not be deleted without --force")
+        self.assertTrue(
+            any("stale signature file exists" in message for message in payload["warnings"]),
+            payload["warnings"],
+        )
+
+    # ------------------------------------------------------------------ install --index-sig
+
+    @unittest.skipUnless(HAS_CRYPTO, "cryptography is required for Ed25519 index signing")
+    def test_install_index_sig_verifies_before_install(self) -> None:
+        key, pub = self.keygen()
+        mod = self.write_mod("hello-f1", root=self.tmp / "mods")
+        archives = self.tmp / "signed-install"
+        self.pack_mod(mod, archives, key=key)
+        with mock.patch.dict(os.environ, self._env()):
+            code, stdout, stderr = self.run_index(
+                dir=str(archives), sign_key=str(key), pub=str(pub)
+            )
+        self.assertEqual(code, 0, stderr)
+        index = archives / "index.json"
+        sig = archives / "index.json.sig"
+        _verify_index_signature_independent(self, index, sig, pub)
+        dest = self.tmp / "runtime_mods"
+        self.clear_log()
+
+        # --dry-run with --index-sig + --pub: signature verified, archive
+        # verified, nothing written.
+        with mock.patch.dict(os.environ, self._env()):
+            code, stdout, stderr = self.run_install(
+                index,
+                "hello-f1",
+                dest=str(dest),
+                pub=str(pub),
+                index_sig=str(sig),
+                dry_run=True,
+            )
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(stderr, "")
+        payload = json.loads(stdout)
+        self.assertEqual(list(payload), INSTALL_KEYS)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(
+            payload["index_signature"],
+            {"path": str(sig.resolve()), "alg": "ed25519", "verified": True},
+        )
+        self.assertTrue(payload["archive"]["signed"])
+        self.assertEqual(payload["archive"]["signature"], "ed25519")
+        self.assertTrue(payload["archive"]["verified"])
+        self.assertFalse(payload["installed"])
+        self.assertFalse(payload["already_exists"])
+        self.assertIsNone(payload["check"])
+        self.assertEqual(payload["errors"], [])
+        self.assertEqual(payload["warnings"], [])
+        self.assertFalse(dest.exists())
+        self.assertEqual(
+            self.log_entries(),
+            [["verify", str((archives / "hello-f1-1.0.0.rmod").resolve()), "--ed25519-pub", str(pub.resolve())]],
+        )
+
+        # Human dry-run mentions the verified index signature.
+        with mock.patch.dict(os.environ, self._env()):
+            code, human, stderr = self.run_install(
+                index, "hello-f1", dest=str(dest), pub=str(pub), index_sig=str(sig),
+                dry_run=True, json=False,
+            )
+        self.assertEqual(code, 0, stderr)
+        self.assertIn(f"index signature: {sig.resolve()} (ed25519, verified)", human)
+        self.assertIn("install: OK (dry-run; nothing written)", human)
+        self.assertFalse(dest.exists())
+
+        # Actual install: verified index signature + archive, then installed and checked.
+        self.clear_log()
+        with mock.patch.dict(os.environ, self._env()):
+            code, stdout, stderr = self.run_install(
+                index, "hello-f1", dest=str(dest), pub=str(pub), index_sig=str(sig)
+            )
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(stderr, "")
+        payload = json.loads(stdout)
+        self.assertEqual(list(payload), INSTALL_KEYS)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(
+            payload["index_signature"],
+            {"path": str(sig.resolve()), "alg": "ed25519", "verified": True},
+        )
+        self.assertTrue(payload["installed"])
+        self.assertTrue(payload["verified"])
+        self.assertTrue(payload["check"]["ok"])
+        self.assertEqual(payload["errors"], [])
+        self.assertEqual(payload["warnings"], [])
+        self.assertTrue((dest / "hello-f1" / "mod.ini").is_file())
+        self.assertEqual(self.snapshot(dest / "hello-f1"), self.snapshot(mod))
+        self.assertEqual(
+            self.log_entries()[0],
+            [
+                "install",
+                str(index.resolve()),
+                "hello-f1",
+                "--dest",
+                str(dest.resolve()),
+                "--ed25519-pub",
+                str(pub.resolve()),
+            ],
+        )
+
+        # Without --index-sig the old behavior is unchanged: index_signature null.
+        self.clear_log()
+        with mock.patch.dict(os.environ, self._env()):
+            code, stdout, stderr = self.run_install(
+                index, "hello-f1", dest=str(dest), pub=str(pub), force=True
+            )
+        self.assertEqual(code, 0, stderr)
+        self.assertIsNone(json.loads(stdout)["index_signature"])
+
+    @unittest.skipUnless(HAS_CRYPTO, "cryptography is required for Ed25519 index signing")
+    def test_install_index_sig_failures_are_exit1_before_any_call_or_write(self) -> None:
+        key, pub = self.keygen()
+        _other_key, wrong_pub = self.keygen("keys-b")
+        mod = self.write_mod("hello-f1", root=self.tmp / "mods")
+        archives = self.tmp / "tamper-dist"
+        self.pack_mod(mod, archives, key=key)
+        with mock.patch.dict(os.environ, self._env()):
+            code, stdout, stderr = self.run_index(
+                dir=str(archives), sign_key=str(key), pub=str(pub)
+            )
+        self.assertEqual(code, 0, stderr)
+        index = archives / "index.json"
+        sig = archives / "index.json.sig"
+        dest = self.tmp / "runtime_mods"
+        self.clear_log()
+
+        def expect_exit1(
+            *,
+            index_path: Path = index,
+            sig_path: Path | str = sig,
+            pub_path: Path | str = pub,
+            needle: str,
+        ) -> dict[str, object]:
+            self.clear_log()
+            before = index_path.read_bytes() if index_path.is_file() else None
+            with mock.patch.dict(os.environ, self._env()):
+                code, stdout, stderr = self.run_install(
+                    index_path,
+                    "hello-f1",
+                    dest=str(dest),
+                    pub=str(pub_path),
+                    index_sig=str(sig_path),
+                )
+            self.assertEqual(code, 1, (needle, stderr))
+            self.assertEqual(stderr, "")
+            payload = json.loads(stdout)
+            self.assertEqual(list(payload), INSTALL_KEYS)
+            self.assertFalse(payload["ok"])
+            self.assertIsNone(payload["index_signature"])
+            self.assertIsNone(payload["archive"])
+            self.assertFalse(payload["installed"])
+            self.assertFalse(payload["verified"])
+            self.assertIsNone(payload["check"])
+            self.assertTrue(any(needle in message for message in payload["errors"]), (needle, payload["errors"]))
+            self.assertFalse(dest.exists(), "verification failure must never write/install")
+            self.assertEqual(self.log_entries(), [], "verification failure must never invoke upstream")
+            if before is not None:
+                self.assertEqual(index_path.read_bytes(), before)
+            return payload
+
+        # Missing signature file.
+        missing_sig = self.tmp / "missing.sig"
+        payload = expect_exit1(sig_path=missing_sig, needle="index signature not found")
+        self.assertEqual(payload["errors"], [f"index signature not found: {missing_sig.resolve()}"])
+
+        # Malformed signature files: wrong algorithm, missing prefix, bad base64,
+        # wrong raw length, non-ASCII, multiple lines.
+        malformed_dir = self.tmp / "malformed-sigs"
+        malformed_dir.mkdir()
+        good_raw = base64.b64decode(sig.read_text(encoding="ascii")[len("ed25519:") : -1])
+        malformed = {
+            "wrong-alg": b"hmac-sha256:" + b"00" * 32 + b"\n",
+            "no-prefix": b"deadbeef\n",
+            "bad-base64": b"ed25519:not-base64!!\n",
+            "short-sig": b"ed25519:" + base64.b64encode(good_raw[:32]) + b"\n",
+            "non-ascii": b"\xff\xfe\n",
+            "two-lines": b"ed25519:" + base64.b64encode(good_raw) + b"\nextra\n",
+            "empty": b"",
+        }
+        for name, data in malformed.items():
+            with self.subTest(sig=name):
+                bad_sig = malformed_dir / f"{name}.sig"
+                bad_sig.write_bytes(data)
+                payload = expect_exit1(sig_path=bad_sig, needle="index signature")
+                self.assertIn("index signature", payload["errors"][0])
+
+        # Wrong public key for an otherwise valid signature: mismatch.
+        payload = expect_exit1(pub_path=wrong_pub, needle="ed25519 signature mismatch")
+        self.assertIn("index signature mismatch", payload["errors"][0])
+
+        # Bad public key content (file exists, not a PEM Ed25519 public key).
+        bad_pub = self.tmp / "bad.pub"
+        bad_pub.write_text("this is not a public key\n", encoding="utf-8")
+        expect_exit1(pub_path=bad_pub, needle="invalid public key")
+
+        # Tampered index byte (append a space): exact-byte signature check fails
+        # even though the JSON document would still be parseable.
+        tampered = archives / "tampered.json"
+        tampered.write_bytes(index.read_bytes() + b" ")
+        expect_exit1(index_path=tampered, needle="ed25519 signature mismatch")
+
+        # Verification happens BEFORE index parsing: an invalid-JSON index with
+        # the real signature yields exit 1 signature mismatch, not the fatal-2
+        # "invalid index" parse error.
+        not_json = archives / "not-json.json"
+        not_json.write_bytes(b"this is not json")
+        payload = expect_exit1(index_path=not_json, needle="ed25519 signature mismatch")
+        self.assertFalse(any("invalid index" in message for message in payload["errors"]), payload["errors"])
+
+    def test_install_index_sig_requires_pub_and_crypto(self) -> None:
+        key, pub = self.keygen()
+        archives = self.tmp / "option-dist"
+        mod = self.write_mod("option-mod", root=self.tmp / "mods")
+        self.pack_mod(mod, archives)
+        with mock.patch.dict(os.environ, self._env()):
+            code, stdout, stderr = self.run_index(dir=str(archives))
+        self.assertEqual(code, 0, stderr)
+        index = archives / "index.json"
+        sig = self.tmp / "dummy.sig"
+        sig.write_text("ed25519:AAAA\n", encoding="ascii")
+        dest = self.tmp / "runtime_mods"
+        hmac_key = self.tmp / "hmac.key"
+        hmac_key.write_text("FAKE-HMAC-KEY:0123456789abcdef", encoding="utf-8")
+        self.clear_log()
+
+        # --index-sig without --pub is fatal 2 (before any upstream call/write).
+        code, stdout, stderr = self.run_install(
+            index, "option-mod", dest=str(dest), index_sig=str(sig)
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("--index-sig", stderr)
+        self.assertIn("--pub", stderr)
+        payload = json.loads(stdout)
+        self.assertEqual(list(payload), INSTALL_KEYS)
+        self.assertFalse(payload["ok"])
+        self.assertIsNone(payload["index_signature"])
+        self.assertTrue(any("--index-sig requires --pub" in m for m in payload["errors"]), payload["errors"])
+        self.assertFalse(dest.exists())
+        self.assertEqual(self.log_entries(), [])
+
+        # Human fatal: stderr only.
+        code, stdout, stderr = self.run_install(
+            index, "option-mod", dest=str(dest), index_sig=str(sig), json=False
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(stdout, "")
+        self.assertIn("--index-sig requires --pub", stderr)
+
+        # --key (HMAC) does not satisfy --index-sig's --pub requirement.
+        code, stdout, stderr = self.run_install(
+            index, "option-mod", dest=str(dest), key=str(hmac_key), index_sig=str(sig)
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("--index-sig requires --pub", stderr)
+        self.assertIsNone(json.loads(stdout)["index_signature"])
+        self.assertEqual(self.log_entries(), [])
+
+        # Missing --pub file remains a fatal setup error.
+        code, stdout, stderr = self.run_install(
+            index, "option-mod", dest=str(dest), pub=str(self.tmp / "missing.pub"),
+            index_sig=str(sig),
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("public key not found", stderr)
+        self.assertEqual(self.log_entries(), [])
+
+        # Empty --index-sig path.
+        code, stdout, stderr = self.run_install(
+            index, "option-mod", dest=str(dest), pub=str(pub), index_sig=""
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("--index-sig must name a path", stderr)
+        self.assertEqual(self.log_entries(), [])
+
+        # Missing cryptography: fatal 2 with the pip hint, structured JSON,
+        # index_signature null, no upstream call and nothing written.
+        pub_file = self.tmp / "dummy.pub"
+        pub_file.write_text("not parsed because crypto is unavailable\n", encoding="utf-8")
+        with mock.patch.object(
+            distribution,
+            "_load_ed25519",
+            side_effect=distribution.CryptoUnavailable(
+                "Ed25519 index signatures need the Python 'cryptography' package: "
+                "python -m pip install cryptography"
+            ),
+        ):
+            code, stdout, stderr = self.run_install(
+                index, "option-mod", dest=str(dest), pub=str(pub_file), index_sig=str(sig)
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("python -m pip install cryptography", stderr)
+        payload = json.loads(stdout)
+        self.assertFalse(payload["ok"])
+        self.assertIsNone(payload["index_signature"])
+        self.assertTrue(any("python -m pip install cryptography" in m for m in payload["errors"]), payload["errors"])
+        self.assertFalse(dest.exists())
+        self.assertEqual(self.log_entries(), [])
 
 
 if __name__ == "__main__":

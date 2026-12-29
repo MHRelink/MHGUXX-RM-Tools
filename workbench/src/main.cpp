@@ -151,6 +151,34 @@ struct AppState {
     std::string release_error;
     std::string release_mod;
     int release_exit_code = -1;
+    // Release-tab distribution (index / install from index) and Author CI.
+    // Checkboxes and text fields persist across mod switches; transient results
+    // are cleared by reset_release() on a mod switch/reload/save.
+    bool release_index_force = false;
+    bool release_index_ran = false;
+    bool release_index_ok = false;
+    std::string release_index_dir;
+    std::string release_index_path;
+    std::string release_index_output;
+    std::string release_index_log;
+    bool release_install_force = false;
+    bool release_install_ran = false;
+    bool release_install_ok = false;
+    bool release_install_dry_run = true;
+    std::string release_install_index;
+    std::string release_install_target;
+    std::string release_install_output;
+    std::string release_install_log;
+    std::string release_ci_repo;
+    std::string release_ci_ref = "master";
+    bool release_ci_force = false;
+    bool release_ci_ran = false;
+    bool release_ci_written = false;
+    std::string release_ci_path;
+    std::string release_ci_workflow;
+    std::string release_ci_output;
+    std::string release_ci_log;
+    std::string release_ci_error;
     std::map<std::string, json> explain_topic_cache;
     std::string diag_mod;
     std::string relink_exe;
@@ -236,7 +264,7 @@ void reset_diagnostics(AppState& state);
 void reset_release(AppState& state);
 std::string release_summary(const AppState& state);  // defined with the Release tab UI
 
-enum class DialogTarget { Relink = 0, Workspace = 1, Ports = 2, Executable = 3, GameDir = 4, Editor = 5, PackKey = 6, PackPub = 7, BuilderDest, BatchSpec };
+enum class DialogTarget { Relink = 0, Workspace = 1, Ports = 2, Executable = 3, GameDir = 4, Editor = 5, PackKey = 6, PackPub = 7, BuilderDest, BatchSpec, CiRepo };
 SDL_Window* g_window = nullptr;
 
 // SDL may deliver native file selections from a worker thread. Apply them
@@ -269,6 +297,7 @@ void apply_selection(AppState& state, DialogTarget target, const std::string& ch
     else if (target == DialogTarget::Editor) state.editor = chosen;
     else if (target == DialogTarget::PackKey) state.pack_key = chosen;
     else if (target == DialogTarget::PackPub) state.pack_pub = chosen;
+    else if (target == DialogTarget::CiRepo) state.release_ci_repo = chosen;
     state.status = "path selected";
 }
 
@@ -280,6 +309,7 @@ void pick_folder(AppState& state, DialogTarget target) {
     else if (target == DialogTarget::Ports) initial = state.bridge.ports;
     else if (target == DialogTarget::GameDir) initial = state.game_dir;
     else if (target == DialogTarget::BuilderDest) initial = state.builder_dest;
+    else if (target == DialogTarget::CiRepo) initial = state.release_ci_repo;
     SDL_ShowOpenFolderDialog(folder_dialog_cb, reinterpret_cast<void*>(static_cast<intptr_t>(target)), g_window,
                              initial.empty() ? nullptr : initial.c_str(), false);
 }
@@ -838,6 +868,20 @@ bool json_bool(const json& object, const char* key, bool fallback) {
     return value.is_boolean() ? value.get<bool>() : fallback;
 }
 
+// Read a JSON member without asserting on a missing key (reports from an older
+// or partial CLI must never crash the UI).  Missing keys fall back to an empty
+// object; callers check is_object()/is_array() before reading contents.
+const json& json_field(const json& object, const char* key) {
+    static const json empty = json::object();
+    if (!object.is_object() || !object.contains(key)) return empty;
+    return object[key];
+}
+
+size_t json_array_size(const json& object, const char* key) {
+    const json& value = json_field(object, key);
+    return value.is_array() ? value.size() : 0;
+}
+
 // run_rmtool_json() reports invalid JSON as "invalid JSON from ...: <exception>
 // --- output --- <merged stdout/stderr>"; for the UI show the CLI's own friendly
 // error line (e.g. "rmtool: error: argument COMMAND: invalid choice: 'deps'")
@@ -936,6 +980,30 @@ bool is_known_ports_action(const std::string& token) {
         if (token == name) return true;
     }
     return false;
+}
+
+// Turn a form-generated ports command into its preflight variant by inserting
+// `--dry-run` right after the action token: `build --dry-run ...`,
+// `menu --dry-run ...`, `map-port --dry-run ...`.  rmtool ports consumes
+// --dry-run anywhere after the action and validates without running the
+// Monster-Ports script or creating output.  The rest of the command text (and
+// its quoting) is kept verbatim.  Returns an empty string for an empty command,
+// unbalanced quotes, or anything other than build/menu/map-port; returns the
+// command unchanged when it already contains a --dry-run token.
+std::string ports_validate_command(const std::string& command_line) {
+    const std::string line = trim_copy(command_line);
+    if (line.empty()) return {};
+    std::vector<std::string> tokens;
+    if (!split_command_line(line, tokens) || tokens.empty()) return {};
+    const std::string& action = tokens[0];
+    if (action != "build" && action != "menu" && action != "map-port") return {};
+    if (std::find(tokens.begin(), tokens.end(), "--dry-run") != tokens.end()) return line;
+    // The form builders always emit the action as a bare first token.
+    if (line.rfind(action, 0) != 0) return {};
+    size_t pos = action.size();
+    if (pos < line.size() && line[pos] != ' ' && line[pos] != '\t') return {};
+    if (pos >= line.size()) return line + " --dry-run";
+    return line.substr(0, pos) + " --dry-run" + line.substr(pos);
 }
 
 // Join required-field labels for a compact validation status ("SDK/CC/NDK").
@@ -1239,6 +1307,22 @@ void reset_release(AppState& state) {
     state.release_error.clear();
     state.release_mod.clear();
     state.release_exit_code = -1;
+    // Distribution/CI results are tied to the current pack_out/mod/game root;
+    // drop them on a mod switch, reload or save.  Editable fields (force
+    // checkboxes, index override, CI repo/ref) and the "last preview" CI YAML
+    // stay so the user does not lose typed input.
+    state.release_index_ran = false;
+    state.release_index_ok = false;
+    state.release_index_dir.clear();
+    state.release_index_path.clear();
+    state.release_index_output.clear();
+    state.release_index_log.clear();
+    state.release_install_ran = false;
+    state.release_install_ok = false;
+    state.release_install_dry_run = true;
+    state.release_install_target.clear();
+    state.release_install_output.clear();
+    state.release_install_log.clear();
 }
 
 json fetch_explain_topic(AppState& state, const std::string& id) {
@@ -1552,6 +1636,436 @@ bool run_release_review(AppState& state) {
     return true;
 }
 
+// --------------------------------------------------------------------------- M4 distribution / author CI
+//
+// The Release tab's Index, Install-from-index and Author-CI sections delegate
+// to `rmtool index`, `rmtool install` and `rmtool ci init` (all `--json`).
+// Every action is an explicit button click; nothing here runs on tab entry.
+// Command construction and path derivation are pure helpers so `--self-test`
+// can assert them without writing an index, installing a mod or writing a
+// workflow.
+
+std::string current_cwd() {
+    std::error_code ec;
+    const fs::path cwd = fs::current_path(ec);
+    return ec ? std::string(".") : cwd.u8string();
+}
+
+// Absolute directory containing the Pack output archives: the parent of
+// pack_out resolved against `cwd`.  With no pack_out, default to <cwd>/rmtool-out
+// (load_manifest() pre-fills rmtool-out/<mod dir>.rmod for the selected mod).
+// `cwd` is explicit so the helper is pure and testable.
+std::string resolve_pack_output_dir(const std::string& pack_out, const std::string& cwd) {
+    const fs::path base = fs::u8path(cwd);
+    const std::string raw = trim_copy(pack_out);
+    if (raw.empty()) return (base / "rmtool-out").lexically_normal().u8string();
+    fs::path out = fs::u8path(raw);
+    if (out.is_relative()) out = base / out;
+    out = out.lexically_normal();
+    const fs::path parent = out.parent_path();
+    return (parent.empty() ? base : parent).lexically_normal().u8string();
+}
+
+std::string pack_output_dir(const AppState& state) {
+    return resolve_pack_output_dir(state.pack_out, current_cwd());
+}
+
+std::string derived_index_path(const std::string& out_dir) {
+    return (fs::u8path(out_dir) / "index.json").lexically_normal().u8string();
+}
+
+// Install index path: the editable field when non-empty (relative paths resolve
+// against cwd), otherwise <pack output dir>/index.json.
+std::string resolve_install_index(const std::string& index_field, const std::string& out_dir, const std::string& cwd) {
+    const std::string raw = trim_copy(index_field);
+    if (raw.empty()) return derived_index_path(out_dir);
+    fs::path p = fs::u8path(raw);
+    if (p.is_relative()) p = fs::u8path(cwd) / p;
+    return p.lexically_normal().u8string();
+}
+
+// Destination mods directory for install-from-index: <game_root>/runtime_mods
+// (empty until the Run tab's Game root is set).
+std::string install_dest_dir(const std::string& game_dir, const std::string& cwd) {
+    const std::string raw = trim_copy(game_dir);
+    if (raw.empty()) return {};
+    fs::path game = fs::u8path(raw);
+    if (game.is_relative()) game = fs::u8path(cwd) / game;
+    return (game / "runtime_mods").lexically_normal().u8string();
+}
+
+// rmtool install writes <dest>/<mod id>; show that exact target before running.
+std::string install_target_dir(const std::string& dest_dir, const std::string& mod_id) {
+    if (dest_dir.empty() || mod_id.empty()) return {};
+    return (fs::u8path(dest_dir) / mod_id).lexically_normal().u8string();
+}
+
+// Parse the mod id from mod.ini: prefer `id =` inside the `[mod]` section, then
+// a bare top-level `id =`, then `fallback` (the mod directory name).
+std::string manifest_mod_id(const std::string& text, const std::string& fallback) {
+    std::string section;
+    std::string loose_id;
+    std::istringstream in(text);
+    std::string line;
+    while (std::getline(in, line)) {
+        const auto hash = line.find('#');
+        if (hash != std::string::npos) line.erase(hash);
+        line = trim_copy(line);
+        if (line.empty()) continue;
+        if (line.front() == '[' && line.back() == ']') {
+            section = lower(trim_copy(line.substr(1, line.size() - 2)));
+            continue;
+        }
+        const auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string key = lower(trim_copy(line.substr(0, eq)));
+        const std::string value = trim_copy(line.substr(eq + 1));
+        if (key != "id" || value.empty()) continue;
+        if (section == "mod") return value;
+        if (section.empty() && loose_id.empty()) loose_id = value;
+    }
+    return loose_id.empty() ? fallback : loose_id;
+}
+
+// Current mod id for install-from-index: the release report's mod.id when it
+// belongs to the selected mod, otherwise mod.ini (fallback: directory name).
+std::string current_mod_id(const AppState& state) {
+    if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) return {};
+    const fs::path dir = fs::u8path(state.mods[state.selected]);
+    const std::string fallback = dir.filename().u8string();
+    if (state.release_result.is_object() && state.release_mod == state.mods[state.selected]) {
+        const std::string id = json_string(json_field(state.release_result, "mod"), "id");
+        if (!id.empty()) return id;
+    }
+    std::string text = state.manifest_text;
+    if (text.empty()) text = read_text_file(dir / "mod.ini");
+    return manifest_mod_id(text, fallback);
+}
+
+// Join argv for log/command-preview lines.  Execution passes argv directly
+// (never through a shell); quoting here only needs to round-trip through
+// split_command_line so users can copy a logged command safely.
+std::string format_command_line(const std::vector<std::string>& args) {
+    std::string out;
+    for (const std::string& arg : args) {
+        if (!out.empty()) out += " ";
+        out += quote_port_arg(arg);
+    }
+    return out;
+}
+
+// Parse the JSON payload out of merged CLI output.  `index` / `install` /
+// `ci init` fatal errors (exit 2) print `rmtool: error: ...` to stderr *and* a
+// structured JSON report to stdout; the bridge merges both streams, so output
+// can be pure JSON, "error line + JSON", or "JSON + error line".  Parse the
+// whole text first, then fall back to the first balanced {...} block (string
+// and escape aware).  Returns false when no JSON object is present.
+bool parse_cli_json(const std::string& output, json& out) {
+    out = json();
+    const std::string text = trim_copy(output);
+    if (text.empty()) return false;
+    auto try_parse = [&](const std::string& candidate) {
+        try {
+            const json value = json::parse(candidate);
+            if (value.is_object()) {
+                out = value;
+                return true;
+            }
+        } catch (const std::exception&) {
+        }
+        return false;
+    };
+    if (try_parse(text)) return true;
+    for (size_t start = text.find('{'); start != std::string::npos; start = text.find('{', start + 1)) {
+        int depth = 0;
+        bool in_string = false;
+        bool escaped = false;
+        for (size_t i = start; i < text.size(); ++i) {
+            const char c = text[i];
+            if (in_string) {
+                if (escaped) escaped = false;
+                else if (c == '\\') escaped = true;
+                else if (c == '"') in_string = false;
+            } else if (c == '"') {
+                in_string = true;
+            } else if (c == '{') {
+                ++depth;
+            } else if (c == '}') {
+                --depth;
+                if (depth == 0) {
+                    if (try_parse(text.substr(start, i - start + 1))) return true;
+                    break;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// Best human error from a parsed --json payload, falling back to the CLI's
+// "rmtool: error: ..." line and then to the caller's fallback text.
+std::string cli_json_error(const json& payload, const std::string& output, const std::string& fallback) {
+    if (payload.is_object()) {
+        const std::string error = json_string(payload, "error");
+        if (!error.empty()) return error;
+        if (payload.contains("errors") && payload["errors"].is_array()) {
+            for (const auto& item : payload["errors"]) {
+                if (item.is_string() && !item.get<std::string>().empty()) return item.get<std::string>();
+            }
+        }
+    }
+    const std::string summary = cli_error_summary(output);
+    return summary.empty() ? fallback : summary;
+}
+
+// `rmtool index <out dir> --relink <relink> [--pub PUB] [--force] --json`
+std::vector<std::string> build_index_args(const std::string& out_dir, const std::string& relink, const std::string& pub, bool force) {
+    std::vector<std::string> args = {"index", out_dir};
+    if (!relink.empty()) {
+        args.push_back("--relink");
+        args.push_back(relink);
+    }
+    if (!pub.empty()) {
+        args.push_back("--pub");
+        args.push_back(pub);
+    }
+    if (force) args.push_back("--force");
+    args.push_back("--json");
+    return args;
+}
+
+// `rmtool install <index> <id> --relink <relink> --dest <dest> [--pub PUB]
+//  [--force] [--dry-run] --json`
+std::vector<std::string> build_install_args(const std::string& index_path, const std::string& mod_id, const std::string& relink,
+                                            const std::string& dest_dir, const std::string& pub, bool force, bool dry_run) {
+    std::vector<std::string> args = {"install", index_path, mod_id};
+    if (!relink.empty()) {
+        args.push_back("--relink");
+        args.push_back(relink);
+    }
+    args.push_back("--dest");
+    args.push_back(dest_dir);
+    if (!pub.empty()) {
+        args.push_back("--pub");
+        args.push_back(pub);
+    }
+    if (force) args.push_back("--force");
+    if (dry_run) args.push_back("--dry-run");
+    args.push_back("--json");
+    return args;
+}
+
+// `rmtool ci init <repo> [extra...] --relink-ref <ref> [--force] [--dry-run]
+//  --json`.  `extra` is only used by --self-test to pass `--mod-path`/`--out`
+//  for a non-git fixture; the UI passes an empty extra list and relies on the
+//  CLI's git-root/workflow defaults.
+std::vector<std::string> build_ci_args(const std::string& repo, const std::string& ref, bool force, bool dry_run,
+                                       const std::vector<std::string>& extra = {}) {
+    std::vector<std::string> args = {"ci", "init", repo};
+    for (const std::string& item : extra) args.push_back(item);
+    const std::string clean_ref = trim_copy(ref);
+    if (!clean_ref.empty()) {
+        args.push_back("--relink-ref");
+        args.push_back(clean_ref);
+    }
+    if (force) args.push_back("--force");
+    if (dry_run) args.push_back("--dry-run");
+    args.push_back("--json");
+    return args;
+}
+
+void open_pack_output_folder(AppState& state) {
+    const fs::path dir = fs::u8path(pack_output_dir(state));
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    open_path(state, dir, "pack output folder");
+}
+
+// Build index.json for the current Pack output directory.  Explicit click only;
+// an existing index is refused by the CLI unless the --force checkbox is set.
+bool run_release_index(AppState& state) {
+    state.release_index_ran = true;
+    state.release_index_ok = false;
+    state.release_index_output.clear();
+    state.release_index_log.clear();
+    const std::string out_dir = pack_output_dir(state);
+    state.release_index_dir = out_dir;
+    state.release_index_path = derived_index_path(out_dir);
+    const std::string relink = trim_copy(state.bridge.relink);
+    const std::string pub_raw = trim_copy(state.pack_pub);
+    const std::string pub = pub_raw.empty() ? std::string() : abs_from_cwd(pub_raw).u8string();
+    const std::vector<std::string> args = build_index_args(out_dir, relink, pub, state.release_index_force);
+    std::string output;
+    int code = -1;
+    std::string error;
+    if (!rmwb::run_rmtool(state.bridge, args, output, code, error)) {
+        state.release_index_output = error;
+        state.release_index_log = "index failed to start: " + error;
+        state.status = "index failed";
+        append_log(state, "[index] " + state.release_index_log + "\n[index] command: " + format_command_line(args));
+        return false;
+    }
+    state.release_index_output = output;
+    json payload;
+    if (parse_cli_json(output, payload)) {
+        const std::string out = json_string(payload, "out");
+        if (!out.empty()) state.release_index_path = out;
+        if (json_bool(payload, "ok", false) && code == 0) {
+            const long long count = payload.contains("count") && payload["count"].is_number_integer() ? payload["count"].get<long long>() : 0;
+            const long long skipped = payload.contains("skipped") && payload["skipped"].is_number_integer() ? payload["skipped"].get<long long>() : 0;
+            state.release_index_ok = true;
+            state.release_index_log = "index OK: count=" + std::to_string(count) + ", skipped=" + std::to_string(skipped) +
+                                      ", out=" + state.release_index_path;
+        } else {
+            state.release_index_log = "index failed (rc=" + std::to_string(code) + "): " + cli_json_error(payload, output, "see output");
+        }
+    } else {
+        state.release_index_log = "index failed (rc=" + std::to_string(code) + "): " + cli_json_error(payload, output, "invalid JSON output");
+    }
+    state.status = state.release_index_ok ? "index OK" : "index failed";
+    append_log(state, "[index] " + state.release_index_log + "\n[index] command: " + format_command_line(args) + "\n" + clip_output(output, 1200));
+    return state.release_index_ok;
+}
+
+// Install the current mod id from index.json into <game root>/runtime_mods.
+// `dry_run` verifies only (CLI --dry-run; no writes).  Requires the Run tab's
+// Game root; an existing target is refused by the CLI unless --force is set.
+bool run_release_install(AppState& state, bool dry_run) {
+    state.release_install_ran = true;
+    state.release_install_ok = false;
+    state.release_install_dry_run = dry_run;
+    state.release_install_output.clear();
+    state.release_install_log.clear();
+    state.release_install_target.clear();
+    const std::string mod_id = current_mod_id(state);
+    if (mod_id.empty()) {
+        state.release_install_log = "install failed: select a mod first";
+        state.status = "install failed";
+        append_log(state, "[install] " + state.release_install_log);
+        return false;
+    }
+    const std::string cwd = current_cwd();
+    const std::string index_path = resolve_install_index(state.release_install_index, pack_output_dir(state), cwd);
+    const std::string dest_dir = install_dest_dir(state.game_dir, cwd);
+    if (dest_dir.empty()) {
+        state.release_install_log = "install failed: set the Game root in the Run tab first";
+        state.status = "game dir not set";
+        append_log(state, "[install] " + state.release_install_log + " (Run tab -> Game root / --game-dir; target <game>/runtime_mods/<mod id>)");
+        return false;
+    }
+    state.release_install_target = install_target_dir(dest_dir, mod_id);
+    const std::string relink = trim_copy(state.bridge.relink);
+    const std::string pub_raw = trim_copy(state.pack_pub);
+    const std::string pub = pub_raw.empty() ? std::string() : abs_from_cwd(pub_raw).u8string();
+    const std::vector<std::string> args =
+        build_install_args(index_path, mod_id, relink, dest_dir, pub, state.release_install_force, dry_run);
+    std::string output;
+    int code = -1;
+    std::string error;
+    if (!rmwb::run_rmtool(state.bridge, args, output, code, error)) {
+        state.release_install_output = error;
+        state.release_install_log = std::string("install ") + (dry_run ? "dry-run " : "") + "failed to start: " + error;
+        state.status = "install failed";
+        append_log(state, "[install] " + state.release_install_log + "\n[install] command: " + format_command_line(args));
+        return false;
+    }
+    state.release_install_output = output;
+    const std::string prefix = std::string("install ") + (dry_run ? "dry-run " : "");
+    json payload;
+    if (parse_cli_json(output, payload)) {
+        const std::string target = json_string(payload, "target");
+        if (!target.empty()) state.release_install_target = target;
+        if (json_bool(payload, "ok", false) && code == 0) {
+            const std::string mode = json_string(payload, "mode", dry_run ? "dry-run" : "install");
+            const bool installed = json_bool(payload, "installed", false);
+            const bool verified = json_bool(payload, "verified", false);
+            const bool already = json_bool(payload, "already_exists", false);
+            bool check_ok = true;
+            if (payload.contains("check") && payload["check"].is_object()) check_ok = json_bool(payload["check"], "ok", false);
+            state.release_install_ok = true;
+            state.release_install_log = prefix + "OK: " + mod_id + " -> " + state.release_install_target;
+            state.release_install_log += " [mode=" + mode + ", verified=" + std::string(verified ? "true" : "false");
+            if (!dry_run) {
+                state.release_install_log += ", installed=" + std::string(installed ? "true" : "false") +
+                                             ", check=" + std::string(check_ok ? "OK" : "failed");
+            }
+            if (already) state.release_install_log += ", already_exists=true";
+            state.release_install_log += "]";
+        } else {
+            state.release_install_log = prefix + "failed (rc=" + std::to_string(code) + "): " + cli_json_error(payload, output, "see output");
+        }
+    } else {
+        state.release_install_log = prefix + "failed (rc=" + std::to_string(code) + "): " + cli_json_error(payload, output, "invalid JSON output");
+    }
+    state.status = state.release_install_ok ? (dry_run ? "install dry-run OK" : "install OK") : "install failed";
+    append_log(state, "[install] " + state.release_install_log + "\n[install] command: " + format_command_line(args) + "\n" +
+                           clip_output(output, 1200));
+    return state.release_install_ok;
+}
+
+// Author CI: preview (`--dry-run`) or write `<repo>/.github/workflows/rm-mod.yml`
+// for a mod repository.  A non-empty Repo path is required before running;
+// other errors (not a git repo, invalid relink ref, existing workflow without
+// --force) come from the CLI's JSON payload and are shown in the panel/log.
+bool run_author_ci(AppState& state, bool dry_run) {
+    state.release_ci_ran = true;
+    state.release_ci_written = false;
+    state.release_ci_error.clear();
+    state.release_ci_log.clear();
+    state.release_ci_output.clear();
+    state.release_ci_workflow.clear();
+    state.release_ci_path.clear();
+    const std::string repo = trim_copy(state.release_ci_repo);
+    if (repo.empty()) {
+        state.release_ci_error = "repo path required";
+        state.release_ci_log = "ci failed: enter the mod repository path first (Repo)";
+        state.status = "ci repo required";
+        append_log(state, "[ci] " + state.release_ci_log);
+        return false;
+    }
+    const std::string repo_abs = abs_from_cwd(repo).u8string();
+    const std::string ref = trim_copy(state.release_ci_ref);
+    const std::vector<std::string> args = build_ci_args(repo_abs, ref, dry_run ? false : state.release_ci_force, dry_run);
+    std::string output;
+    int code = -1;
+    std::string error;
+    const std::string prefix = std::string("ci ") + (dry_run ? "preview " : "write ");
+    if (!rmwb::run_rmtool(state.bridge, args, output, code, error)) {
+        state.release_ci_output = error;
+        state.release_ci_error = "failed to start: " + error;
+        state.release_ci_log = prefix + "failed to start: " + error;
+        state.status = "ci failed";
+        append_log(state, "[ci] " + state.release_ci_log + "\n[ci] command: " + format_command_line(args));
+        return false;
+    }
+    state.release_ci_output = output;
+    json payload;
+    if (parse_cli_json(output, payload)) {
+        const std::string workflow = json_string(payload, "workflow");
+        const std::string path = json_string(payload, "path");
+        if (!path.empty()) state.release_ci_path = path;
+        if (json_bool(payload, "ok", false) && code == 0) {
+            state.release_ci_workflow = workflow;
+            state.release_ci_written = json_bool(payload, "written", false);
+            const std::string mod_path = json_string(payload, "mod_path", ".");
+            const std::string used_ref = json_string(payload, "relink_ref", ref.empty() ? "master" : ref);
+            state.release_ci_log = std::string("ci ") + (state.release_ci_written ? "wrote workflow" : "preview OK (dry-run, not written)") + ": " +
+                                  (path.empty() ? std::string("(path unknown)") : path) + " | mod_path=" + mod_path + " | relink_ref=" + used_ref;
+            state.status = state.release_ci_written ? "ci workflow written" : "ci preview OK";
+        } else {
+            state.release_ci_error = cli_json_error(payload, output, "see output");
+            state.release_ci_log = prefix + "failed (rc=" + std::to_string(code) + "): " + state.release_ci_error;
+            state.status = "ci failed";
+        }
+    } else {
+        state.release_ci_error = cli_json_error(payload, output, "invalid JSON output");
+        state.release_ci_log = prefix + "failed (rc=" + std::to_string(code) + "): " + state.release_ci_error;
+        state.status = "ci failed";
+    }
+    append_log(state, "[ci] " + state.release_ci_log + "\n[ci] command: " + format_command_line(args) + "\n" + clip_output(output, 1200));
+    return state.release_ci_error.empty() && !state.release_ci_workflow.empty();
+}
+
 void run_keygen(AppState& state) {
     std::string dir = state.pack_keygen_dir.empty() ? "keys" : state.pack_keygen_dir;
     const fs::path abs_dir = abs_from_cwd(dir);
@@ -1675,6 +2189,25 @@ void run_ports_custom(AppState& state) {
     state.ports_output = output;
     state.status = code == 0 ? "ports command OK" : "ports command failed";
     append_log(state, "[ports cmd] rc=" + std::to_string(code) + "\n" + clip_output(output, 1200));
+}
+
+// Validate button for a Ports form: replace ports_command with the generated
+// command plus `--dry-run` inserted after the action and run it through
+// run_ports_custom (preflight only; no Monster-Ports script run, no output
+// written).  The caller only invokes this after build_*_command() accepted the
+// form fields; a malformed/unsupported command is reported without running.
+void run_ports_form_validate(AppState& state, const char* action) {
+    const std::string validation = ports_validate_command(state.ports_command);
+    if (validation.empty()) {
+        state.status = std::string("ports ") + action + " validation unavailable";
+        append_log(state, std::string("[ports ") + action + "] cannot build a --dry-run validation command from: '" +
+                                      clip_output(state.ports_command, 160) + "'");
+        return;
+    }
+    state.ports_command = validation;
+    state.status = std::string("ports ") + action + " validate (dry-run)";
+    append_log(state, std::string("[ports ") + action + "] validate (dry-run): " + state.ports_command);
+    run_ports_custom(state);
 }
 
 void run_content_builder(AppState& state) {
@@ -2019,6 +2552,18 @@ int self_test(AppState& state) {
             std::fprintf(stderr, "self-test: ports build form command mismatch: %s\n", state.ports_command.c_str());
             return 1;
         }
+        // Validate = generated command with --dry-run inserted after the action;
+        // the token stream must round-trip and --dry-run must be the second token.
+        {
+            const std::string validation = ports_validate_command(state.ports_command);
+            std::vector<std::string> tokens;
+            if (validation != "build --dry-run pink-rathian --root /assets --sdk /relink/runtime --cc x86_64-w64-mingw32-gcc --ndk /ndk --out /out/pink" ||
+                !split_command_line(validation, tokens) || tokens.size() != 13 || tokens[0] != "build" || tokens[1] != "--dry-run" ||
+                tokens[2] != "pink-rathian" || tokens[12] != "/out/pink" || ports_validate_command(validation) != validation) {
+                std::fprintf(stderr, "self-test: ports build validation command mismatch: %s\n", validation.c_str());
+                return 1;
+            }
+        }
         state.ports_build_root = "C:\\assets root";
         state.ports_build_sdk.clear();
         state.ports_build_cc.clear();
@@ -2028,11 +2573,29 @@ int self_test(AppState& state) {
             std::fprintf(stderr, "self-test: ports build form quoting mismatch: %s\n", state.ports_command.c_str());
             return 1;
         }
+        {
+            const std::string validation = ports_validate_command(state.ports_command);
+            std::vector<std::string> tokens;
+            if (validation != "build --dry-run pink-rathian --root 'C:\\assets root'" || !split_command_line(validation, tokens) ||
+                tokens.size() != 5 || tokens[0] != "build" || tokens[1] != "--dry-run" || tokens[2] != "pink-rathian" ||
+                tokens[3] != "--root" || tokens[4] != "C:\\assets root") {
+                std::fprintf(stderr, "self-test: ports build validation quoting mismatch: %s\n", validation.c_str());
+                return 1;
+            }
+        }
         state.ports_build_module.clear();
         state.ports_build_root.clear();
         state.ports_command = "sentinel";
         if (build_ports_command(state) || state.ports_command != "sentinel") {
             std::fprintf(stderr, "self-test: ports build form accepted an empty module or clobbered the command\n");
+            return 1;
+        }
+        // Validate helper refuses commands it cannot preflight (empty, unsupported
+        // action, unbalanced quote) so it never runs anything unexpected.
+        if (!ports_validate_command("").empty() || !ports_validate_command("list --json").empty() ||
+            !ports_validate_command("run build").empty() || !ports_validate_command("build pink-rathian \"--out").empty() ||
+            ports_validate_command("build --dry-run pink-rathian").empty()) {
+            std::fprintf(stderr, "self-test: ports validation command refusal/idempotency check failed\n");
             return 1;
         }
         state.ports_command.clear();
@@ -2058,12 +2621,33 @@ int self_test(AppState& state) {
             std::fprintf(stderr, "self-test: ports menu form command mismatch: %s\n", state.ports_command.c_str());
             return 1;
         }
+        {
+            const std::string validation = ports_validate_command(state.ports_command);
+            std::vector<std::string> tokens;
+            if (validation != "menu --dry-run --sdk /relink/runtime --cc x86_64-w64-mingw32-gcc --ndk /ndk --out /out/menu" ||
+                !split_command_line(validation, tokens) || tokens.size() != 10 || tokens[0] != "menu" || tokens[1] != "--dry-run" ||
+                tokens[2] != "--sdk" || tokens[9] != "/out/menu" || ports_validate_command(validation) != validation) {
+                std::fprintf(stderr, "self-test: ports menu validation command mismatch: %s\n", validation.c_str());
+                return 1;
+            }
+        }
         state.ports_menu_zip = "/out/menu.zip";
         state.ports_menu_notes = "/out/notes.md";
         if (!build_menu_command(state) ||
             state.ports_command != "menu --sdk /relink/runtime --cc x86_64-w64-mingw32-gcc --ndk /ndk --out /out/menu --zip /out/menu.zip --notes /out/notes.md") {
             std::fprintf(stderr, "self-test: ports menu form optional flags mismatch: %s\n", state.ports_command.c_str());
             return 1;
+        }
+        {
+            const std::string validation = ports_validate_command(state.ports_command);
+            std::vector<std::string> tokens;
+            if (validation != "menu --dry-run --sdk /relink/runtime --cc x86_64-w64-mingw32-gcc --ndk /ndk --out /out/menu "
+                                      "--zip /out/menu.zip --notes /out/notes.md" ||
+                !split_command_line(validation, tokens) || tokens.size() != 14 || tokens[0] != "menu" || tokens[1] != "--dry-run" ||
+                tokens[2] != "--sdk" || tokens[11] != "/out/menu.zip" || tokens[13] != "/out/notes.md") {
+                std::fprintf(stderr, "self-test: ports menu validation optional-flags mismatch: %s\n", validation.c_str());
+                return 1;
+            }
         }
         // Quoting: spaces + Windows backslashes -> single-quoted; round-trips through the splitter.
         state.ports_menu_sdk = "C:\\Program Files\\Relink runtime";
@@ -2084,6 +2668,14 @@ int self_test(AppState& state) {
                 tokens[2] != "C:\\Program Files\\Relink runtime" || tokens[4] != "C:\\mingw bin\\gcc.exe" || tokens[6] != "C:\\Android NDK" ||
                 tokens[8] != "C:\\out dir\\menu" || tokens[10] != "C:\\out dir\\menu.zip" || tokens[12] != "C:\\out dir\\notes.md") {
                 std::fprintf(stderr, "self-test: ports menu quoting round-trip failed: %s\n", state.ports_command.c_str());
+                return 1;
+            }
+            const std::string validation = ports_validate_command(state.ports_command);
+            if (validation != "menu --dry-run --sdk 'C:\\Program Files\\Relink runtime' --cc 'C:\\mingw bin\\gcc.exe' --ndk 'C:\\Android NDK' "
+                                      "--out 'C:\\out dir\\menu' --zip 'C:\\out dir\\menu.zip' --notes 'C:\\out dir\\notes.md'" ||
+                !split_command_line(validation, tokens) || tokens.size() != 14 || tokens[0] != "menu" || tokens[1] != "--dry-run" ||
+                tokens[2] != "--sdk" || tokens[3] != "C:\\Program Files\\Relink runtime" || tokens[13] != "C:\\out dir\\notes.md") {
+                std::fprintf(stderr, "self-test: ports menu validation quoting mismatch: %s\n", validation.c_str());
                 return 1;
             }
         }
@@ -2173,6 +2765,18 @@ int self_test(AppState& state) {
             std::fprintf(stderr, "self-test: ports map-port form command mismatch: %s\n", state.ports_command.c_str());
             return 1;
         }
+        {
+            const std::string validation = ports_validate_command(state.ports_command);
+            std::vector<std::string> tokens;
+            if (validation != "map-port --dry-run --source runtime_mods/pink-rathian --template nativeNX/loc/arc/quest/q0011210.arc "
+                                      "--quest 12000257 --species 257 --map 23 --out new-build/runtime_mods" ||
+                !split_command_line(validation, tokens) || tokens.size() != 14 || tokens[0] != "map-port" || tokens[1] != "--dry-run" ||
+                tokens[2] != "--source" || tokens[3] != "runtime_mods/pink-rathian" || tokens[13] != "new-build/runtime_mods" ||
+                ports_validate_command(validation) != validation) {
+                std::fprintf(stderr, "self-test: ports map-port validation command mismatch: %s\n", validation.c_str());
+                return 1;
+            }
+        }
         const std::pair<const char*, std::string AppState::*> map_required[] = {
             {"Source", &AppState::ports_map_source},     {"Template", &AppState::ports_map_template}, {"Quest", &AppState::ports_map_quest},
             {"Species", &AppState::ports_map_species},   {"Map", &AppState::ports_map_map},           {"Out", &AppState::ports_map_out},
@@ -2251,6 +2855,14 @@ int self_test(AppState& state) {
                 std::fprintf(stderr, "self-test: ports map-port quoting round-trip failed: %s\n", state.ports_command.c_str());
                 return 1;
             }
+            const std::string validation = ports_validate_command(state.ports_command);
+            if (validation != "map-port --dry-run --source 'C:\\My Mods\\pink rathian' --template nativeNX/loc/arc/quest/q0011210.arc "
+                                      "--quest 12000257 --species 257 --map 23 --out 'C:\\new build\\out'" ||
+                !split_command_line(validation, tokens) || tokens.size() != 14 || tokens[0] != "map-port" || tokens[1] != "--dry-run" ||
+                tokens[2] != "--source" || tokens[3] != "C:\\My Mods\\pink rathian" || tokens[13] != "C:\\new build\\out") {
+                std::fprintf(stderr, "self-test: ports map-port validation quoting mismatch: %s\n", validation.c_str());
+                return 1;
+            }
         }
         state.ports_map_source = "C:\\mods\\it's pink";
         state.ports_map_template = "nativeNX/loc/arc/quest/q \"0011210\".arc";
@@ -2261,6 +2873,13 @@ int self_test(AppState& state) {
                 tokens[0] != "map-port" || tokens[2] != "C:\\mods\\it's pink" || tokens[4] != "nativeNX/loc/arc/quest/q \"0011210\".arc" ||
                 tokens[12] != "C:\\out dir\\runtime mods") {
                 std::fprintf(stderr, "self-test: ports map-port quote/escape round-trip failed: %s\n", state.ports_command.c_str());
+                return 1;
+            }
+            const std::string validation = ports_validate_command(state.ports_command);
+            if (!split_command_line(validation, tokens) || tokens.size() != 14 || tokens[0] != "map-port" || tokens[1] != "--dry-run" ||
+                tokens[3] != "C:\\mods\\it's pink" || tokens[5] != "nativeNX/loc/arc/quest/q \"0011210\".arc" ||
+                tokens[13] != "C:\\out dir\\runtime mods") {
+                std::fprintf(stderr, "self-test: ports map-port validation quote/escape mismatch: %s\n", validation.c_str());
                 return 1;
             }
         }
@@ -2691,6 +3310,300 @@ int self_test(AppState& state) {
         // itself rejected `release` (argparse "invalid choice" etc.); don't fail.
         std::fprintf(stderr, "self-test: note: `rmtool release` is not wired in this CLI yet; reporting release=pending\n");
     }
+    // M4 distribution + author CI: pure command/target/quoting helpers, the
+    // merged-stream JSON parser, and live `ci init --dry-run` against a fixture
+    // under .work/workbench-selftest.  index/install dispatch is exercised only
+    // through fatal-error paths (nonexistent dir/index) so no index.json,
+    // runtime_mods target or workflow is written by the self-test.
+    const std::string ci_token = "ci=ok";
+    {
+        const std::string cwd = current_cwd();
+        const fs::path cwd_path = fs::u8path(cwd);
+        const fs::path default_out = (cwd_path / "rmtool-out").lexically_normal();
+        const std::string default_out_text = default_out.u8string();
+
+        // ---- target derivation: pack_out parent -> index.json -> install dest/target ----
+        if (resolve_pack_output_dir("", cwd) != default_out_text ||
+            resolve_pack_output_dir("rmtool-out/hello-f1.rmod", cwd) != default_out_text ||
+            resolve_pack_output_dir("dist/hello-f1-1.0.0.rmod", cwd) != (cwd_path / "dist").lexically_normal().u8string() ||
+            resolve_pack_output_dir((cwd_path / "abs-out" / "hello-f1.rmod").u8string(), cwd) !=
+                (cwd_path / "abs-out").lexically_normal().u8string() ||
+            resolve_pack_output_dir("hello-f1.rmod", cwd) != cwd_path.lexically_normal().u8string() ||
+            derived_index_path(default_out_text) != (default_out / "index.json").lexically_normal().u8string() ||
+            resolve_install_index("", default_out_text, cwd) != derived_index_path(default_out_text) ||
+            resolve_install_index("custom/index.json", default_out_text, cwd) != (cwd_path / "custom" / "index.json").lexically_normal().u8string() ||
+            resolve_install_index((cwd_path / "abs-index.json").u8string(), default_out_text, cwd) !=
+                (cwd_path / "abs-index.json").lexically_normal().u8string() ||
+            !install_dest_dir("", cwd).empty() ||
+            install_dest_dir("game-root", cwd) != (cwd_path / "game-root" / "runtime_mods").lexically_normal().u8string() ||
+            install_dest_dir((cwd_path / "games" / "root").u8string(), cwd) !=
+                (cwd_path / "games" / "root" / "runtime_mods").lexically_normal().u8string()) {
+            std::fprintf(stderr, "self-test: distribution path derivation mismatch\n");
+            return 1;
+        }
+        {
+            const std::string dest = install_dest_dir("game-root", cwd);
+            if (dest.empty() || install_target_dir(dest, "hello-f1") != (fs::u8path(dest) / "hello-f1").lexically_normal().u8string() ||
+                !install_target_dir("", "hello-f1").empty() || !install_target_dir(dest, "").empty()) {
+                std::fprintf(stderr, "self-test: install target derivation mismatch\n");
+                return 1;
+            }
+        }
+        // ---- mod id parsing (release report > [mod] id in mod.ini > bare id > dir name) ----
+        if (manifest_mod_id("[mod]\nid = hello-f1\nname = Hello\n", "fallback") != "hello-f1" ||
+            manifest_mod_id("[mod] # section\nname = X\nid = my-mod # trailing\n", "fallback") != "my-mod" ||
+            manifest_mod_id("[other]\nid = wrong\n[mod]\nid = right\n", "fallback") != "right" ||
+            manifest_mod_id("id = top\n", "fallback") != "top" ||
+            manifest_mod_id("[other]\nid = wrong\n", "fallback") != "fallback" ||
+            manifest_mod_id("[mod]\nname = no id\n", "fallback") != "fallback") {
+            std::fprintf(stderr, "self-test: manifest mod id parsing mismatch\n");
+            return 1;
+        }
+        {
+            AppState id_probe;
+            id_probe.selected = 0;
+            id_probe.mods = {"dir-name"};
+            id_probe.manifest_text = "[mod]\nid = probe-mod\nname = Probe\n";
+            if (current_mod_id(id_probe) != "probe-mod") {
+                std::fprintf(stderr, "self-test: current_mod_id (manifest) mismatch: got '%s'\n", current_mod_id(id_probe).c_str());
+                return 1;
+            }
+            id_probe.manifest_text = "[mod]\nname = No Id\n";
+            if (current_mod_id(id_probe) != "dir-name") {
+                std::fprintf(stderr, "self-test: current_mod_id (dir fallback) mismatch: got '%s'\n", current_mod_id(id_probe).c_str());
+                return 1;
+            }
+            id_probe.release_result = {{"mod", {{"id", "report-id"}}}};
+            id_probe.release_mod = id_probe.mods[0];
+            if (current_mod_id(id_probe) != "report-id") {
+                std::fprintf(stderr, "self-test: current_mod_id (release report) mismatch: got '%s'\n", current_mod_id(id_probe).c_str());
+                return 1;
+            }
+        }
+
+        // ---- command construction: index / install / ci init argv and display quoting ----
+        using Args = std::vector<std::string>;
+        if (build_index_args("/out dir/rmtool-out", "/relink dir", "/keys/my pub.pem", true) !=
+                Args{"index", "/out dir/rmtool-out", "--relink", "/relink dir", "--pub", "/keys/my pub.pem", "--force", "--json"} ||
+            build_index_args("/out", "/relink", "", false) != Args{"index", "/out", "--relink", "/relink", "--json"} ||
+            build_index_args("/out", "", "", false) != Args{"index", "/out", "--json"} ||
+            build_install_args("/out dir/index.json", "hello-f1", "/relink dir", "/game/runtime_mods", "/keys/pub.pem", true, true) !=
+                Args{"install", "/out dir/index.json", "hello-f1", "--relink", "/relink dir", "--dest", "/game/runtime_mods", "--pub",
+                     "/keys/pub.pem", "--force", "--dry-run", "--json"} ||
+            build_install_args("/out/index.json", "id", "", "/dest", "", false, false) !=
+                Args{"install", "/out/index.json", "id", "--dest", "/dest", "--json"} ||
+            build_ci_args("/repo dir", "master", false, true) !=
+                Args{"ci", "init", "/repo dir", "--relink-ref", "master", "--dry-run", "--json"} ||
+            build_ci_args("/repo", " v1.2.3 ", true, false) != Args{"ci", "init", "/repo", "--relink-ref", "v1.2.3", "--force", "--json"} ||
+            build_ci_args("/repo", "", false, true) != Args{"ci", "init", "/repo", "--dry-run", "--json"} ||
+            build_ci_args("/repo", "master", false, true, {"--mod-path", ".", "--out", "/selftest/ci.yml"}) !=
+                Args{"ci", "init", "/repo", "--mod-path", ".", "--out", "/selftest/ci.yml", "--relink-ref", "master", "--dry-run", "--json"}) {
+            std::fprintf(stderr, "self-test: distribution/ci command construction mismatch\n");
+            return 1;
+        }
+        {
+            // Display quoting round-trips through the command splitter (spaces,
+            // Windows backslashes, and a value with both quotes and backslashes).
+            const Args raw = {"install", "/out dir/index.json", "hello-f1", "--dest", "C:\\game root\\runtime_mods", "--pub",
+                              "C:\\it's a key.pem", "--json"};
+            const std::string display =
+                "install \"/out dir/index.json\" hello-f1 --dest 'C:\\game root\\runtime_mods' --pub \"C:\\\\it's a key.pem\" --json";
+            Args roundtrip;
+            if (format_command_line(raw) != display || !split_command_line(display, roundtrip) || roundtrip != raw) {
+                std::fprintf(stderr, "self-test: distribution command display quoting mismatch: %s\n", format_command_line(raw).c_str());
+                return 1;
+            }
+        }
+
+        // ---- merged-stream JSON parser (fatal `--json` prints JSON + stderr error) ----
+        {
+            json parsed;
+            if (!parse_cli_json("{\"ok\": true, \"command\": \"index\"}", parsed) || !json_bool(parsed, "ok", false) ||
+                parse_cli_json("", parsed) || parse_cli_json("no json here", parsed)) {
+                std::fprintf(stderr, "self-test: CLI JSON parser basic cases failed\n");
+                return 1;
+            }
+            const std::string error_first =
+                "rmtool: error: output already exists: /x/index.json (pass --force to overwrite)\n"
+                "{\n  \"ok\": false,\n  \"command\": \"index\",\n"
+                "  \"errors\": [\"output already exists: /x/index.json (pass --force to overwrite)\"]\n}\n";
+            if (!parse_cli_json(error_first, parsed) || json_bool(parsed, "ok", true) || json_string(parsed, "command") != "index" ||
+                cli_json_error(parsed, error_first, "fallback").find("output already exists") == std::string::npos) {
+                std::fprintf(stderr, "self-test: CLI JSON parser (error line before JSON) failed\n");
+                return 1;
+            }
+            const std::string json_first = "{\"ok\": false, \"errors\": [\"bad \\\"thing\\\"\"]}\nrmtool: error: bad\n";
+            if (!parse_cli_json(json_first, parsed) || json_bool(parsed, "ok", true) ||
+                cli_json_error(parsed, json_first, "fallback") != "bad \"thing\"") {
+                std::fprintf(stderr, "self-test: CLI JSON parser (JSON before error line) failed\n");
+                return 1;
+            }
+            const std::string braces_in_string = "rmtool: error: warn\n{\"ok\": true, \"workflow\": \"echo } { ok\"}\n";
+            if (!parse_cli_json(braces_in_string, parsed) || json_string(parsed, "workflow") != "echo } { ok" ||
+                cli_json_error(json::object(), "rmtool: error: plain failure\n", "fallback") != "rmtool: error: plain failure") {
+                std::fprintf(stderr, "self-test: CLI JSON parser (braces in string / fallback error) failed\n");
+                return 1;
+            }
+        }
+
+        // ---- dispatch validation paths that must not spawn a subprocess ----
+        {
+            AppState probe;
+            probe.mods = {(selftest_dir / "probe-mod").u8string()};
+            probe.selected = 0;
+            probe.game_dir.clear();
+            if (run_release_install(probe, true) || probe.release_install_ok || probe.status != "game dir not set" ||
+                probe.release_install_log.find("set the Game root in the Run tab first") == std::string::npos ||
+                !probe.release_install_target.empty()) {
+                std::fprintf(stderr, "self-test: install missing Game root validation failed (status '%s')\n", probe.status.c_str());
+                return 1;
+            }
+            AppState ci_probe;
+            ci_probe.bridge = state.bridge;
+            ci_probe.release_ci_repo.clear();
+            if (run_author_ci(ci_probe, true) || ci_probe.release_ci_error != "repo path required" || ci_probe.status != "ci repo required" ||
+                !ci_probe.release_ci_workflow.empty() || ci_probe.release_ci_written) {
+                std::fprintf(stderr, "self-test: author CI empty-repo validation failed (status '%s', error '%s')\n", ci_probe.status.c_str(),
+                             ci_probe.release_ci_error.c_str());
+                return 1;
+            }
+            // Repo path present but missing: CLI fatal JSON (rc 2) must surface as a
+            // shown error; nothing is written.
+            AppState ci_missing;
+            ci_missing.bridge = state.bridge;
+            ci_missing.release_ci_repo = (selftest_dir / "no-such-ci-repo").u8string();
+            json ci_err_payload;
+            const bool ci_err_ok = !run_author_ci(ci_missing, true) && ci_missing.release_ci_workflow.empty() &&
+                                   ci_missing.release_ci_error.find("mod directory not found") != std::string::npos &&
+                                   ci_missing.release_ci_log.find("ci preview failed") == 0 && !ci_missing.release_ci_written &&
+                                   parse_cli_json(ci_missing.release_ci_output, ci_err_payload) && !json_bool(ci_err_payload, "ok", true) &&
+                                   json_string(ci_err_payload, "command") == "ci" &&
+                                   !fs::exists(selftest_dir / "no-such-ci-repo", ec);
+            if (!ci_err_ok) {
+                std::fprintf(stderr, "self-test: author CI missing-repo error path failed (status '%s', error '%s', log '%s')\n",
+                             ci_missing.status.c_str(), ci_missing.release_ci_error.c_str(), ci_missing.release_ci_log.c_str());
+                return 1;
+            }
+        }
+
+        // ---- live `ci init --dry-run --json` against a non-git fixture ----
+        // Same command contract as Preview workflow plus `--mod-path . --out
+        // <selftest>/ci.yml`; the workflow text must be returned and no file
+        // may be written.  A bad relink ref then exercises fatal JSON (rc 2,
+        // error line + JSON merged) and must still write nothing.
+        const fs::path ci_mod = selftest_dir / "ci-mod";
+        const fs::path ci_out = selftest_dir / "ci.yml";
+        fs::remove_all(ci_mod, ec);
+        fs::remove(ci_out, ec);
+        fs::create_directories(ci_mod, ec);
+        write_text_file(ci_mod / "mod.ini",
+                        "[mod]\nid = ci-mod\nname = CI Self-Test\nversion = 1.0.0\nkind = lua\napi = 1\ngame = 1.4.0\nlua = main.lua\n");
+        write_text_file(ci_mod / "main.lua", "-- ci self-test fixture\n");
+        const Args ci_dry_args = build_ci_args(ci_mod.u8string(), "master", false, true, {"--mod-path", ".", "--out", ci_out.u8string()});
+        std::string ci_output;
+        int ci_code = -1;
+        std::string ci_error;
+        if (!rmwb::run_rmtool(state.bridge, ci_dry_args, ci_output, ci_code, ci_error)) {
+            std::fprintf(stderr, "self-test: ci dry-run failed to start: %s\n", ci_error.c_str());
+            return 1;
+        }
+        json ci_payload;
+        const bool ci_parsed = parse_cli_json(ci_output, ci_payload);
+        const std::string ci_workflow = ci_parsed ? json_string(ci_payload, "workflow") : std::string();
+        const bool ci_dry_ok =
+            ci_parsed && ci_code == 0 && json_bool(ci_payload, "ok", false) && !json_bool(ci_payload, "written", true) &&
+            json_string(ci_payload, "mod_path") == "." && json_string(ci_payload, "relink_ref", "master") == "master" &&
+            ci_workflow.find("MHGUXX-Relink") != std::string::npos && ci_workflow.find("rmod_check") != std::string::npos &&
+            ci_workflow.find("rmod_audit") != std::string::npos && ci_workflow.find("rmod_pack") != std::string::npos &&
+            ci_workflow.find("ubuntu-latest") != std::string::npos && ci_workflow.find("windows-latest") != std::string::npos &&
+            ci_workflow.find("upload-artifact") != std::string::npos && ci_workflow.find("RELINK_REF: \"master\"") != std::string::npos &&
+            !fs::exists(ci_out, ec);
+        if (!ci_dry_ok) {
+            std::fprintf(stderr, "self-test: ci dry-run failed (rc=%d, parsed=%d, written=%d, output: %s)\n", ci_code, ci_parsed ? 1 : 0,
+                         ci_parsed && json_bool(ci_payload, "written", true) ? 1 : 0, clip_output(ci_output, 500).c_str());
+            return 1;
+        }
+        const Args ci_bad_args = build_ci_args(ci_mod.u8string(), "bad ref", false, true, {"--mod-path", ".", "--out", ci_out.u8string()});
+        std::string bad_output;
+        int bad_code = -1;
+        std::string bad_error;
+        if (!rmwb::run_rmtool(state.bridge, ci_bad_args, bad_output, bad_code, bad_error)) {
+            std::fprintf(stderr, "self-test: ci bad-ref probe failed to start: %s\n", bad_error.c_str());
+            return 1;
+        }
+        json bad_payload;
+        const bool bad_parsed = parse_cli_json(bad_output, bad_payload);
+        const std::string bad_msg = cli_json_error(bad_payload, bad_output, "missing error");
+        if (!bad_parsed || bad_code == 0 || json_bool(bad_payload, "ok", true) || json_bool(bad_payload, "written", true) ||
+            bad_msg.find("invalid --relink-ref") == std::string::npos || fs::exists(ci_out, ec)) {
+            std::fprintf(stderr, "self-test: ci fatal JSON error path failed (rc=%d, parsed=%d, msg='%s')\n", bad_code, bad_parsed ? 1 : 0,
+                         bad_msg.c_str());
+            return 1;
+        }
+        fs::remove_all(ci_mod, ec);
+        fs::remove(ci_out, ec);
+
+        // ---- index fatal JSON (nonexistent output dir): exit 2 + merged JSON, no writes ----
+        const std::string saved_pack_out = state.pack_out;
+        const std::string saved_install_index = state.release_install_index;
+        const bool saved_install_force = state.release_install_force;
+        const std::string saved_game_dir = state.game_dir;
+        const std::string saved_status = state.status;
+        const fs::path missing_out = selftest_dir / "missing-dist-out";
+        fs::remove_all(missing_out, ec);
+        state.pack_out = (missing_out / "hello-f1.rmod").u8string();
+        state.release_index_force = false;
+        run_release_index(state);
+        json idx_payload;
+        const bool idx_parsed = parse_cli_json(state.release_index_output, idx_payload);
+        const bool idx_path_ok = state.release_index_path.size() >= 10 &&
+                                 state.release_index_path.compare(state.release_index_path.size() - 10, 10, "index.json") == 0;
+        if (state.release_index_ok || !state.release_index_ran || !idx_parsed || json_bool(idx_payload, "ok", true) ||
+            json_string(idx_payload, "command") != "index" || state.release_index_log.find("index failed") != 0 ||
+            state.release_index_log.find("directory not found") == std::string::npos || !idx_path_ok || fs::exists(missing_out, ec)) {
+            std::fprintf(stderr, "self-test: index fatal-JSON path failed (status '%s', log '%s', parsed=%d, output: %s)\n",
+                         state.status.c_str(), state.release_index_log.c_str(), idx_parsed ? 1 : 0,
+                         clip_output(state.release_index_output, 400).c_str());
+            state.pack_out = saved_pack_out;
+            state.status = saved_status;
+            return 1;
+        }
+        state.pack_out = saved_pack_out;
+        state.status = saved_status;
+
+        // ---- install fatal JSON (missing index): exit 2 + merged JSON, no dest/target ----
+        const fs::path dist_game = selftest_dir / "dist-game";
+        fs::remove_all(dist_game, ec);
+        const std::string probe_mod_id = current_mod_id(state);
+        const std::string expect_dest = install_dest_dir(dist_game.u8string(), cwd);
+        const std::string expect_target = install_target_dir(expect_dest, probe_mod_id);
+        state.game_dir = dist_game.u8string();
+        state.release_install_force = false;
+        state.release_install_index = (selftest_dir / "missing-index.json").u8string();
+        run_release_install(state, true);
+        json ins_payload;
+        const bool ins_parsed = parse_cli_json(state.release_install_output, ins_payload);
+        if (state.release_install_ok || !state.release_install_ran || !state.release_install_dry_run || !ins_parsed ||
+            json_bool(ins_payload, "ok", true) || json_string(ins_payload, "command") != "install" ||
+            state.release_install_log.find("install dry-run failed") != 0 ||
+            state.release_install_log.find("index not found") == std::string::npos || probe_mod_id.empty() ||
+            state.release_install_target != expect_target || fs::exists(dist_game / "runtime_mods", ec)) {
+            std::fprintf(stderr, "self-test: install fatal-JSON path failed (status '%s', log '%s', parsed=%d, target '%s')\n",
+                         state.status.c_str(), state.release_install_log.c_str(), ins_parsed ? 1 : 0,
+                         state.release_install_target.c_str());
+            state.game_dir = saved_game_dir;
+            state.release_install_index = saved_install_index;
+            state.release_install_force = saved_install_force;
+            state.status = saved_status;
+            fs::remove_all(dist_game, ec);
+            return 1;
+        }
+        state.game_dir = saved_game_dir;
+        state.release_install_index = saved_install_index;
+        state.release_install_force = saved_install_force;
+        state.status = saved_status;
+        fs::remove_all(dist_game, ec);
+    }
     const std::string id = state.audit_result[0].value("id", fs::u8path(state.mods[chosen]).filename().u8string());
     const std::string risk = state.audit_result[0].value("risk", "?");
     // Keygen + signed pack/verify through the Workbench bridge into .work (never /tmp).
@@ -2812,13 +3725,48 @@ int self_test(AppState& state) {
             std::fprintf(stderr, "self-test: ports custom command failed: %s\n", state.status.c_str());
             return 1;
         }
+        // Validate button path: Build form -> generated command with --dry-run
+        // inserted -> run_ports_custom -> `rmtool ports build --dry-run ...`
+        // preflight.  Local checkout only; requires a module with recipe.py and
+        // an unused --out under .work; the preflight must not create --out.
+        {
+            const std::string validate_module = trim_copy(state.ports_build_module);
+            const bool has_recipe = !validate_module.empty() && !state.bridge.ports.empty() &&
+                                    fs::is_regular_file(fs::u8path(state.bridge.ports) / "ports" / validate_module / "recipe.py", ec);
+            if (has_recipe) {
+                const std::string saved_build_out = state.ports_build_out;
+                const std::string saved_status = state.status;
+                const fs::path validate_out = selftest_dir / "ports-validate-out";
+                fs::remove_all(validate_out, ec);
+                state.ports_build_out = validate_out.u8string();
+                if (!build_ports_command(state)) {
+                    std::fprintf(stderr, "self-test: ports build form failed before live validation\n");
+                    return 1;
+                }
+                const std::string validation = ports_validate_command(state.ports_command);
+                if (validation.rfind("build --dry-run ", 0) != 0) {
+                    std::fprintf(stderr, "self-test: ports live validation command mismatch: %s\n", validation.c_str());
+                    return 1;
+                }
+                state.ports_command = validation;
+                run_ports_custom(state);
+                if (state.status != "ports command OK" || state.ports_output.find("dry-run: ports build") == std::string::npos ||
+                    state.ports_output.find("validation: OK") == std::string::npos || fs::exists(validate_out, ec)) {
+                    std::fprintf(stderr, "self-test: ports live build --dry-run validation failed (status '%s'): %s\n", state.status.c_str(),
+                                 clip_output(state.ports_output, 500).c_str());
+                    return 1;
+                }
+                state.ports_build_out = saved_build_out;
+                state.status = saved_status;
+            }
+        }
     }
     fs::remove_all(selftest_dir, ec);
     const std::string ports_suffix = state.bridge.ports.empty()
         ? std::string()
         : (" ports=" + std::to_string(ports_count) + " ports_check=ok ports_render=ok ports_cmd=ok");
     std::printf(
-        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok builder=ok api_matches=%zu explain=ok locale=ok %s %s%s\n",
+        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok builder=ok api_matches=%zu explain=ok locale=ok %s %s %s%s\n",
         state.mods.size(),
         relative_label(state, state.mods[chosen]).c_str(),
         state.catalog["hooks"].size(),
@@ -2832,6 +3780,7 @@ int self_test(AppState& state) {
         state.api_result["matches"].size(),
         deps_token.c_str(),
         release_token.c_str(),
+        ci_token.c_str(),
         ports_suffix.c_str());
     return 0;
 }
@@ -2977,25 +3926,31 @@ void draw_catalog_items(AppState& state) {
 }
 
 // Compact framed section header for a Ports form: collapsible title on the left
-// and Fill/Run buttons right-aligned on the same row, so Build + Menu + Map-port
-// fit at 1360x860 while staying usable when collapsed.  Returns true when the
-// form is expanded (the body is drawn by the caller; NoTreePushOnOpen means no
-// TreePop is needed).  AllowOverlap lets the buttons take clicks over the header.
-bool begin_ports_form(const char* id, const char* title, const char* fill_label, const char* run_label, const char* fill_tip,
-                      const char* run_tip, bool& fill_pressed, bool& run_pressed) {
+// and Fill/Validate/Run buttons right-aligned on the same row, so Build + Menu +
+// Map-port fit at 1360x860 while staying usable when collapsed.  Returns true
+// when the form is expanded (the body is drawn by the caller; NoTreePushOnOpen
+// means no TreePop is needed).  AllowOverlap lets the buttons take clicks over
+// the header.
+bool begin_ports_form(const char* id, const char* title, const char* fill_label, const char* validate_label, const char* run_label,
+                      const char* fill_tip, const char* validate_tip, const char* run_tip, bool& fill_pressed, bool& validate_pressed,
+                      bool& run_pressed) {
     ImGui::PushID(id);
     const ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_Framed | ImGuiTreeNodeFlags_AllowOverlap |
                                      ImGuiTreeNodeFlags_NoAutoOpenOnLog | ImGuiTreeNodeFlags_NoTreePushOnOpen;
     const bool open = ImGui::TreeNodeEx("##header", flags, "%s", title);
     const ImGuiStyle& style = ImGui::GetStyle();
     const float fill_width = ImGui::CalcTextSize(fill_label).x + style.FramePadding.x * 2.0f;
+    const float validate_width = ImGui::CalcTextSize(validate_label).x + style.FramePadding.x * 2.0f;
     const float run_width = ImGui::CalcTextSize(run_label).x + style.FramePadding.x * 2.0f;
-    const float total = fill_width + run_width + style.ItemSpacing.x;
+    const float total = fill_width + validate_width + run_width + style.ItemSpacing.x * 2.0f;
     ImGui::SameLine();
     const float avail = ImGui::GetContentRegionAvail().x;
     if (avail > total) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail - total));
     fill_pressed = ImGui::Button(fill_label);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", fill_tip);
+    ImGui::SameLine();
+    validate_pressed = ImGui::Button(validate_label);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", validate_tip);
     ImGui::SameLine();
     run_pressed = ImGui::Button(run_label);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", run_tip);
@@ -3024,14 +3979,18 @@ void draw_ports_tab(AppState& state) {
     if (ImGui::Button(tr("Render hunts.tsv", "生成 hunts.tsv"))) run_ports_action(state, "render");
 
     bool fill_build = false;
+    bool validate_build = false;
     bool run_build = false;
     const bool build_open = begin_ports_form(
-        "build", tr("Build port (form)", "构建移植（表单）"), tr("Fill build command", "生成构建命令"), tr("Run build", "运行构建"),
+        "build", tr("Build port (form)", "构建移植（表单）"), tr("Fill build command", "生成构建命令"), tr("Validate", "预检"),
+        tr("Run build", "运行构建"),
         tr("Fill `build <module> [--root ... --sdk ... --cc ... --ndk ... --out ...]` into the custom command box below without running it (only non-empty fields are appended)",
            "根据表单生成 `build <module> [--root ... --sdk ... --cc ... --ndk ... --out ...]` 并填入下方自定义命令框，不执行（仅追加非空字段）"),
+        tr("Generate the build command, insert --dry-run and run `rmtool ports build --dry-run ...` (preflight only: validates module/recipe, --out and provided --sdk/--root/--ndk; never runs build_port.py or creates output)",
+           "生成构建命令并插入 --dry-run，通过 `rmtool ports build --dry-run ...` 预检（只校验模块/recipe、--out 及已填写的 --sdk/--root/--ndk；不运行 build_port.py、不创建输出）"),
         tr("Fill the command and execute it via rmtool ports build (Monster-Ports tools/build_port.py); needs local assets/toolchain",
            "生成命令并通过 rmtool ports build 执行（Monster-Ports tools/build_port.py）；需要本地资源与工具链"),
-        fill_build, run_build);
+        fill_build, validate_build, run_build);
     if (build_open) {
         // Optional pick list from the loaded registry (module can always be typed).
         std::vector<std::string> module_names;
@@ -3130,19 +4089,26 @@ void draw_ports_tab(AppState& state) {
             append_log(state, "[ports build] command ready (review/edit, then Run build): " + state.ports_command);
         }
     }
+    if (validate_build) {
+        if (build_ports_command(state)) run_ports_form_validate(state, "build");
+    }
     if (run_build) {
         if (build_ports_command(state)) run_ports_custom(state);
     }
 
     bool fill_menu = false;
+    bool validate_menu = false;
     bool run_menu = false;
     const bool menu_open = begin_ports_form(
-        "menu", tr("Menu (form)", "菜单（表单）"), tr("Fill menu command", "生成菜单命令"), tr("Run menu", "运行菜单"),
+        "menu", tr("Menu (form)", "菜单（表单）"), tr("Fill menu command", "生成菜单命令"), tr("Validate", "预检"),
+        tr("Run menu", "运行菜单"),
         tr("Fill `menu --sdk ... --cc ... --ndk ... --out ... [--zip ... --notes ...]` into the custom command box below without running it; * fields are required; --zip and --notes must be paired",
            "根据表单生成 `menu --sdk ... --cc ... --ndk ... --out ... [--zip ... --notes ...]` 并填入下方自定义命令框，不执行；* 为必填；--zip 与 --notes 必须同时填写"),
+        tr("Generate the menu command, insert --dry-run and run `rmtool ports menu --dry-run ...` (preflight only: required fields, --zip/--notes pairing and file checks, new --out/--zip; never runs build_menu.py or creates output)",
+           "生成菜单命令并插入 --dry-run，通过 `rmtool ports menu --dry-run ...` 预检（只校验必填项、--zip/--notes 成对与文件、--out/--zip 为新路径；不运行 build_menu.py、不创建输出）"),
         tr("Fill and run via rmtool ports menu (Monster-Ports tools/build_menu.py); needs local 04_assets, MinGW-w64 and the Android NDK; Out and Zip must be new paths",
            "生成命令并通过 rmtool ports menu 执行（Monster-Ports tools/build_menu.py）；需要本地 04_assets、MinGW-w64 与 Android NDK；Out 与 Zip 必须是新路径"),
-        fill_menu, run_menu);
+        fill_menu, validate_menu, run_menu);
     if (menu_open) {
         auto label_cell = [&](const char* text) {
             ImGui::TableNextColumn();
@@ -3184,19 +4150,26 @@ void draw_ports_tab(AppState& state) {
             append_log(state, "[ports menu] command ready (review/edit, then Run menu): " + state.ports_command);
         }
     }
+    if (validate_menu) {
+        if (build_menu_command(state)) run_ports_form_validate(state, "menu");
+    }
     if (run_menu) {
         if (build_menu_command(state)) run_ports_custom(state);
     }
 
     bool fill_map = false;
+    bool validate_map = false;
     bool run_map = false;
     const bool map_open = begin_ports_form(
-        "map-port", tr("Map-port (form)", "地图移植（表单）"), tr("Fill map-port command", "生成地图移植命令"), tr("Run map-port", "运行地图移植"),
+        "map-port", tr("Map-port (form)", "地图移植（表单）"), tr("Fill map-port command", "生成地图移植命令"), tr("Validate", "预检"),
+        tr("Run map-port", "运行地图移植"),
         tr("Fill `map-port --source ... --template ... --quest ... --species ... --map ... --out ...` into the custom command box below without running it; all six * fields are required (Quest/Species/Map integers)",
            "根据表单生成 `map-port --source ... --template ... --quest ... --species ... --map ... --out ...` 并填入下方自定义命令框，不执行；六项 * 均必填（Quest/Species/Map 为整数）"),
+        tr("Generate the map-port command, insert --dry-run and run `rmtool ports map-port --dry-run ...` (preflight only: source structure + quest/species, local template, numeric ranges, new --out; never runs map_port.py or creates output)",
+           "生成地图移植命令并插入 --dry-run，通过 `rmtool ports map-port --dry-run ...` 预检（只校验源模块结构与任务/物种、本地模板、数值范围、--out 为新目录；不运行 map_port.py、不创建输出）"),
         tr("Fill and run via rmtool ports map-port (Monster-Ports tools/map_port.py); needs the source module, template qNNNNNNN.arc and game data; never enable the old and new module together",
            "生成命令并通过 rmtool ports map-port 执行（Monster-Ports tools/map_port.py）；需要源模块、模板 qNNNNNNN.arc 与游戏数据；不要同时启用新旧模块"),
-        fill_map, run_map);
+        fill_map, validate_map, run_map);
     if (map_open) {
         auto label_cell = [&](const char* text) {
             ImGui::TableNextColumn();
@@ -3245,6 +4218,9 @@ void draw_ports_tab(AppState& state) {
             state.status = "map-port command filled";
             append_log(state, "[ports map-port] command ready (review/edit, then Run map-port): " + state.ports_command);
         }
+    }
+    if (validate_map) {
+        if (build_map_port_command(state)) run_ports_form_validate(state, "map-port");
     }
     if (run_map) {
         if (build_map_port_command(state)) run_ports_custom(state);
@@ -3306,8 +4282,8 @@ void draw_ports_tab(AppState& state) {
         }
         ImGui::EndTable();
     }
-    ImGui::TextDisabled("%s", tr("Build / Menu / Map-port forms fill or run the custom command; flags match tools/{build_port,build_menu,map_port}.py; registry check/render stay read-only.",
-                                 "构建 / 菜单 / 地图移植表单生成或执行自定义命令；参数与 tools/{build_port,build_menu,map_port}.py 一致；registry 检查与 hunts.tsv 生成为只读。"));
+    ImGui::TextDisabled("%s", tr("Build / Menu / Map-port forms fill, validate (--dry-run preflight) or run the custom command; flags match tools/{build_port,build_menu,map_port}.py; registry check/render stay read-only.",
+                                 "构建 / 菜单 / 地图移植表单生成、预检（--dry-run 校验，不执行不写输出）或运行自定义命令；参数与 tools/{build_port,build_menu,map_port}.py 一致；registry 检查与 hunts.tsv 生成为只读。"));
 }
 
 
@@ -4234,20 +5210,6 @@ void draw_diagnostics_tab(AppState& state) {
 
 // --------------------------------------------------------------------------- release review tab UI
 
-// Read a JSON member without asserting on a missing key (reports from an older
-// or partial CLI must never crash the UI).  Missing keys fall back to an empty
-// object; callers check is_object()/is_array() before reading contents.
-const json& json_field(const json& object, const char* key) {
-    static const json empty = json::object();
-    if (!object.is_object() || !object.contains(key)) return empty;
-    return object[key];
-}
-
-size_t json_array_size(const json& object, const char* key) {
-    const json& value = json_field(object, key);
-    return value.is_array() ? value.size() : 0;
-}
-
 // Join at most `limit` string items; `total` receives the full count so callers
 // can append a "(+N more)" marker.
 std::string join_limited(const json& value, const std::string& sep, size_t limit, size_t& total) {
@@ -4440,47 +5402,264 @@ std::string release_summary(const AppState& state) {
     const json& checklist = json_field(report, "manual_checklist");
     if (checklist.is_array() && !checklist.empty()) {
         out += "manual checklist:\n";
-        append_items("  [ ] ", checklist);
+    append_items("  [ ] ", checklist);
     }
     return out;
 }
 
-void draw_release_tab(AppState& state) {
-    if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) {
-        ImGui::TextWrapped("%s", tr("Select a mod in the left panel to review its release readiness.",
-                                    "请先在左侧选择一个模组，再运行发布检查。"));
-        return;
-    }
-    const std::string mod = state.mods[state.selected];
-    // load_manifest()/save reset release_mod; opening or switching to this tab
-    // for a mod runs the read-only review once (same lazy pattern as Diagnostics).
-    if (state.release_mod != mod) run_release_review(state);
+// --------------------------------------------------------------------------- release distribution / CI UI
 
-    if (ImGui::Button(tr("Run release review", "运行发布检查"))) run_release_review(state);
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("%s", tr("Run `rmtool release <mod> --report-only --json` for this mod (read-only; no archive or files are written)",
-                                   "对当前模组运行 `rmtool release <mod> --report-only --json`（只读；不生成归档或写入文件）"));
+// Framed collapsible header for the Release tab's distribution/CI sections
+// (same interaction pattern as the Ports forms).  Default open so the action
+// buttons are visible at 1360x860; the parent `release-dist` child scrolls when
+// results/YAML are shown.  NoTreePushOnOpen means no TreePop is needed.
+bool release_section_header(const char* id, const char* title) {
+    ImGui::PushID(id);
+    const ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_Framed | ImGuiTreeNodeFlags_AllowOverlap |
+                                     ImGuiTreeNodeFlags_NoAutoOpenOnLog | ImGuiTreeNodeFlags_NoTreePushOnOpen;
+    const bool open = ImGui::TreeNodeEx("##header", flags, "%s", title);
+    ImGui::PopID();
+    return open;
+}
+
+// Right-align up to three action buttons (labels[i] == nullptr ends the list)
+// plus an optional trailing checkbox on the current section header row.
+// Returns a bitmask: bit 0..2 = button i pressed, bit 3 = checkbox changed.
+// Controls stay clickable while the section is collapsed (AllowOverlap).
+int release_header_controls(const char* const labels[3], const char* const tips[3], bool* checkbox_value, const char* checkbox_label,
+                            const char* checkbox_tip) {
+    const ImGuiStyle& style = ImGui::GetStyle();
+    float total = 0.0f;
+    int count = 0;
+    for (int i = 0; i < 3 && labels[i]; ++i) {
+        total += ImGui::CalcTextSize(labels[i]).x + style.FramePadding.x * 2.0f;
+        if (count) total += style.ItemSpacing.x;
+        ++count;
+    }
+    if (checkbox_label) {
+        if (count) total += style.ItemSpacing.x;
+        total += ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + ImGui::CalcTextSize(checkbox_label).x;
     }
     ImGui::SameLine();
-    const bool has_report = state.release_result.is_object();
-    ImGui::BeginDisabled(!has_report);
-    if (ImGui::Button(tr("Copy summary", "复制摘要"))) {
-        const std::string summary = release_summary(state);
-        ImGui::SetClipboardText(summary.c_str());
-        append_log(state, "[release] summary copied (" + std::to_string(summary.size()) + " chars)");
-        state.status = "release summary copied";
+    const float avail = ImGui::GetContentRegionAvail().x;
+    if (avail > total) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail - total));
+    int pressed = 0;
+    for (int i = 0; i < count; ++i) {
+        if (i) ImGui::SameLine();
+        if (ImGui::Button(labels[i])) pressed |= (1 << i);
+        if (ImGui::IsItemHovered() && tips[i]) ImGui::SetTooltip("%s", tips[i]);
     }
-    ImGui::EndDisabled();
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip("%s", tr("Copy the review result as plain text", "把检查结果复制为纯文本"));
+    if (checkbox_label) {
+        if (count) ImGui::SameLine();
+        if (ImGui::Checkbox(checkbox_label, checkbox_value)) pressed |= (1 << 3);
+        if (ImGui::IsItemHovered() && checkbox_tip) ImGui::SetTooltip("%s", checkbox_tip);
     }
-    ImGui::SameLine();
-    ImGui::TextDisabled("%s", tr("report-only; packing stays in the Pack tab", "仅报告；打包仍在“打包”页"));
+    return pressed;
+}
+
+// ---- Index: build <pack_out parent>/index.json via `rmtool index --json` ----
+void draw_release_index_section(AppState& state) {
+    const bool open = release_section_header("release-index", tr("Index (rmtool index)", "索引（rmtool index）"));
+    const char* labels[3] = {tr("Build index", "生成索引"), tr("Open output folder", "打开输出目录"), nullptr};
+    const char* tips[3] = {
+        tr("Run `rmtool index <pack_out parent dir> --relink ... [--pub ...] [--force] --json`; writes <out dir>/index.json. Explicit click only; an existing index is refused unless --force is checked.",
+           "运行 `rmtool index <pack_out 父目录> --relink ... [--pub ...] [--force] --json`；写入 <输出目录>/index.json。仅点击触发；已有索引且未勾选 --force 时由 CLI 拒绝。"),
+        tr("Open the Pack output folder (created if missing) in the system file manager",
+           "在系统文件管理器中打开打包输出目录（不存在时创建）"),
+        nullptr};
+    const int pressed = release_header_controls(
+        labels, tips, &state.release_index_force, tr("Overwrite existing index.json (--force)", "覆盖已有 index.json（--force）"),
+        tr("Pass --force to `rmtool index`, overwriting an existing <out dir>/index.json (ignored for a new index)",
+           "向 `rmtool index` 传 --force，覆盖已存在的 <输出目录>/index.json（新索引时无影响）"));
+    if (pressed & 1) run_release_index(state);
+    if (pressed & 2) open_pack_output_folder(state);
+    if (!open) return;
+    const std::string out_dir = pack_output_dir(state);
+    const std::string index_path = derived_index_path(out_dir);
+    const std::string pub = trim_copy(state.pack_pub);
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-    ImGui::TextWrapped("%s: %s", tr("selected mod", "当前模组"), mod.c_str());
+    const std::string pub_suffix = pub.empty() ? std::string() : ("  |  --pub: " + pub);
+    ImGui::TextWrapped("%s: %s  |  %s: %s%s", tr("out dir", "输出目录"), out_dir.c_str(), tr("index", "索引"), index_path.c_str(),
+                       pub_suffix.c_str());
     ImGui::PopStyleColor();
+    if (state.release_index_ran) {
+        ImGui::TextColored(state.release_index_ok ? diag_ok_color(state) : diag_error_color(state), "%s", state.release_index_log.c_str());
+        if (!state.release_index_output.empty()) {
+            ImGui::BeginChild("release-index-output", ImVec2(0, 84), true);
+            ImGui::TextUnformatted(state.release_index_output.c_str());
+            ImGui::EndChild();
+        }
+    }
+}
+
+// ---- Install from index: `rmtool install ... --dest <game>/runtime_mods ----
+void draw_release_install_section(AppState& state) {
+    const bool open = release_section_header("release-install", tr("Install from index (rmtool install)", "从索引安装（rmtool install）"));
+    const char* labels[3] = {tr("Install dry-run", "安装预检"), tr("Install", "安装"), nullptr};
+    const char* tips[3] = {
+        tr("Run `rmtool install <index> <mod id> --relink ... --dest <game>/runtime_mods --dry-run --json`: validates index/archive/signature and reports the planned target; writes nothing.",
+           "运行 `rmtool install <索引> <模组 ID> --relink ... --dest <游戏根>/runtime_mods --dry-run --json`：校验索引/归档/签名并报告目标，不写文件。"),
+        tr("Run `rmtool install ... --dest <game>/runtime_mods --json`: verifies, installs into runtime_mods and re-checks the installed target. Needs Game root (Run tab); an existing target needs --force. Explicit click only.",
+           "运行 `rmtool install ... --dest <游戏根>/runtime_mods --json`：校验后安装到 runtime_mods 并复检目标。需在“运行”页设置游戏根目录；已有目标需 --force。仅点击触发。"),
+        nullptr};
+    const int pressed = release_header_controls(
+        labels, tips, &state.release_install_force, tr("Overwrite installed target (--force)", "覆盖已安装目标（--force）"),
+        tr("Pass --force to `rmtool install` so an existing <game>/runtime_mods/<mod id> target is replaced (old files may be overwritten; see the CLI report for details)",
+           "向 `rmtool install` 传 --force 以覆盖已存在的 <游戏根>/runtime_mods/<模组 ID> 目标（旧文件可能被覆盖；详见 CLI 报告）"));
+    if (pressed & 1) run_release_install(state, true);
+    if (pressed & 2) run_release_install(state, false);
+    if (!open) return;
+    const std::string cwd = current_cwd();
+    const std::string mod_id = current_mod_id(state);
+    const std::string out_dir = pack_output_dir(state);
+    const std::string derived = derived_index_path(out_dir);
+    const std::string index_path = resolve_install_index(state.release_install_index, out_dir, cwd);
+    const std::string dest = install_dest_dir(state.game_dir, cwd);
+    const std::string target = install_target_dir(dest, mod_id);
+    ImGui::SetNextItemWidth(420);
+    ImGui::InputTextWithHint("##release-install-index", derived.c_str(), &state.release_install_index);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", tr("Index path; empty = derived <pack out dir>/index.json. Relative paths resolve from the current directory. The CLI resolves and validates the file.",
+                                   "索引路径；留空 = 派生的 <打包输出目录>/index.json。相对路径相对当前目录。文件由 CLI 解析并校验。"));
+    }
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s", tr("(empty = derived index.json)", "（留空 = 派生的 index.json）"));
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    if (mod_id.empty()) {
+        ImGui::TextWrapped("%s: %s  |  %s", tr("index", "索引"), index_path.c_str(),
+                           tr("select a mod in the left panel to install (mod id comes from mod.ini or the release report)",
+                              "请先在左侧选择模组（模组 ID 来自 mod.ini 或发布报告）"));
+    } else {
+        if (target.empty()) {
+            ImGui::TextWrapped("%s: %s  |  %s: %s  |  %s: %s", tr("mod", "模组"), mod_id.c_str(), tr("index", "索引"), index_path.c_str(),
+                               tr("target", "目标"),
+                               tr("(set Game root in the Run tab first; dest = <game>/runtime_mods)",
+                                  "（请先在“运行”页设置游戏根目录；dest = <游戏根>/runtime_mods）"));
+        } else {
+            ImGui::TextWrapped("%s: %s  |  %s: %s  |  %s: %s  (%s)", tr("mod", "模组"), mod_id.c_str(), tr("index", "索引"),
+                               index_path.c_str(), tr("target", "目标"), target.c_str(),
+                               tr("dest = <game>/runtime_mods", "dest = <游戏根>/runtime_mods"));
+        }
+    }
+    ImGui::PopStyleColor();
+    if (state.release_install_ran) {
+        ImGui::TextColored(state.release_install_ok ? diag_ok_color(state) : diag_error_color(state), "%s", state.release_install_log.c_str());
+        if (!state.release_install_output.empty()) {
+            ImGui::BeginChild("release-install-output", ImVec2(0, 96), true);
+            ImGui::TextUnformatted(state.release_install_output.c_str());
+            ImGui::EndChild();
+        }
+    }
+}
+
+// ---- Author CI: preview (--dry-run) / write workflow / copy YAML ----
+void draw_release_ci_section(AppState& state) {
+    const bool open = release_section_header("release-ci", tr("Author CI (rmtool ci init)", "作者 CI（rmtool ci init）"));
+    const char* labels[3] = {tr("Preview workflow", "预览工作流"), tr("Write workflow", "写入工作流"), tr("Copy YAML", "复制 YAML")};
+    const char* tips[3] = {
+        tr("Run `rmtool ci init <repo> --relink-ref <ref> --dry-run --json` and show the generated GitHub Actions YAML without writing anything",
+           "运行 `rmtool ci init <仓库> --relink-ref <ref> --dry-run --json`，只显示生成的 GitHub Actions YAML，不写文件"),
+        tr("Run `rmtool ci init <repo> --relink-ref <ref> [--force] --json`: writes <repo>/.github/workflows/rm-mod.yml. Explicit click only; an existing workflow needs Force overwrite (--force).",
+           "运行 `rmtool ci init <仓库> --relink-ref <ref> [--force] --json`：写入 <仓库>/.github/workflows/rm-mod.yml。仅点击触发；已有工作流需勾选“强制覆盖（--force）”。"),
+        tr("Copy the previewed/written workflow YAML to the clipboard (run Preview workflow first)",
+           "把预览/写入的工作流 YAML 复制到剪贴板（请先运行“预览工作流”）")};
+    const int pressed = release_header_controls(labels, tips, nullptr, nullptr, nullptr);
+    if (pressed & 1) run_author_ci(state, true);
+    if (pressed & 2) run_author_ci(state, false);
+    if (pressed & 4) {
+        if (state.release_ci_workflow.empty()) {
+            state.status = "ci nothing to copy";
+            append_log(state, "[ci] no workflow YAML to copy; run Preview workflow first");
+        } else {
+            ImGui::SetClipboardText(state.release_ci_workflow.c_str());
+            state.status = "ci YAML copied";
+            append_log(state, "[ci] copied workflow YAML (" + std::to_string(state.release_ci_workflow.size()) + " chars, target " +
+                                  (state.release_ci_path.empty() ? std::string("(unknown)") : state.release_ci_path) + ")");
+        }
+    }
+    if (!open) return;
+    ImGui::SetNextItemWidth(360);
+    ImGui::InputTextWithHint("##release-ci-repo", tr("mod repository folder (git repo root or mod dir)", "模组仓库目录（git 仓库根或模组目录）"), &state.release_ci_repo);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", tr("Mod repository path passed to `rmtool ci init`: a git repository root (or a mod directory inside one) containing mod.ini; relative paths resolve from the current directory. Empty is rejected before running.",
+                                   "传给 `rmtool ci init` 的模组仓库路径：含 mod.ini 的 git 仓库根（或其子目录模组）；相对路径相对当前目录。为空时在运行前拒绝。"));
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("...##release-ci-repo-pick")) pick_folder(state, DialogTarget::CiRepo);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Choose the mod repository folder", "选择模组仓库目录"));
+    ImGui::SameLine();
+    ImGui::TextUnformatted(tr("Relink ref", "Relink ref"));
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(130);
+    ImGui::InputTextWithHint("##release-ci-ref", "master", &state.release_ci_ref);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", tr("Branch, tag or commit of the public MHGUXX-Relink SDK cloned by the workflow (--relink-ref; default master when empty)",
+                                   "工作流克隆公开 MHGUXX-Relink SDK 的分支/标签/提交（--relink-ref；留空时 CLI 默认 master）"));
+    }
+    ImGui::SameLine();
+    ImGui::Checkbox(tr("Force overwrite (--force)", "强制覆盖（--force）"), &state.release_ci_force);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", tr("Pass --force when writing so an existing .github/workflows/rm-mod.yml is overwritten (not passed to Preview)",
+                                   "写入时传 --force 以覆盖已存在的 .github/workflows/rm-mod.yml（预览不传）"));
+    }
+    if (!state.release_ci_log.empty() && state.release_ci_ran) {
+        const bool ok = state.release_ci_error.empty() && !state.release_ci_workflow.empty();
+        ImGui::TextColored(ok ? diag_ok_color(state) : diag_error_color(state), "%s", state.release_ci_log.c_str());
+    }
+    if (!state.release_ci_workflow.empty()) {
+        ImGui::BeginChild("release-ci-yaml", ImVec2(0, 120), true);
+        ImGui::TextUnformatted(state.release_ci_workflow.c_str());
+        ImGui::EndChild();
+    }
+}
+
+void draw_release_tab(AppState& state) {
+    const bool has_mod = state.selected >= 0 && state.selected < static_cast<int>(state.mods.size());
+    std::string mod;
+    if (!has_mod) {
+        ImGui::TextWrapped("%s", tr("Select a mod in the left panel to review its release readiness. The distribution and CI sections below still work (Install needs a mod id).",
+                                    "请先在左侧选择一个模组，再运行发布检查。下方分发与 CI 分区仍可使用（安装需要模组 ID）。"));
+    } else {
+        mod = state.mods[state.selected];
+        // load_manifest()/save reset release_mod; opening or switching to this tab
+        // for a mod runs the read-only review once (same lazy pattern as Diagnostics).
+        if (state.release_mod != mod) run_release_review(state);
+
+        if (ImGui::Button(tr("Run release review", "运行发布检查"))) run_release_review(state);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s", tr("Run `rmtool release <mod> --report-only --json` for this mod (read-only; no archive or files are written)",
+                                       "对当前模组运行 `rmtool release <mod> --report-only --json`（只读；不生成归档或写入文件）"));
+        }
+        ImGui::SameLine();
+        const bool has_report = state.release_result.is_object();
+        ImGui::BeginDisabled(!has_report);
+        if (ImGui::Button(tr("Copy summary", "复制摘要"))) {
+            const std::string summary = release_summary(state);
+            ImGui::SetClipboardText(summary.c_str());
+            append_log(state, "[release] summary copied (" + std::to_string(summary.size()) + " chars)");
+            state.status = "release summary copied";
+        }
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("%s", tr("Copy the review result as plain text", "把检查结果复制为纯文本"));
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", tr("report-only; packing stays in the Pack tab", "仅报告；打包仍在“打包”页"));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        ImGui::TextWrapped("%s: %s", tr("selected mod", "当前模组"), mod.c_str());
+        ImGui::PopStyleColor();
+    }
     ImGui::Separator();
-    ImGui::BeginChild("release-scroll", ImVec2(0, 0), false);
+    // Upper region: existing read-only release review (scrolls).  Lower region:
+    // distribution/CI sections (scrolls when command output or YAML is shown).
+    // Both fit at 1360x860; the split keeps the action buttons on screen.
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float avail_y = ImGui::GetContentRegionAvail().y;
+    const float dist_h = std::min(300.0f, std::max(170.0f, avail_y * 0.45f));
+    const float review_h = std::max(80.0f, avail_y - dist_h - 24.0f);
+    if (has_mod) {
+        ImGui::BeginChild("release-scroll", ImVec2(0, review_h), false);
+    }
 
     if (!state.release_ran) {
         ImGui::TextDisabled("%s", tr("Not run yet.", "尚未运行。"));
@@ -4671,6 +5850,14 @@ void draw_release_tab(AppState& state) {
         }
     }
 
+    if (has_mod) {
+        ImGui::EndChild();
+        ImGui::Separator();
+    }
+    ImGui::BeginChild("release-dist", ImVec2(0, 0), false);
+    draw_release_index_section(state);
+    draw_release_install_section(state);
+    draw_release_ci_section(state);
     ImGui::EndChild();
 }
 

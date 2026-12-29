@@ -14,7 +14,7 @@
   - `api`：跨 `docs/RUNTIME-MODS-*.md`、`sdk/runtime-mod/` 头文件/Lua 库/示例的只读检索。
   - `ports`：复用 Monster-Ports 现成工具（`info`、`list`、`check`、`render`、`reserve`、`build`、`menu`、`map-port`、`run TOOL`）；运行 cwd 为 Monster-Ports 根；不搬代码、不改 Monster-Ports。
 - **Linux + Windows 跨平台**：`rmtool` 纯 Python 标准库、无 POSIX shell 依赖；路径/编码兼容 Windows（含空格路径、UTF-8 子进程输出）；CI 矩阵 `ubuntu-latest` + `windows-latest`（Python 3.10/3.12/3.13）；`Makefile` 仅作为 Linux/macOS/MSYS2 便利入口，Windows 用 `py -3 -m ...`/`python -m ...`。
-- `make test` / `python -m unittest discover -s tests -v`：假 Relink + 假 Monster-Ports 单元测试（**405 tests**：`test_rmtool` 53 + `test_batch` 10 + `test_load_plan` 9 + `test_locale_fill` 9 + `test_release` 33 + `test_distribution` 27 + `test_ci` 18 + `test_fixes` 26 + `test_ports_extra` 89 + `test_content_extra` 26 + `test_deps` 31 + `test_presets` 74），不依赖游戏数据/网络；临时目录 `.work/tmp`（或 `RMTOOL_TEST_TMP`），不写系统 `/tmp`。
+- `make test` / `python -m unittest discover -s tests -v`：假 Relink + 假 Monster-Ports 单元测试（**454 tests**：`test_rmtool` 56 + `test_batch` 10 + `test_load_plan` 9 + `test_locale_fill` 9 + `test_release` 36 + `test_distribution` 37 + `test_ci` 18 + `test_fixes` 26 + `test_ports_extra` 89 + `test_content_extra` 26 + `test_content_style` 33 + `test_deps` 31 + `test_presets` 74；设置 `MHGUXX_RELINK` 时另跑 7 个真实 SDK/Lua 可选测试；tests CI 安装 `cryptography`），不依赖游戏数据/网络；临时目录 `.work/tmp`（或 `RMTOOL_TEST_TMP`），不写系统 `/tmp`。
 - 真仓库联调：当前 Relink + Monster-Ports `doctor/info/api/ports list/check/render/new/check/audit/pack/verify` 通过；见 `docs/evidence/2026-12-29-m0.md`。
 
 ## M1 — RM API 目录、模板与诊断增强（首版已完成，2026-12-29）
@@ -27,7 +27,7 @@
 - `rmtool inspect [--json]`：静态体检（不执行 mod）：`mod.ini`/Lua 入口；WASM 二进制 imports/exports 解析、要求导出 `rmod_init`、与 catalog 的 181 个已知导入交叉核对（未知导入 warning）；Native PE/ELF/Mach-O 识别 + 可选 `llvm-nm`/`nm` 检查 `rmod_init`；AOT 文件缺失 warning。
 - `rmtool check --json`：包装 `rmod_check.py` 文本输出为按目标分组的 `results[].errors/warnings` + `stdout/stderr`，保留退出码；有效/无效 mod 均已实测。
 - `rmtool ports list --json`：包装 Monster-Ports `registry.py list` 为结构化 modules（module/state/maintainer/species/quest_id/era/map/rem）。
-- 测试：**405 tests**（含 8 个模板、inspect WASM/Lua/Native、check JSON、ports list/doctor/check-json/build+menu+map-port preflight、content 扩展、batch、load-plan、deps、presets、locale、explain、release + --with-index、index/install、ci、PR 评审修复）。
+- 测试：**454 tests**（含 8 个模板、inspect WASM/Lua/Native、check JSON、ports list/doctor/check-json/build+menu+map-port preflight、content 扩展 + style、batch、load-plan、deps、presets、locale、explain、release + --with-index + 索引签名、index/install + 索引验签、ci、PR 评审修复）。
 
 **M1 后续（未完成）**：
 
@@ -112,9 +112,13 @@
 - **分发（已完成首版）**：`rmtool index DIR`（包装 `pack index`；覆盖守卫、互斥 key/pub、格式校验、坏归档 rc1）；`rmtool install INDEX ID`（安全 id/路径/sha256 校验、`--dry-run`、拒绝覆盖、安装后 `rmod_check` 复检、JSON 报告）；`release --with-index`（打包/验签/报告后生成 `out/index.json`，摘要进报告/RELEASE.md；`--report-only --with-index` 非法；索引失败 exit 1 保留产物）；真实 `hello-f1` 签名发布+索引+安装+复检实测通过，重复安装拒绝覆盖。
 - **Ports 体检/预检（已完成）**：`ports doctor`（checkout 必备文件/可选工具链/NDK/Relink header）、`ports check --json`（包装 registry 输出+退出码）、`ports build --dry-run`、`ports menu --dry-run`（sdk/cc/ndk/out 必填、zip/notes 成对与 notes 文件校验、zip 新路径/互异）、`ports map-port --dry-run`（source 内部结构+quest/species 匹配、template 本地 `qNNNNNNN.arc`、数值范围、out 不与 source 重叠）；均不执行脚本/不写输出；真实本地 Monster-Ports 通过（6 模块/6 hunts；build/menu/map-port dry-run 实测）。
 - **PR #1（已合并）**：批量内容 `content batch`、`load-plan`（启用/顺序/冲突/环/JSON/DOT）、`templates` 可用性、locale 预览/确认/`--replace-empty`/回滚、`check --json` 双语修复 hints、Workbench 创建/加载计划/本地化面板与安全安装（暂存/保留旧版/回滚/拒绝同路径·嵌套·链接目标）；独立评审 MERGE（202 tests + 真实 SDK 验证）。见 `docs/evidence/2026-12-29-pr1-review.md`。
+- **上游再同步（2026-12-30）**：`MHGUXX-Relink` 合并 upstream 2 个新提交（Late join 交付/补给箱 `c3411779`/`5ac30f67`）→ merge `ea74d0c8`；仅 `docs/STATUS.md` 冲突（保留 fork + 追加同步记录）；`latejoin.c` 与 upstream 一致；`make ci` 通过；已 push。
 - **Workbench 片段/表单（M2/M3 收尾，已完成）**：API Catalog `Insert snippet`（追加到可编辑 `.lua/.c/.h/.hpp/.rs`，注释头+未保存标记；非代码/未保存冲突保护；回退首个 `.lua`）；Ports `Menu (form)`、`Map-port (form)`（真实脚本参数、必填/配对/整数校验、引号；`Fill`/`Run`）；自检/截图（`2026-12-30-workbench-ports-forms.png`）；未接入 `ports --dry-run` 预检（CLI 已提供）。
 - **PR 评审非阻塞修复（已完成）**：`wasm-rust` 目标位于源示例内守卫；explain 新增 `missing aot module` / `mod.ini: line N` hints；batch JSON 暂存路径改写；content 元数据内联注释/控制字符拒绝、`.``-` 开头 mod id 默认 content key 明确报错；locale POSIX 硬链接回退；Workbench `--tab` 数字=视觉顺序、`--self-test-authoring` 输出、Windows NUL stdin。
-- **仍待做**：审核归档/发布索引签名策略（当前 index 由上游 `pack index` 生成；Ed25519 索引本身无签名，条目含归档 sha256/签名状态）；Workbench 接入 `index`/`install`/`ci init` 操作；教程/示例站/模板库维护；与 Relink docs 单源同步；可选仅检测 Forge 共存；真实游戏/Android 验证发布产物；`ports` 真实构建端到端（需 assets/NDK/MinGW）。
+- **索引签名/验签（2026-12-30 第三批，已完成）**：`index --sign-key` 生成 `<index>.sig`（`ed25519:<base64>` 对索引原始字节）；`release --with-index --key` 自动签 `index.json.sig` 并记入 `release.json`/`RELEASE.md`；`install --index-sig + --pub` 在解析/写入前验签（篡改/错公钥/格式错 → exit 1 不触碰目标，缺 pub → fatal 2）；`--force` 处理旧签名；缺 `cryptography` 给出安装提示；真实独立验签 + 篡改测试通过；tests CI 增加 `pip install cryptography`。
+- **Workbench 分发/CI/预检（2026-12-30 第三批，已完成）**：Release 页新增 **Index / Install from index / Author CI**（index 构建、索引安装预检/安装、`ci init` 预览/写入 YAML/复制；显式操作/force 复选框/错误显示）；Ports 三个表单新增 **Validate**（插入 `--dry-run` 走真实预检，不写输出）；`--self-test` 增 `ci=ok`（含真实 `ci init --dry-run` 夹具、index/install 致命错误解析、纯命令/目标/引号/JSON 解析断言）；不写 index/不安装/不写 workflow 于自检内（另有临时 harness 17 项 + 手工 CLI 验证真实写入路径）。
+- **教程/示例（2026-12-30 第三批，已完成）**：`docs/TUTORIAL.md`（12 节中文+英文摘要，67 次 CLI 调用实测，仅 11 次预期非零）；新示例 `workshop-kit-localized.json`（5 entries）、`workshop-kit-armor-set.json`（7 entries）均 `rmod_check 0/0`，`enabled.txt.example` 经 `load-plan` 验证；`examples/README.md`。
+- **仍待做**：审核归档/发布策略完善（签名验证信任锚/密钥轮换/CI 签名示例可执行化）；示例站/教程站点化；与 Relink docs 单源同步；可选仅检测 Forge 共存；真实游戏/Android 验证发布产物；`ports` 真实构建端到端（需 assets/NDK/MinGW）；Workbench 尚未暴露 `--sign-key`/`--index-sig` 等新签名参数（CLI 已可用）。
 
 ## 跨里程碑原则
 
