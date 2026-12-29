@@ -32,3 +32,12 @@
   - `release` 的 `index/install` 批处理未整合；`archive.path`/`mod.dir` 为绝对路径（`release.json` 内）；报告不含时间戳；`--force` 覆盖会替换旧归档/报告。
   - `ports doctor` 不验证 registry 语义/recipe Python 依赖/完整工具链构建能力；`ports build --dry-run` 对缺失的 `--root/--sdk/--ndk/--cc` 只给 warning（真实 `build_port.py` 会要求全部必填），是否改为 error 可按需收紧；真实构建未跑（需 assets/MinGW/NDK）。
   - 真实游戏/Android 加载、发布产物在游戏内行为未验证。
+
+## 跨平台 CI（提交 `a3bb284`，含 `59ffb74`/`194f019`）
+
+- 临时个人镜像 `MEKCCK/rm-tools-ci`（org Actions 仍禁用）：
+  - `RM Workbench build` run **`52573943835`**：**ubuntu-latest + windows-latest 均 success**（FetchContent SDL3；`--self-test-install` / `--self-test-authoring` / `--self-test-locale` / 完整 `--self-test`；Windows 端覆盖 NUL stdin 修改编译与 `release=ok`）。
+  - `RM tools tests` run **`52573943438`**：**6/6 jobs success**（ubuntu/windows × Python 3.10/3.12/3.13；**327 tests**）。
+  - 首次运行（`59ffb74`）Workbench 双平台通过，tests 仅 Windows 失败 2 项：① `test_ci::test_root_mod_staging_step` 在 Windows 子进程 `bash` 命中 WSL 桩（UTF-16 输出）→ 测试改为显式定位 Git Bash，并给 prepare 脚本加 `tar` 失败时的 `git ls-files`/`cp` 回退；② `test_ports_extra::test_preflight_missing_build_runner_is_error` 期望 `tools/build_port.py` 而 Windows 下消息用反斜杠 → 消息改为跨平台正斜杠（`tools/build_port.py (looked for <path>)`）。修复后（`a3bb284`）全绿。
+  - 临时仓库已删除。
+- 本地 Linux：`make test` 327 OK；release/ci/ports/Workbench 独立验收（见上）；`.work/` 清理；`/tmp` 无我方文件。
