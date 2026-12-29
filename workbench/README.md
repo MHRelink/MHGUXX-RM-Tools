@@ -10,10 +10,12 @@
 - **Audit 标签页**：运行 `rmtool audit --json`，显示风险等级（high/medium/low）、errors/warnings、按严重度/类别分组的命中位置（`file:line`）与文件列表；只读、不阻止加载。
 - **Inspect 标签页**：运行 `rmtool inspect --json`，显示 Lua 入口、WASM imports/exports（含未知导入）、Native 格式/符号检查、AOT 提示与错误/警告。
 - **Pack 标签页**：设置输出 `.rmod` 路径（默认 `rmtool-out/<mod-id>.rmod`），通过 `rmtool pack pack ... -o ...` 生成归档并 `verify`；显示命令输出/退出码。未签名归档；签名/密钥用 `rmtool pack keygen/pack --ed25519-key`。仅点击 Pack 才写文件。
-- **API Catalog 标签页**：搜索/过滤 `rmtool catalog`（hooks/events/exports/wasm_imports/lua_api/manifest/content_fields）；Ctrl+点击条目可复制到剪贴板。
+- **API Catalog 标签页**：搜索/过滤 `rmtool catalog`（hooks/events/exports/wasm_imports/lua_api/manifest/content_fields）；选择条目后可 **Copy**（Ctrl+点击也可复制）或 **Search docs**（`rmtool api --json` 在 Relink 文档/SDK/示例中定位说明，显示 `file:line text`）。
+- **Ports 标签页**：填写 `MHGUXX-Monster-Ports` 检出路径并 **Load ports**（`rmtool ports list --json`），以表格只读显示 registry 模块（module/state/maintainer/species/quest/era/map/rem）；构建仍用 `rmtool ports build/menu/map-port`。
+- **文件夹选择**：Relink / Workspace / Ports 路径旁有 `...` 按钮，调用 SDL3 原生目录选择对话框（取消/不可用不影响已有路径）。
 - **中文 UI**：自动探测系统 CJK 字体（Linux Noto CJK/WQY；Windows 微软雅黑/黑体/宋体/等线；macOS PingFang/STHeiti）并切换中文界面；无 CJK 字体时回落英文UI。可用 `--cjk-font PATH` 指定字体，`--no-cjk-font` 强制英文/默认字体。
 - **日志条**：显示命令结果/错误；`Reload` 重新扫描 Workspace 并刷新 catalog。
-- **`--self-test`**：无窗口自检（catalog + inspect + check + audit + pack/verify；pack 写入当前目录 `.work/workbench-selftest/` 后清理，不写 `/tmp`），供 CI/无桌面环境使用。
+- **`--self-test`**：无窗口自检（catalog + inspect + check + audit + api 检索 + pack/verify；传 `--ports` 时另测 ports list；pack 写入当前目录 `.work/workbench-selftest/` 后清理，不写 `/tmp`），供 CI/无桌面环境使用。
 - **`--screenshot PATH`**：保存首个可用帧 BMP（隐含 `--frames 3`；用于文档/回归截图；不写 `/tmp`）。
 
 ## 构建
@@ -52,6 +54,6 @@ ImGui 1.92.8（核心 + SDL3 + SDLRenderer3 后端 + `imgui_stdlib`）与 nlohma
 
 ## 已知限制（M2 首版）
 
-- 尚未实现：原生文件选择对话框、外部编辑器/内置代码编辑器、启动 Relink + 日志采集、API 详情/插入片段、ports 面板、自绘内容批次编辑器、签名密钥管理（Pack 目前为未签名归档）。
+- 尚未实现：外部编辑器/内置代码编辑器、启动 Relink + 日志采集、API 一键插入代码片段（目前是文档检索/复制）、Ports 构建按钮（仅只读列表）、自绘内容批次编辑器、签名密钥管理（Pack 目前为未签名归档）、快捷键/主题细节。
 - 中文 UI 依赖系统 CJK 字体；无字体时自动回落英文（不会出现缺字方块）。
 - Linux 端已本地构建 + `--self-test`（含 audit/pack）+ 离屏/真实显示 GUI 冒烟 + 中文 UI 截图；Windows 端通过 CI（FetchContent SDL3 + MinGW-w64）构建 + `--self-test` 验证，未在真实 Windows 桌面交互测试。

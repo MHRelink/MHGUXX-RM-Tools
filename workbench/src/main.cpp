@@ -84,12 +84,50 @@ struct AppState {
     std::string pack_out;
     std::string pack_output;
     bool pack_ran = false;
+    json ports_result;
+    bool ports_loaded = false;
+    std::string ports_output;
+    std::string catalog_selected;
+    json api_result;
+    bool api_ran = false;
+    std::string api_error;
     std::string log;
     std::string status = "ready";
     bool scroll_log = false;
 };
 
 const char* kCatalogSections[] = {"All", "hooks", "events", "exports", "wasm_imports", "lua_api", "manifest", "content_fields"};
+
+void append_log(AppState& state, const std::string& text);
+
+enum class DialogTarget { Relink = 0, Workspace = 1, Ports = 2 };
+AppState* g_dialog_state = nullptr;
+SDL_Window* g_window = nullptr;
+
+void SDLCALL folder_dialog_cb(void* userdata, const char* const* filelist, int) {
+    if (!g_dialog_state) return;
+    if (!filelist || !filelist[0]) {
+        append_log(*g_dialog_state, "[dialog] cancelled or unavailable");
+        return;
+    }
+    const auto target = static_cast<DialogTarget>(reinterpret_cast<intptr_t>(userdata));
+    const std::string chosen = filelist[0];
+    if (target == DialogTarget::Relink) g_dialog_state->bridge.relink = chosen;
+    else if (target == DialogTarget::Workspace) g_dialog_state->workspace = chosen;
+    else if (target == DialogTarget::Ports) g_dialog_state->bridge.ports = chosen;
+    g_dialog_state->status = "path selected";
+}
+
+void pick_folder(AppState& state, DialogTarget target) {
+    if (!g_window) return;
+    g_dialog_state = &state;
+    std::string initial;
+    if (target == DialogTarget::Relink) initial = state.bridge.relink;
+    else if (target == DialogTarget::Workspace) initial = state.workspace;
+    else initial = state.bridge.ports;
+    SDL_ShowOpenFolderDialog(folder_dialog_cb, reinterpret_cast<void*>(static_cast<intptr_t>(target)), g_window,
+                             initial.empty() ? nullptr : initial.c_str(), false);
+}
 
 std::string read_text_file(const fs::path& path) {
     std::ifstream in(path, std::ios::binary);
@@ -303,6 +341,50 @@ void run_audit(AppState& state) {
     append_log(state, "[audit] " + fs::path(mod).filename().string() + " (rmod_audit --json)");
 }
 
+void run_ports_list(AppState& state) {
+    if (state.bridge.ports.empty()) {
+        state.ports_loaded = false;
+        state.status = "ports path not set";
+        append_log(state, "[ports] set the MHGUXX-Monster-Ports path first");
+        return;
+    }
+    std::string error;
+    int code = 0;
+    json result;
+    if (!rmwb::run_rmtool_json(state.bridge, {"ports", "list", "--json"}, result, code, error)) {
+        state.ports_loaded = false;
+        state.ports_result = json();
+        state.status = "ports list failed";
+        append_log(state, "[ports] " + error);
+        return;
+    }
+    state.ports_result = result;
+    state.ports_loaded = true;
+    const size_t count = result.contains("modules") && result["modules"].is_array() ? result["modules"].size() : 0;
+    state.status = "ports modules: " + std::to_string(count);
+    append_log(state, "[ports] loaded " + std::to_string(count) + " module(s) from " + state.bridge.ports);
+}
+
+void run_api_search(AppState& state, const std::string& query) {
+    state.api_ran = true;
+    state.api_error.clear();
+    state.api_result = json();
+    if (query.empty()) return;
+    std::string error;
+    int code = 0;
+    json result;
+    if (!rmwb::run_rmtool_json(state.bridge, {"api", "--json", "--limit", "12", query}, result, code, error)) {
+        state.api_error = error;
+        state.status = "api search failed";
+        append_log(state, "[api] " + error);
+        return;
+    }
+    state.api_result = result;
+    const size_t count = result.contains("matches") && result["matches"].is_array() ? result["matches"].size() : 0;
+    state.status = "api matches: " + std::to_string(count);
+    append_log(state, "[api] \"" + query + "\" -> " + std::to_string(count) + " match(es)");
+}
+
 void run_pack(AppState& state, bool verify_only) {
     if (state.selected < 0) {
         state.status = "no mod selected";
@@ -421,6 +503,12 @@ int self_test(AppState& state) {
         std::fprintf(stderr, "self-test: audit failed for %s\n", state.mods[chosen].c_str());
         return 1;
     }
+    run_api_search(state, "rm.hook");
+    if (!state.api_ran || !state.api_result.is_object() || !state.api_result.contains("matches") ||
+        !state.api_result["matches"].is_array() || state.api_result["matches"].empty()) {
+        std::fprintf(stderr, "self-test: api search failed%s\n", state.api_error.empty() ? "" : (": " + state.api_error).c_str());
+        return 1;
+    }
     const std::string id = state.audit_result[0].value("id", fs::path(state.mods[chosen]).filename().string());
     const std::string risk = state.audit_result[0].value("risk", "?");
     // Pack/verify through the Workbench bridge into the workspace-local .work dir (never /tmp).
@@ -444,8 +532,18 @@ int self_test(AppState& state) {
     }
     fs::remove(out, ec);
     fs::remove(out.parent_path(), ec);
+    size_t ports_count = 0;
+    if (!state.bridge.ports.empty()) {
+        run_ports_list(state);
+        if (!state.ports_loaded || !state.ports_result.is_object() || !state.ports_result.contains("modules") ||
+            !state.ports_result["modules"].is_array()) {
+            std::fprintf(stderr, "self-test: ports list failed\n");
+            return 1;
+        }
+        ports_count = state.ports_result["modules"].size();
+    }
     std::printf(
-        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=ok\n",
+        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=ok api_matches=%zu%s%zu\n",
         state.mods.size(),
         relative_label(state, state.mods[chosen]).c_str(),
         state.catalog["hooks"].size(),
@@ -455,7 +553,10 @@ int self_test(AppState& state) {
         state.catalog["lua_api"].size(),
         state.catalog["manifest"].size(),
         state.catalog["content_fields"].size(),
-        risk.c_str());
+        risk.c_str(),
+        state.api_result["matches"].size(),
+        state.bridge.ports.empty() ? "" : " ports=",
+        ports_count);
     return 0;
 }
 
@@ -482,15 +583,15 @@ void draw_catalog_items(AppState& state) {
         ImGui::TextWrapped("%s", tr("Catalog unavailable. Set the Relink path and press Reload.", "目录不可用；请填写 Relink 路径并点击“重新加载”。"));
         return;
     }
-    ImGui::SetNextItemWidth(260);
+    ImGui::SetNextItemWidth(240);
     ImGui::InputTextWithHint("##catalog-search", tr("search names/fields...", "搜索名称/字段..."), &state.catalog_search);
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(170);
+    ImGui::SetNextItemWidth(150);
     ImGui::Combo("##catalog-section", &state.catalog_section, kCatalogSections, IM_ARRAYSIZE(kCatalogSections));
     ImGui::SameLine();
     if (ImGui::Button(tr("Refresh catalog", "刷新目录"))) run_catalog(state, true);
     ImGui::SameLine();
-    ImGui::TextDisabled("hooks %zu | events %zu | exports %zu | imports %zu | lua %zu",
+    ImGui::TextDisabled(tr("hooks %zu | events %zu | exports %zu | imports %zu | lua %zu", "hooks %zu | events %zu | exports %zu | imports %zu | lua %zu"),
                         state.catalog["hooks"].size(), state.catalog["events"].size(), state.catalog["exports"].size(),
                         state.catalog["wasm_imports"].size(), state.catalog["lua_api"].size());
 
@@ -498,7 +599,7 @@ void draw_catalog_items(AppState& state) {
     const bool all = state.catalog_section == 0;
     const std::string section = all ? "" : kCatalogSections[state.catalog_section];
     int shown = 0;
-    ImGui::BeginChild("catalog-scroll", ImVec2(0, 0), true);
+    ImGui::BeginChild("catalog-scroll", ImVec2(0, -126), true);
     for (int i = 1; i < IM_ARRAYSIZE(kCatalogSections); ++i) {
         const std::string name = kCatalogSections[i];
         if (!all && name != section) continue;
@@ -510,8 +611,13 @@ void draw_catalog_items(AppState& state) {
             if (!needle.empty() && lower(text).find(needle) == std::string::npos) continue;
             if (shown < 600) {
                 ImGui::PushID(shown);
-                ImGui::Selectable(text.c_str(), false, ImGuiSelectableFlags_AllowDoubleClick);
-                if (ImGui::IsItemClicked() && ImGui::GetIO().KeyCtrl) ImGui::SetClipboardText(text.c_str());
+                if (ImGui::Selectable(text.c_str(), state.catalog_selected == text)) {
+                    state.catalog_selected = text;
+                    state.api_ran = false;
+                    state.api_result = json();
+                    state.api_error.clear();
+                    if (ImGui::GetIO().KeyCtrl) ImGui::SetClipboardText(text.c_str());
+                }
                 ImGui::PopID();
             }
             ++shown;
@@ -520,6 +626,99 @@ void draw_catalog_items(AppState& state) {
     if (shown == 0) ImGui::TextDisabled("%s", tr("No matching catalog entries.", "没有匹配的目录条目。"));
     else if (shown > 600) ImGui::TextDisabled(tr("... %d more (narrow the search/filter)", "... 还有 %d 条（请缩小搜索/过滤范围）"), shown - 600);
     ImGui::EndChild();
+
+    ImGui::Separator();
+    if (state.catalog_selected.empty()) {
+        ImGui::TextDisabled("%s", tr("Select a catalog entry to inspect/copy it, then press Search docs to locate its documentation.",
+                                     "选择一条目录条目后可复制；点“检索文档”在 RM API 文档/SDK/示例中查找说明。"));
+        return;
+    }
+    ImGui::TextWrapped("%s", state.catalog_selected.c_str());
+    ImGui::SameLine();
+    if (ImGui::SmallButton(tr("Copy", "复制"))) ImGui::SetClipboardText(state.catalog_selected.c_str());
+    ImGui::SameLine();
+    if (ImGui::SmallButton(tr("Search docs", "检索文档"))) {
+        // Use the leading identifier/name for documentation lookup (declarations/samples contain extra text).
+        std::string query = state.catalog_selected;
+        auto cut = query.find_first_of(" =(\t");
+        if (cut != std::string::npos && cut > 0) query.erase(cut);
+        run_api_search(state, query);
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton(tr("Clear", "清除"))) {
+        state.catalog_selected.clear();
+        state.api_ran = false;
+        state.api_result = json();
+        state.api_error.clear();
+    }
+    if (state.api_ran) {
+        ImGui::BeginChild("catalog-docs", ImVec2(0, 0), false);
+        if (!state.api_error.empty()) {
+            ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.45f, 1.0f), "%s", state.api_error.c_str());
+        } else if (state.api_result.contains("matches") && state.api_result["matches"].is_array()) {
+            for (const auto& match : state.api_result["matches"]) {
+                if (!match.is_object()) continue;
+                ImGui::BulletText("%s:%lld  %s", match.value("file", "").c_str(), match.value("line", 0LL), match.value("text", "").c_str());
+            }
+        }
+        ImGui::EndChild();
+    }
+}
+
+void draw_ports_tab(AppState& state) {
+    ImGui::SetNextItemWidth(520);
+    ImGui::InputTextWithHint("##ports-path", tr("MHGUXX-Monster-Ports checkout", "MHGUXX-Monster-Ports 检出路径"), &state.bridge.ports);
+    ImGui::SameLine();
+    if (ImGui::SmallButton("...")) pick_folder(state, DialogTarget::Ports);
+    ImGui::SameLine();
+    if (ImGui::Button(tr("Load ports (registry list --json)", "加载移植列表 (registry list --json)"))) run_ports_list(state);
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s", tr("read-only reuse via rmtool --ports; vertical tools stay in Monster-Ports", "通过 rmtool --ports 只读复用；垂直构建器仍留在 Monster-Ports"));
+    ImGui::Separator();
+    if (!state.ports_loaded) {
+        ImGui::TextDisabled("%s", tr("Set the MHGUXX-Monster-Ports checkout path and press Load. Shows registry modules (not building).",
+                                     "填写 MHGUXX-Monster-Ports 检出路径后点击“加载移植列表”，显示登记模块（不执行构建）。"));
+        return;
+    }
+    if (!state.ports_result.is_object() || !state.ports_result.contains("modules") || !state.ports_result["modules"].is_array()) {
+        ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.45f, 1.0f), "%s", tr("ports list returned no modules (see log).", "移植列表没有模块（见日志）。"));
+        return;
+    }
+    const auto& modules = state.ports_result["modules"];
+    if (ImGui::BeginTable("ports-table", 8, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable)) {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn(tr("Module", "模块"));
+        ImGui::TableSetupColumn(tr("State", "状态"));
+        ImGui::TableSetupColumn(tr("Maintainer", "维护者"));
+        ImGui::TableSetupColumn(tr("Species", "物种"));
+        ImGui::TableSetupColumn(tr("Quest", "任务"));
+        ImGui::TableSetupColumn(tr("Era", "时代"));
+        ImGui::TableSetupColumn(tr("Map", "地图"));
+        ImGui::TableSetupColumn(tr("Reward", "报酬"));
+        ImGui::TableHeadersRow();
+        for (const auto& row : modules) {
+            if (!row.is_object()) continue;
+            ImGui::TableNextRow();
+            auto cell = [&](const char* key) {
+                ImGui::TableNextColumn();
+                const auto& value = row.contains(key) ? row[key] : json();
+                if (value.is_string()) ImGui::TextUnformatted(value.get_ref<const std::string&>().c_str());
+                else if (value.is_number_integer()) ImGui::Text("%lld", value.get<long long>());
+                else ImGui::TextDisabled("-");
+            };
+            cell("module");
+            cell("state");
+            cell("maintainer");
+            cell("species");
+            cell("quest_id");
+            cell("era");
+            cell("map");
+            cell("rem");
+        }
+        ImGui::EndTable();
+    }
+    ImGui::TextDisabled("%s", tr("read-only module list; build/menu/map-port are available via rmtool ports build/menu/map-port",
+                                 "只读模块列表；构建/菜单/换图通过 rmtool ports build/menu/map-port 调用"));
 }
 
 void draw_manifest_tab(AppState& state) {
@@ -744,11 +943,17 @@ void draw_ui(AppState& state) {
     ImGui::TextUnformatted(g_cjk ? "RM Workbench - RM API 模组工作台" : "RM Workbench - MHGUXX-Relink Runtime Mods (RM API)");
     ImGui::SameLine();
     ImGui::TextDisabled("| %s", state.status.c_str());
-    ImGui::SetNextItemWidth(360);
+    ImGui::SetNextItemWidth(300);
     ImGui::InputTextWithHint("##relink-path", "MHGUXX-Relink checkout", &state.bridge.relink);
     ImGui::SameLine();
-    ImGui::SetNextItemWidth(300);
-    ImGui::InputTextWithHint("##workspace-path", "workspace / runtime_mods / mod folder", &state.workspace);
+    if (ImGui::SmallButton("##pick-relink")) pick_folder(state, DialogTarget::Relink);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Choose MHGUXX-Relink folder", "选择 MHGUXX-Relink 目录"));
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(260);
+    ImGui::InputTextWithHint("##workspace-path", tr("workspace / runtime_mods / mod folder", "工作区 / runtime_mods / 模组目录"), &state.workspace);
+    ImGui::SameLine();
+    if (ImGui::SmallButton("##pick-workspace")) pick_folder(state, DialogTarget::Workspace);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Choose workspace folder", "选择工作区目录"));
     ImGui::SameLine();
     if (ImGui::Button(tr("Reload", "重新加载"))) {
         scan_mods(state);
@@ -806,6 +1011,10 @@ void draw_ui(AppState& state) {
         }
         if (ImGui::BeginTabItem(tr("API Catalog", "API 目录"))) {
             draw_catalog_items(state);
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem(tr("Ports", "移植工具"))) {
+            draw_ports_tab(state);
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();
@@ -920,6 +1129,7 @@ int main(int argc, char** argv) {
         SDL_Quit();
         return 1;
     }
+    g_window = window;
     SDL_Renderer* renderer = SDL_CreateRenderer(window, nullptr);
     if (!renderer) {
         std::fprintf(stderr, "rmworkbench: SDL_CreateRenderer failed: %s\n", SDL_GetError());

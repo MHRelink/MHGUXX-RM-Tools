@@ -54,3 +54,15 @@
 
 - 临时个人镜像 `MEKCCK/rm-tools-ci`：`RM Workbench build` run **`52522386553`**：**ubuntu-latest + windows-latest 均 success**（构建后运行扩展的 `--self-test`，含 audit + pack/verify；Windows 上 pack/verify 经 MinGW 构建的 Workbench + `python -m rmtool` 通过）；`RM tools tests` run **`52522386341`**：6/6 jobs success（31 tests）。临时仓库已删除。
 - 本地 Linux 已再次验证 `--self-test` 与中文 UI 截图；`.work/` 清理；`/tmp` 无我方文件。
+
+## M2 后续 2：API 详情/文档检索、Ports 面板、原生目录选择（2026-12-29 晚）
+
+- **API Catalog 详情**：选中条目后显示原文；`Copy`/Ctrl+点击复制；`Search docs` 调 `rmtool api --json --limit 12 <query>` 在 Relink 文档/SDK/示例中检索并显示 `file:line text`；`Clear` 清除。
+- **Ports 标签页**：`--ports`/路径输入框 + `...` 目录选择；`Load ports` 调 `rmtool ports list --json`，以 8 列表格只读展示 registry 模块（module/state/maintainer/species/quest/era/map/rem）；不执行构建。
+- **原生目录选择**：Relink / Workspace / Ports 路径旁的 `...` 按钮调用 SDL3 `SDL_ShowOpenFolderDialog`；回调异步更新路径；取消/不可用只记日志，不影响已有路径。
+- **`--self-test` 扩展**：新增 `rmtool api --json` 检索校验（`api_matches=12`）；传 `--ports` 时另校验 `ports list --json`（`ports=6`）。
+- 本地验证（Linux）：
+  - `--self-test`（无 ports）：`… audit=medium pack=ok api_matches=12`；
+  - `--self-test --ports <Monster-Ports>`：`… api_matches=12 ports=6`；
+  - 新中文截图 `docs/evidence/2026-12-29-m2-workbench-zh.png`（7 个标签：清单/检查/审计/体检/打包/API 目录/移植工具）。
+- 未实现：外部编辑器/代码编辑器、Relink 启动+日志采集、API 插入代码片段、Ports 构建按钮、Pack 签名密钥、快捷键/主题细节。
