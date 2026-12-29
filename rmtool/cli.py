@@ -58,7 +58,7 @@ def _tool_version(command: str) -> str | None:
     if not path:
         return None
     try:
-        proc = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=5)
+        proc = subprocess.run([path, "--version"], capture_output=True, encoding="utf-8", errors="replace", timeout=5)
     except (OSError, subprocess.SubprocessError):
         return path
     first = (proc.stdout or proc.stderr or "").strip().splitlines()
@@ -70,7 +70,7 @@ def _rust_targets() -> str | None:
     if not rustup:
         return None
     try:
-        proc = subprocess.run([rustup, "target", "list", "--installed"], capture_output=True, text=True, timeout=8)
+        proc = subprocess.run([rustup, "target", "list", "--installed"], capture_output=True, encoding="utf-8", errors="replace", timeout=8)
     except (OSError, subprocess.SubprocessError):
         return None
     if proc.returncode != 0:
@@ -166,7 +166,7 @@ def _ports_git_version(ports: PortsRepo) -> str:
     try:
         proc = subprocess.run(
             ["git", "-C", str(ports.root), "describe", "--tags", "--always", "--dirty"],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, encoding="utf-8", errors="replace", timeout=10,
         )
     except (OSError, subprocess.SubprocessError):
         return "unknown"

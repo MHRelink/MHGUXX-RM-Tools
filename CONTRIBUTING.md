@@ -18,7 +18,8 @@
 ## 开发
 
 ```bash
-make test                  # 假 Relink + 假 Monster-Ports 单元测试；TMPDIR=.work/tmp（不写 /tmp）
+make test                  # Linux/macOS/MSYS2：假 Relink + 假 Monster-Ports 单元测试；TMPDIR=.work/tmp
+python -m unittest discover -s tests -v   # 跨平台等价命令（Windows 直接用这个）
 make doctor RELINK=../MHGUXX-Relink PORTS=../MHGUXX-Monster-Ports
 python3 -m rmtool api rm.hook --relink ../MHGUXX-Relink
 python3 -m rmtool --ports ../MHGUXX-Monster-Ports ports list

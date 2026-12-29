@@ -13,7 +13,8 @@
   - `new` / `list` / `check` / `audit` / `pack`：严格代理上游 SDK 工具，保持行为一致。
   - `api`：跨 `docs/RUNTIME-MODS-*.md`、`sdk/runtime-mod/` 头文件/Lua 库/示例的只读检索。
   - `ports`：复用 Monster-Ports 现成工具（`info`、`list`、`check`、`render`、`reserve`、`build`、`menu`、`map-port`、`run TOOL`）；运行 cwd 为 Monster-Ports 根；不搬代码、不改 Monster-Ports。
-- `make test`：假 Relink + 假 Monster-Ports 单元测试（19 tests），不依赖游戏数据/网络；`TMPDIR=.work/tmp`（不写 `/tmp`）。
+- **Linux + Windows 跨平台**：`rmtool` 纯 Python 标准库、无 POSIX shell 依赖；路径/编码兼容 Windows（含空格路径、UTF-8 子进程输出）；CI 矩阵 `ubuntu-latest` + `windows-latest`（Python 3.10/3.12/3.13）；`Makefile` 仅作为 Linux/macOS/MSYS2 便利入口，Windows 用 `py -3 -m ...`/`python -m ...`。
+- `make test` / `python -m unittest discover -s tests -v`：假 Relink + 假 Monster-Ports 单元测试（20 tests），不依赖游戏数据/网络；临时目录 `.work/tmp`（或 `RMTOOL_TEST_TMP`），不写系统 `/tmp`。
 - 真仓库联调：当前 Relink + Monster-Ports `doctor/info/api/ports list/check/render/new/check/audit/pack/verify` 通过；见 `docs/evidence/2026-12-29-m0.md`。
 
 ## M1 — RM API 目录、模板与诊断增强
@@ -36,7 +37,7 @@
 
 目标：给 RM 模组作者一个本地桌面工作台（不是资产/模型查看器）。
 
-- 技术栈：C++ / Dear ImGui / SDL3 + Vulkan（与 Relink 一致；UI 可独立于游戏运行；不引入游戏代码/资产）。
+- 技术栈：C++ / Dear ImGui / SDL3 + Vulkan（与 Relink 一致；UI 可独立于游戏运行；不引入游戏代码/资产）。**Linux + Windows 为一等目标**（CMake 构建；避免 POSIX-only API；Windows 可用 MSVC 或 MinGW-w64，Linux 用 clang/GCC；macOS 可后续）。
 - 首期界面：
   - 项目树：打开本地整合工作区（RM mod 目录 + 可选的 Monster-Ports 配方/构建输出）；显示 `mod.ini`、Lua/WASM/Native 源文件、`content.json`、资源/示例。
   - 清单检查器：`[mod]` 元数据/依赖/版本/kind/api/game 字段可视化编辑，保存前校验。
@@ -69,4 +70,5 @@
 3. **无游戏数据**：仓库与 CI 不包含、不下载、不生成游戏原始资产/存档；测试用假数据/合成数据。
 4. **RM-only**：不引入 Forge/NRO/MHguSDK 依赖；不复制 SDK 内部资产工具。
 5. **可测试、可脚本化**：CLI 输出支持 `--json`；任务尽量可用脚本/CI 重复验证。
-6. **临时文件在仓库 `.work/`**：本地测试/构建把 `TMPDIR` 指向 `.work/tmp`（`Makefile` 已设置），不占用用户 `/tmp`；`.work/` 已 gitignore。
+6. **跨平台（Linux + Windows）**：CLI/测试/Workbench 在 Linux 与 Windows 上都需可用；CI 用双平台矩阵；避免 POSIX-only shell/路径/编码假设；显式 `PYTHONUTF8`/UTF-8 解码；含空格路径需正常。
+7. **临时文件在仓库 `.work/`**：本地测试/构建把 `TMPDIR` 指向 `.work/tmp`（`Makefile` 已设置）或用 `RMTOOL_TEST_TMP`，不占用用户 `/tmp`；`.work/` 已 gitignore。

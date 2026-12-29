@@ -145,10 +145,13 @@ class PortsRepo:
             raise PortsToolMissing(f"Monster-Ports 检出缺少 tools/{PORTS_SCRIPTS.get(_ALIASES.get(name, ''), name)}：{self.root}")
         env = os.environ.copy()
         env.setdefault("PYTHONUTF8", "1")
-        return subprocess.run(
-            [sys.executable, "-B", str(path), *args],
-            cwd=str(self.root),
-            text=True,
-            capture_output=capture,
-            env=env,
-        )
+        if capture:
+            return subprocess.run(
+                [sys.executable, "-B", str(path), *args],
+                cwd=str(self.root),
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+            )
+        return subprocess.run([sys.executable, "-B", str(path), *args], cwd=str(self.root), env=env)

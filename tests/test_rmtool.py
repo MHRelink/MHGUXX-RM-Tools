@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,7 +17,7 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-TMP_ROOT = Path(os.environ.get("TMPDIR", REPO / ".work" / "tmp"))
+TMP_ROOT = Path(os.environ.get("RMTOOL_TEST_TMP") or os.environ.get("TMPDIR") or (REPO / ".work" / "tmp"))
 TMP_ROOT.mkdir(parents=True, exist_ok=True)
 
 
@@ -106,7 +107,8 @@ class RMtoolTest(unittest.TestCase):
             cwd=str(REPO),
             env=env if env is not None else self.env,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
         )
 
     def env_without(self, *names: str) -> dict[str, str]:
@@ -114,6 +116,14 @@ class RMtoolTest(unittest.TestCase):
         for name in names:
             env.pop(name, None)
         return env
+
+    def assert_cwd(self, stdout: str, expected: Path) -> None:
+        """Compare the CWD printed by a stub in a Windows/Linux-safe way."""
+        lines = [line[4:] for line in stdout.splitlines() if line.startswith("CWD=")]
+        self.assertTrue(lines, f"no CWD line in output: {stdout!r}")
+        actual = os.path.normcase(str(Path(lines[-1]).resolve()))
+        wanted = os.path.normcase(str(expected.resolve()))
+        self.assertEqual(actual, wanted)
 
     # ------------------------------------------------------------------ tests: doctor/info
 
@@ -253,7 +263,7 @@ class RMtoolTest(unittest.TestCase):
         proc = self.run_tool("--ports", str(self.ports), "ports", "list")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("STUB_REGISTRY list", proc.stdout)
-        self.assertIn(f"CWD={self.ports.resolve()}", proc.stdout)
+        self.assert_cwd(proc.stdout, self.ports)
 
     def test_ports_registry_passthrough(self) -> None:
         proc = self.run_tool("--ports", str(self.ports), "ports", "check", "--mods", "out/runtime_mods")
@@ -273,7 +283,7 @@ class RMtoolTest(unittest.TestCase):
         proc = self.run_tool("--ports", str(self.ports), "ports", "build", "pink-rathian", "--out", "/abs/out")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("STUB_BUILD_PORT pink-rathian --out /abs/out", proc.stdout)
-        self.assertIn(f"CWD={self.ports.resolve()}", proc.stdout)
+        self.assert_cwd(proc.stdout, self.ports)
 
         proc = self.run_tool("--ports", str(self.ports), "ports", "menu", "--out", "/abs/menu")
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -296,6 +306,20 @@ class RMtoolTest(unittest.TestCase):
         proc = self.run_tool("--ports", str(self.tmp / "no-ports"), "ports", "list")
         self.assertEqual(proc.returncode, 2)
         self.assertIn("Monster-Ports", proc.stderr)
+
+    def test_paths_with_spaces(self) -> None:
+        """Windows paths often contain spaces; keep argv/path handling intact."""
+        relink = self.tmp / "MHGUXX Relink (x64)"
+        ports = self.tmp / "MHGUXX Monster-Ports (private)"
+        shutil.copytree(self.relink, relink)
+        shutil.copytree(self.ports, ports)
+        proc = self.run_tool("doctor", "--relink", str(relink), "--ports", str(ports), "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"])
+        proc = self.run_tool("--ports", str(ports), "ports", "list")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assert_cwd(proc.stdout, ports)
 
 
 if __name__ == "__main__":

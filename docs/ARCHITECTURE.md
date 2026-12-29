@@ -75,7 +75,16 @@ Relink 与 Monster-Ports 采用同一优先级：
 - 仓库 `.work/` 为 gitignore 的本地工作目录（临时文件/日志），不提交。
 - 不用 `/tmp` 存构建/测试大文件；本地开发请把 `TMPDIR`/输出目录放在 `.work/` 下（`Makefile` 已设置）。
 
-## 6. 版本/兼容
+## 6. 平台支持（Linux + Windows）
+
+- **Python 层（rmtool）**：仅标准库；无 `os.system`/shell 脚本依赖；路径统一 `pathlib.Path`；`subprocess` 以列表参数调用；Windows 盘符/反斜杠/空格路径与 POSIX 路径均支持；`PYTHONUTF8=1` 传给上游 Python 工具，捕获输出显式 UTF-8 解码（`errors="replace"`）避免 Windows 代码页问题。
+- **入口**：`python -m rmtool` / `py -3 -m rmtool` 跨平台；`pyproject.toml` 提供可选 `rmtool` console script（`pip install -e .`）；`Makefile` 只是 Linux/macOS/MSYS2 便利封装，不要求 Windows 用户安装 `make`。
+- **Monster-Ports 工具**：它们自身按 host 平台选择 NDK 工具链（`win32`/`linux`/`darwin`）；`rmtool ports` 只负责以正确 cwd 调用，Linux/Windows 均可传 `--cc`（MinGW-w64）与 `--ndk`（Android NDK）路径；含空格路径通过 argv 原样传递。
+- **测试/CI**：`tests/` 使用假 Relink/假 Monster-Ports；CWD 比较使用 `os.path.normcase` + `Path.resolve()`；临时目录 `.work/tmp`（`RMTOOL_TEST_TMP` 可覆盖）；CI 矩阵 `ubuntu-latest` + `windows-latest` × Python 3.10/3.12/3.13。
+- **Workbench（M2）**：C++/ImGui/SDL3/Vulkan + CMake；Linux（clang/GCC）与 Windows（MSVC/MinGW-w64）构建；避免 POSIX-only API；后续加 macOS。
+- **平台边界**：`rmod_*` 上游工具、Monster-Ports 的 4G 重建依赖（Pillow/texture2ddecoder）等由各自仓库保证；本仓库在双平台只做发现/调用/校验/检索，不假设系统 shell 工具（除可选的 git/rust/clang/wamrc 探测）。
+
+## 7. 版本/兼容
 
 - `rmtool` 版本见 `rmtool/__init__.py`（M0：0.1.0）。
 - Relink 侧版本通过 `git describe` 探测用于 `info`/后续兼容性提示；工具不强制某个精确版本，但 M1 起模板/目录会显式声明验证过的 Relink 版本 + ABI v17/59 导出基线。

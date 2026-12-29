@@ -148,7 +148,8 @@ class RelinkRepo:
             proc = subprocess.run(
                 ["git", "-C", str(self.root), "describe", "--tags", "--always", "--dirty"],
                 capture_output=True,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=10,
             )
         except (OSError, subprocess.SubprocessError):
@@ -171,9 +172,12 @@ class RelinkRepo:
             )
         env = os.environ.copy()
         env.setdefault("PYTHONUTF8", "1")
-        return subprocess.run(
-            [sys.executable, str(path), *args],
-            text=True,
-            capture_output=capture,
-            env=env,
-        )
+        if capture:
+            return subprocess.run(
+                [sys.executable, str(path), *args],
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+            )
+        return subprocess.run([sys.executable, str(path), *args], env=env)
