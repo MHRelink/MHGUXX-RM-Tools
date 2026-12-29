@@ -46,7 +46,7 @@ target_include_directories(rmworkbench PRIVATE
     ${RM_ROOT}/third_party/imgui
     ${RM_ROOT}/third_party/imgui/backends
     ${RM_ROOT}/third_party/imgui/misc/cpp
-    ${RM_ROOT}/third_party/nlohmann
+    ${RM_ROOT}/third_party
 )
 
 target_compile_definitions(rmworkbench PRIVATE

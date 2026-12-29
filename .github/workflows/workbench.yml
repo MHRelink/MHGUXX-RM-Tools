@@ -24,6 +24,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install SDL3 build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev \
+            libwayland-dev libxkbcommon-dev libdbus-1-dev libudev-dev libasound2-dev libpulse-dev \
+            libpipewire-0.3-dev libvulkan-dev
       - name: Clone public MHGUXX-Relink for self-test fixtures
         run: git clone --depth 1 https://github.com/MHRelink/MHGUXX-Relink.git relink
       - name: Configure Workbench (FetchContent SDL3)
