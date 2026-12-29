@@ -66,3 +66,8 @@
   - `--self-test --ports <Monster-Ports>`：`… api_matches=12 ports=6`；
   - 新中文截图 `docs/evidence/2026-12-29-m2-workbench-zh.png`（7 个标签：清单/检查/审计/体检/打包/API 目录/移植工具）。
 - 未实现：外部编辑器/代码编辑器、Relink 启动+日志采集、API 插入代码片段、Ports 构建按钮、Pack 签名密钥、快捷键/主题细节。
+
+## 跨平台 CI（M2 后续 2 提交 `2233970`）
+
+- 临时个人镜像 `MEKCCK/rm-tools-ci`：`RM Workbench build` run **`52527229274`**：**ubuntu-latest + windows-latest 均 success**（构建 + `--self-test`，含 api 检索 `api_matches=12`）；`RM tools tests` run **`52527229096`**：6/6 jobs success（31 tests）。临时仓库已删除。
+- 本地 Linux：`--self-test`（api_matches=12；带 `--ports` 时 ports=6）、离屏中文 UI 截图通过；`.work/` 清理；`/tmp` 无我方文件。
