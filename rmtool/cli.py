@@ -16,6 +16,7 @@ from . import apiindex
 from . import catalog as catalog_mod
 from . import content as content_mod
 from . import inspect as inspect_mod
+from . import locale as locale_mod
 from . import templates
 from .ports import PORTS_SCRIPTS, PortsError, PortsRepo, discover_ports
 from .relink import CORE_TOOLS, RelinkError, RelinkRepo, discover_relink
@@ -452,6 +453,75 @@ def cmd_content_new(args: argparse.Namespace) -> int:
         return 2
 
 
+# --------------------------------------------------------------------------- localization (M3)
+
+
+def cmd_locale_report(args: argparse.Namespace) -> int:
+    try:
+        report, code = locale_mod.report(args.mod, ref=args.ref, langs=args.langs)
+    except locale_mod.LocaleError as exc:
+        _print_error(str(exc))
+        return 2
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return code
+    print(f"locale report: {report['mod']} (ref={report['reference']}, languages={', '.join(report['languages']) or 'none'}, keys={report['key_count']})")
+    for lang in report["languages"]:
+        info = report["files"][lang]
+        bits = [f"{info['keys']} keys"]
+        if info["missing"]:
+            bits.append(f"missing {len(info['missing'])}: {', '.join(info['missing'])}")
+        if info["extra"]:
+            bits.append(f"extra {len(info['extra'])}: {', '.join(info['extra'])}")
+        if info["empty"]:
+            bits.append(f"empty {len(info['empty'])}: {', '.join(info['empty'])}")
+        if info["duplicates"]:
+            bits.append(f"duplicates: {'; '.join(info['duplicates'])}")
+        if info["parse_errors"]:
+            bits.append(f"parse errors: {'; '.join(info['parse_errors'])}")
+        print(f"  {lang}.ini: " + "; ".join(bits))
+    for lang in report["missing_languages"]:
+        print(f"  missing expected language: locales/{lang}.ini")
+    for warning in report["warnings"]:
+        print(f"  warning: {warning}")
+    for error in report["errors"]:
+        print(f"  error: {error}")
+    print("locale report: " + ("OK" if report["ok"] else f"{len(report['errors'])} issue(s)"))
+    return code
+
+
+def cmd_locale_fill(args: argparse.Namespace) -> int:
+    try:
+        result, code = locale_mod.fill(
+            args.mod, ref=args.ref, to=args.to, write=args.write, create=args.create
+        )
+    except locale_mod.LocaleError as exc:
+        _print_error(str(exc))
+        return 2
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return code
+    mode = "write" if args.write else "dry-run (pass --write to apply)"
+    print(f"locale fill: {result['mod']} (ref={result['reference']}, {mode})")
+    for lang in result["targets"]:
+        change = result["changes"][lang]
+        status = change["status"]
+        added = change["added"]
+        if status == "skipped-missing":
+            print(f"  {lang}.ini: skipped (missing; pass --create to create it)")
+        elif not added:
+            print(f"  {lang}.ini: clean")
+        else:
+            print(f"  {lang}.ini: {status} (+{len(added)}: {', '.join(added)})")
+    if not args.write and any(change["added"] for change in result["changes"].values()):
+        print("locale fill: dry-run only; nothing written")
+    elif result["changed"]:
+        print("locale fill: files updated; review and translate the added values")
+    else:
+        print("locale fill: nothing to do")
+    return code
+
+
 # --------------------------------------------------------------------------- Monster-Ports commands
 
 
@@ -653,6 +723,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="machine-readable report")
     p.add_argument("target", metavar="MOD_DIR", help="mod directory (or its mod.ini)")
     p.set_defaults(func=cmd_inspect)
+
+    locale_p = sub.add_parser("locale", help="M3 localization: report/fill locales/*.ini (en/es/zh/ko/ja/fr/de/ru)")
+    lsub = locale_p.add_subparsers(dest="locale_command", metavar="ACTION")
+    p = lsub.add_parser("report", help="compare locales/*.ini against a reference language")
+    p.add_argument("mod", metavar="MOD_DIR", help="mod directory containing locales/")
+    p.add_argument("--ref", default="en", help="reference language (default en)")
+    p.add_argument("--langs", metavar="CODES", help="expected languages, comma-separated (e.g. en,zh,ja)")
+    p.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    p.set_defaults(func=cmd_locale_report)
+    p = lsub.add_parser("fill", help="append missing keys to target locales from a reference language")
+    p.add_argument("mod", metavar="MOD_DIR", help="mod directory containing locales/")
+    p.add_argument("--from", dest="ref", default="en", help="reference language (default en)")
+    p.add_argument("--to", metavar="CODES", help="target languages, comma-separated (default: all present except reference)")
+    p.add_argument("--write", action="store_true", help="actually modify locale files (default: dry-run)")
+    p.add_argument("--create", action="store_true", help="create target files that do not exist yet")
+    p.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    p.set_defaults(func=cmd_locale_fill)
 
     content = sub.add_parser("content", help="M3 content/parameter builder (generates a Lua content mod via mhgu helpers)")
     _add_common_relink(content)

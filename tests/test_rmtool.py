@@ -653,6 +653,124 @@ class RMtoolTest(unittest.TestCase):
         self.assertEqual(mod["map"], 17)
         self.assertEqual(mod["rem"], 91180)
 
+    # ------------------------------------------------------------------ tests: M3 locale tool
+
+    def _locale_mod(self, name: str, files: dict[str, str]) -> Path:
+        mod = self.tmp / name
+        loc = mod / "locales"
+        loc.mkdir(parents=True)
+        for filename, text in files.items():
+            (loc / filename).write_text(text, encoding="utf-8", newline="\n")
+        return mod
+
+    def test_locale_report_fill(self) -> None:
+        en = (
+            "# English strings\n"
+            "name = Demo\n"
+            "label.greet = Greet\n"
+            "help.greet = Help text\n"
+            "choice.a = Choice A\n"
+        )
+        mod = self._locale_mod(
+            "loc-mod",
+            {
+                "en.ini": en,
+                "fr.ini": en,
+                "zh.ini": "name = 演示\nhelp.greet = 帮助文本\nchoice.a = 选项 A\nextra = 额外\n",
+            },
+        )
+        proc = self.run_tool("locale", "report", str(mod), "--json")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["languages"], ["en", "fr", "zh"])
+        self.assertEqual(report["key_count"], 4)
+        self.assertEqual(report["files"]["fr"]["missing"], [])
+        self.assertEqual(report["files"]["zh"]["missing"], ["label.greet"])
+        self.assertEqual(report["files"]["zh"]["extra"], ["extra"])
+        self.assertIn("locales/zh.ini: missing 1 key(s): label.greet", "\n".join(report["errors"]))
+
+        proc = self.run_tool("locale", "report", str(mod), "--langs", "en,zh,ja", "--json")
+        self.assertEqual(proc.returncode, 1)
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["missing_languages"], ["ja"])
+
+        # dry-run fill does not modify the file
+        before = (mod / "locales" / "zh.ini").read_text(encoding="utf-8")
+        proc = self.run_tool("locale", "fill", str(mod), "--to", "zh", "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        result = json.loads(proc.stdout)
+        self.assertFalse(result["changed"])
+        self.assertEqual(result["changes"]["zh"]["status"], "would-update")
+        self.assertEqual(result["changes"]["zh"]["added"], ["label.greet"])
+        self.assertEqual((mod / "locales" / "zh.ini").read_text(encoding="utf-8"), before)
+
+        proc = self.run_tool("locale", "fill", str(mod), "--to", "zh", "--write", "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        result = json.loads(proc.stdout)
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["changes"]["zh"]["status"], "updated")
+        zh = (mod / "locales" / "zh.ini").read_text(encoding="utf-8")
+        self.assertIn("label.greet = Greet", zh)
+        self.assertIn("# TODO translate", zh)
+        proc = self.run_tool("locale", "report", str(mod), "--json")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue(json.loads(proc.stdout)["ok"])
+
+        # create a missing language file
+        proc = self.run_tool("locale", "fill", str(mod), "--to", "ja", "--create", "--write")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        ja = (mod / "locales" / "ja.ini").read_text(encoding="utf-8")
+        for key in ("name = Demo", "label.greet = Greet", "help.greet = Help text", "choice.a = Choice A"):
+            self.assertIn(key, ja)
+        proc = self.run_tool("locale", "report", str(mod), "--langs", "en,zh,ja", "--json")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+        # without --create, missing target is skipped
+        proc = self.run_tool("locale", "fill", str(mod), "--to", "ko", "--json")
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(json.loads(proc.stdout)["changes"]["ko"]["status"], "skipped-missing")
+        self.assertFalse((mod / "locales" / "ko.ini").exists())
+
+    def test_locale_report_issues(self) -> None:
+        mod = self._locale_mod(
+            "loc-issues",
+            {
+                "en.ini": "a = 1\nbadline\nb = 2\na = 3\n",
+                "zh.ini": "a = \n[extra]\nx = 1\n",
+                "xx.ini": "a = 1\n",
+            },
+        )
+        proc = self.run_tool("locale", "report", str(mod), "--json")
+        self.assertEqual(proc.returncode, 1)
+        report = json.loads(proc.stdout)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["unknown_files"], ["xx.ini"])
+        en = report["files"]["en"]
+        self.assertTrue(en["parse_errors"])
+        self.assertTrue(en["duplicates"])
+        zh = report["files"]["zh"]
+        self.assertEqual(zh["missing"], ["b"])
+        self.assertEqual(zh["empty"], ["a"])
+        self.assertTrue(any("section" in w for w in report["warnings"]))
+        self.assertTrue(any("unknown language" in e for e in report["errors"]))
+
+        proc = self.run_tool("locale", "fill", str(mod), "--to", "zh", "--write")
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("unknown language file", proc.stderr)
+        (mod / "locales" / "xx.ini").unlink()
+        proc = self.run_tool("locale", "fill", str(mod), "--to", "zh", "--write")
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("locales/en.ini", proc.stderr)
+
+        proc = self.run_tool("locale", "report", str(self.tmp / "nope"))
+        self.assertEqual(proc.returncode, 2)
+        proc = self.run_tool("locale", "report", str(mod), "--ref", "xx")
+        self.assertEqual(proc.returncode, 2)
+        proc = self.run_tool("locale", "fill", str(mod), "--to", "xx")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("unknown language", proc.stderr)
+
     # ------------------------------------------------------------------ tests: M3 content builder
 
     def test_content_builder_item_armor_weapon(self) -> None:
