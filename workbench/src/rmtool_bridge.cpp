@@ -4,14 +4,18 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
 #ifdef _WIN32
 #include <process.h>
+#include <windows.h>
 #define RM_POPEN _popen
 #define RM_PCLOSE _pclose
 #else
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #define RM_POPEN popen
@@ -187,6 +191,152 @@ bool run_rmtool_json(const BridgeOptions& opt, const std::vector<std::string>& a
         return false;
     }
     return true;
+}
+
+
+namespace {
+
+std::filesystem::path resolve_executable(const std::string& exe, const std::string& cwd) {
+    std::error_code ec;
+    std::filesystem::path raw(exe);
+    if (raw.has_parent_path()) {
+        std::filesystem::path candidate = raw.is_relative() ? std::filesystem::path(cwd) / raw : raw;
+        candidate = candidate.lexically_normal();
+        return std::filesystem::is_regular_file(candidate, ec) ? candidate : std::filesystem::path();
+    }
+    const char* path_env = std::getenv("PATH");
+    if (!path_env) return {};
+    const std::string paths(path_env);
+#ifdef _WIN32
+    const char sep = ';';
+#else
+    const char sep = ':';
+#endif
+    size_t start = 0;
+    while (start <= paths.size()) {
+        size_t end = paths.find(sep, start);
+        std::string dir = paths.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        if (!dir.empty()) {
+            std::filesystem::path base = std::filesystem::path(dir) / raw;
+            if (std::filesystem::is_regular_file(base, ec)) return base.lexically_normal();
+#ifdef _WIN32
+            if (!raw.has_extension()) {
+                base += L".exe";
+                if (std::filesystem::is_regular_file(base, ec)) return base.lexically_normal();
+            }
+#endif
+        }
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    return {};
+}
+
+}  // namespace
+
+bool launch_detached(const std::string& exe, const std::vector<std::string>& args,
+                     const std::string& cwd, const std::string& log_path, std::string& error) {
+    error.clear();
+    std::error_code ec;
+    std::filesystem::path exe_path = resolve_executable(exe, cwd);
+    if (exe_path.empty()) {
+        error = "executable not found: " + exe;
+        return false;
+    }
+    if (!std::filesystem::is_directory(cwd, ec)) {
+        error = "working directory not found: " + cwd;
+        return false;
+    }
+    if (auto parent = std::filesystem::path(log_path).parent_path(); !parent.empty()) {
+        std::filesystem::create_directories(parent, ec);
+    }
+#ifdef _WIN32
+    std::wstring wexe = exe_path.wstring();
+    std::wstring wcwd = std::filesystem::path(cwd).wstring();
+    std::wstring wlog = std::filesystem::path(log_path).wstring();
+    std::wstring command = L"\"" + wexe + L"\"";
+    for (const std::string& arg : args) {
+        int n = MultiByteToWideChar(CP_UTF8, 0, arg.c_str(), -1, nullptr, 0);
+        std::wstring warg(n > 0 ? n - 1 : 0, L'\0');
+        if (n > 1) MultiByteToWideChar(CP_UTF8, 0, arg.c_str(), -1, &warg[0], n);
+        command += L" \"" + warg + L"\"";
+    }
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE log_handle = CreateFileW(wlog.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (log_handle == INVALID_HANDLE_VALUE) {
+        error = "cannot open log file: " + log_path;
+        return false;
+    }
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = log_handle;
+    si.hStdError = log_handle;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> cmdline(command.begin(), command.end());
+    cmdline.push_back(L'\0');
+    BOOL ok = CreateProcessW(wexe.c_str(), cmdline.data(), nullptr, nullptr, TRUE,
+                             CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS, nullptr, wcwd.c_str(), &si, &pi);
+    CloseHandle(log_handle);
+    if (!ok) {
+        error = "CreateProcess failed for " + exe_path.string();
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+#else
+    std::vector<std::string> argv;
+    argv.push_back(exe_path.string());
+    for (const std::string& arg : args) argv.push_back(arg);
+    std::vector<char*> cargv;
+    for (std::string& arg : argv) cargv.push_back(arg.data());
+    cargv.push_back(nullptr);
+    pid_t pid = fork();
+    if (pid < 0) {
+        error = "fork failed";
+        return false;
+    }
+    if (pid > 0) {
+        int status = 0;
+        waitpid(pid, &status, 0);
+        return true;
+    }
+    setsid();
+    pid_t grandchild = fork();
+    if (grandchild < 0) _exit(1);
+    if (grandchild > 0) _exit(0);
+    int fd = open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        dup2(fd, STDOUT_FILENO);
+        dup2(fd, STDERR_FILENO);
+        if (fd > 2) close(fd);
+    }
+    int devnull = open("/dev/null", O_RDONLY);
+    if (devnull >= 0) {
+        dup2(devnull, STDIN_FILENO);
+        if (devnull > 2) close(devnull);
+    }
+    if (chdir(cwd.c_str()) != 0) _exit(127);
+    execv(exe_path.c_str(), cargv.data());
+    _exit(127);
+#endif
+}
+
+std::string read_file_tail(const std::string& path, size_t max_bytes) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in) return {};
+    std::streamoff size = in.tellg();
+    if (size <= 0) return {};
+    std::streamoff start = size > static_cast<std::streamoff>(max_bytes) ? size - static_cast<std::streamoff>(max_bytes) : 0;
+    in.seekg(start);
+    std::string data(static_cast<size_t>(size - start), '\0');
+    in.read(data.data(), static_cast<std::streamsize>(data.size()));
+    data.resize(static_cast<size_t>(in.gcount()));
+    return data;
 }
 
 }  // namespace rmwb

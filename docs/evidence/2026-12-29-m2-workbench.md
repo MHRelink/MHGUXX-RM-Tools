@@ -71,3 +71,17 @@
 
 - 临时个人镜像 `MEKCCK/rm-tools-ci`：`RM Workbench build` run **`52527229274`**：**ubuntu-latest + windows-latest 均 success**（构建 + `--self-test`，含 api 检索 `api_matches=12`）；`RM tools tests` run **`52527229096`**：6/6 jobs success（31 tests）。临时仓库已删除。
 - 本地 Linux：`--self-test`（api_matches=12；带 `--ports` 时 ports=6）、离屏中文 UI 截图通过；`.work/` 清理；`/tmp` 无我方文件。
+
+## M2 后续 3：Run 页（Install / Launch Relink / 日志 / 打开目录）（2026-12-29 晚）
+
+- **Run 标签页**：
+  - `Relink executable` + `Game root`：默认探测 `<relink>/build/mhguxx-relink[.exe]` 与其目录（本机 Relink 有 `build/mhguxx-relink`）；`--relink-exe`/`--game-dir` 可覆盖；exe 用原生文件选择，game root 用原生目录选择。
+  - `Install selected mod -> runtime_mods`：复制到 `<game>/runtime_mods/<id>`；目标已存在需勾选 `Overwrite installed mod`；不改存档、不写 `enabled.txt`；日志提示重启 Relink 生效。
+  - `Launch Relink`：`rmwb::launch_detached`（POSIX double-fork+setsid+execv；Windows `CreateProcessW` + `DETACHED_PROCESS` + `CREATE_NEW_PROCESS_GROUP`），cwd=game root，stdout/stderr 重定向到 `.work/workbench-logs/relink-YYYYMMDD-HHMMSS.log`；`Refresh log` 读尾部 16KB；`Open log file` / `Open game folder` / `Open mod folder` 用 `SDL_OpenURL(file://…)`。
+  - 可执行文件解析：含路径按 cwd 解析；裸命令名搜索 `PATH`（Windows 自动补 `.exe`）。
+- **`--self-test` 扩展**：在 `.work/workbench-selftest/` 下创建假 game root → `install_mod` 校验 `<fake>/runtime_mods/<id>/mod.ini` → 清理；用当前 Python `-c "print('workbench-launch-ok')"` 验证 detached 启动+日志重定向（轮询日志直到出现标记，最多 2s）→ 清理；输出增加 `install=ok launch=ok`。
+- 本地验证（Linux）：
+  - `--self-test`：`… pack=ok install=ok launch=ok api_matches=12`（rc=0）；
+  - `--self-test --ports <Monster-Ports>`：`… install=ok launch=ok api_matches=12 ports=6`；
+  - 构建成功；未在真实 Relink 上点击 Launch/Install（本地 Relink `build/mhguxx-relink` 存在，但启动游戏需要游戏数据/桌面会话；仅验证了 detached 启动/日志/安装复制逻辑）。
+- 未实现：外部编辑器/代码编辑器、API 插入代码片段、Ports 构建按钮（仅只读列表/加载）、Pack 签名密钥管理、实时日志 tail/错误高亮、快捷键/主题细节。

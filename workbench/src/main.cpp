@@ -10,11 +10,18 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 #include <nlohmann/json.hpp>
 
@@ -91,6 +98,12 @@ struct AppState {
     json api_result;
     bool api_ran = false;
     std::string api_error;
+    std::string relink_exe;
+    std::string game_dir;
+    bool overwrite_installed = false;
+    std::string run_log;
+    std::string run_log_path;
+    bool run_ran = false;
     std::string log;
     std::string status = "ready";
     bool scroll_log = false;
@@ -100,7 +113,7 @@ const char* kCatalogSections[] = {"All", "hooks", "events", "exports", "wasm_imp
 
 void append_log(AppState& state, const std::string& text);
 
-enum class DialogTarget { Relink = 0, Workspace = 1, Ports = 2 };
+enum class DialogTarget { Relink = 0, Workspace = 1, Ports = 2, Executable = 3, GameDir = 4 };
 AppState* g_dialog_state = nullptr;
 SDL_Window* g_window = nullptr;
 
@@ -115,6 +128,8 @@ void SDLCALL folder_dialog_cb(void* userdata, const char* const* filelist, int) 
     if (target == DialogTarget::Relink) g_dialog_state->bridge.relink = chosen;
     else if (target == DialogTarget::Workspace) g_dialog_state->workspace = chosen;
     else if (target == DialogTarget::Ports) g_dialog_state->bridge.ports = chosen;
+    else if (target == DialogTarget::Executable) g_dialog_state->relink_exe = chosen;
+    else if (target == DialogTarget::GameDir) g_dialog_state->game_dir = chosen;
     g_dialog_state->status = "path selected";
 }
 
@@ -124,9 +139,44 @@ void pick_folder(AppState& state, DialogTarget target) {
     std::string initial;
     if (target == DialogTarget::Relink) initial = state.bridge.relink;
     else if (target == DialogTarget::Workspace) initial = state.workspace;
-    else initial = state.bridge.ports;
+    else if (target == DialogTarget::Ports) initial = state.bridge.ports;
+    else if (target == DialogTarget::GameDir) initial = state.game_dir;
     SDL_ShowOpenFolderDialog(folder_dialog_cb, reinterpret_cast<void*>(static_cast<intptr_t>(target)), g_window,
                              initial.empty() ? nullptr : initial.c_str(), false);
+}
+
+void pick_executable(AppState& state) {
+    if (!g_window) return;
+    g_dialog_state = &state;
+    SDL_ShowOpenFileDialog(folder_dialog_cb, reinterpret_cast<void*>(static_cast<intptr_t>(DialogTarget::Executable)), g_window,
+                           nullptr, 0, state.relink_exe.empty() ? nullptr : state.relink_exe.c_str(), false);
+}
+
+void open_path(AppState& state, const fs::path& path, const std::string& what) {
+    auto encode = [](const std::string& raw) {
+        static const char* hex = "0123456789ABCDEF";
+        std::string out;
+        for (unsigned char c : raw) {
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                c == '/' || c == ':' || c == '.' || c == '_' || c == '-' || c == '~') {
+                out += static_cast<char>(c);
+            } else {
+                out += '%';
+                out += hex[c >> 4];
+                out += hex[c & 15];
+            }
+        }
+        return out;
+    };
+    std::string generic = path.lexically_normal().generic_string();
+    std::string url = (generic.rfind("/", 0) == 0 ? "file://" : "file:///") + encode(generic);
+    if (!SDL_OpenURL(url.c_str())) {
+        append_log(state, "[open] " + what + ": " + SDL_GetError());
+        state.status = "open failed";
+        return;
+    }
+    append_log(state, "[open] " + what + ": " + path.string());
+    state.status = "opened " + what;
 }
 
 std::string read_text_file(const fs::path& path) {
@@ -445,6 +495,121 @@ void save_manifest(AppState& state) {
     append_log(state, "[save] " + path.string());
 }
 
+void install_mod(AppState& state) {
+    if (state.selected < 0) {
+        state.status = "no mod selected";
+        return;
+    }
+    if (state.game_dir.empty()) {
+        state.status = "game dir not set";
+        append_log(state, "[install] set the game root directory first");
+        return;
+    }
+    std::error_code ec;
+    const fs::path game(state.game_dir);
+    if (!fs::is_directory(game, ec)) {
+        state.status = "game dir not found";
+        append_log(state, "[install] game root not found: " + state.game_dir);
+        return;
+    }
+    const fs::path mod_dir(state.mods[state.selected]);
+    const fs::path target = game / "runtime_mods" / mod_dir.filename();
+    if (fs::exists(target, ec) && !state.overwrite_installed) {
+        state.status = "mod already installed";
+        append_log(state, "[install] target exists, enable Overwrite to replace: " + target.string());
+        return;
+    }
+    if (fs::exists(target, ec)) {
+        fs::remove_all(target, ec);
+        if (ec) {
+            state.status = "install failed";
+            append_log(state, "[install] cannot remove existing target: " + ec.message());
+            return;
+        }
+    }
+    fs::create_directories(target.parent_path(), ec);
+    fs::copy(mod_dir, target, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
+    if (ec) {
+        state.status = "install failed";
+        append_log(state, "[install] copy failed: " + ec.message());
+        return;
+    }
+    state.status = "installed to runtime_mods";
+    append_log(state, "[install] " + mod_dir.filename().string() + " -> " + target.string() + " (restart Relink to load)");
+}
+
+void refresh_run_log(AppState& state) {
+    state.run_ran = true;
+    if (state.run_log_path.empty()) {
+        state.run_log = "";
+        return;
+    }
+    state.run_log = rmwb::read_file_tail(state.run_log_path, 16000);
+}
+
+void launch_relink(AppState& state) {
+    if (state.relink_exe.empty()) {
+        state.status = "relink exe not set";
+        append_log(state, "[run] set the Relink executable path first");
+        return;
+    }
+    std::string game = state.game_dir;
+    if (game.empty()) {
+        std::error_code ec;
+        game = fs::path(state.relink_exe).parent_path().string();
+        if (game.empty() || !fs::is_directory(game, ec)) {
+            state.status = "game dir not set";
+            append_log(state, "[run] set the game root directory first");
+            return;
+        }
+        state.game_dir = game;
+    }
+    std::error_code ec;
+    fs::path cwd = fs::current_path(ec);
+    fs::path log_dir = cwd / ".work" / "workbench-logs";
+    fs::create_directories(log_dir, ec);
+    std::time_t now = std::time(nullptr);
+    std::tm tm_value{};
+#ifdef _WIN32
+    localtime_s(&tm_value, &now);
+#else
+    localtime_r(&now, &tm_value);
+#endif
+    char stamp[32];
+    std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", &tm_value);
+    fs::path log_path = log_dir / (std::string("relink-") + stamp + ".log");
+    std::string error;
+    if (!rmwb::launch_detached(state.relink_exe, {}, game, log_path.string(), error)) {
+        state.status = "launch failed";
+        append_log(state, "[run] " + error);
+        return;
+    }
+    state.run_log_path = log_path.string();
+    state.run_log.clear();
+    state.run_ran = true;
+    state.status = "Relink launched";
+    append_log(state, "[run] launched " + state.relink_exe + " (cwd " + game + ")\n[run] log: " + log_path.string());
+}
+
+void auto_detect_launch_paths(AppState& state) {
+    if (!state.relink_exe.empty() || state.bridge.relink.empty()) return;
+    std::error_code ec;
+    const fs::path root(state.bridge.relink);
+#ifdef _WIN32
+    const char* names[] = {"build/mhguxx-relink.exe", "mhguxx-relink.exe"};
+#else
+    const char* names[] = {"build/mhguxx-relink", "mhguxx-relink"};
+#endif
+    for (const char* name : names) {
+        fs::path candidate = root / name;
+        if (fs::is_regular_file(candidate, ec)) {
+            state.relink_exe = candidate.lexically_normal().string();
+            if (state.game_dir.empty()) state.game_dir = candidate.parent_path().lexically_normal().string();
+            return;
+        }
+    }
+}
+
 std::string relative_label(const AppState& state, const std::string& path) {
     std::error_code ec;
     fs::path rel = fs::relative(fs::path(path), fs::path(state.workspace), ec);
@@ -532,6 +697,43 @@ int self_test(AppState& state) {
     }
     fs::remove(out, ec);
     fs::remove(out.parent_path(), ec);
+    // Install check into a fake game root under .work (cleaned up below).
+    const fs::path fake_game = fs::current_path(ec) / ".work" / "workbench-selftest" / "game";
+    fs::create_directories(fake_game, ec);
+    state.game_dir = fake_game.string();
+    state.overwrite_installed = true;
+    install_mod(state);
+    if (state.status != "installed to runtime_mods" ||
+        !fs::is_regular_file(fake_game / "runtime_mods" / fs::path(state.mods[chosen]).filename() / "mod.ini", ec)) {
+        std::fprintf(stderr, "self-test: install failed: %s\n", state.status.c_str());
+        return 1;
+    }
+    fs::remove_all(fake_game, ec);
+    state.game_dir.clear();
+    // Detached launch + stdout/stderr redirect check using the current Python interpreter.
+    const fs::path launch_log = fs::current_path(ec) / ".work" / "workbench-selftest" / "launch.log";
+    fs::create_directories(launch_log.parent_path(), ec);
+    std::string launch_error;
+    if (!rmwb::launch_detached(rmwb::default_python(), {"-c", "print('workbench-launch-ok')"},
+                               fs::current_path(ec).string(), launch_log.string(), launch_error)) {
+        std::fprintf(stderr, "self-test: launch failed: %s\n", launch_error.c_str());
+        return 1;
+    }
+    bool launched = false;
+    for (int attempt = 0; attempt < 40 && !launched; ++attempt) {
+        std::string tail = rmwb::read_file_tail(launch_log.string(), 4096);
+        if (tail.find("workbench-launch-ok") != std::string::npos) launched = true;
+#ifdef _WIN32
+        Sleep(50);
+#else
+        usleep(50000);
+#endif
+    }
+    fs::remove(launch_log, ec);
+    if (!launched) {
+        std::fprintf(stderr, "self-test: detached launch produced no log output\n");
+        return 1;
+    }
     size_t ports_count = 0;
     if (!state.bridge.ports.empty()) {
         run_ports_list(state);
@@ -542,8 +744,9 @@ int self_test(AppState& state) {
         }
         ports_count = state.ports_result["modules"].size();
     }
+    const std::string ports_suffix = state.bridge.ports.empty() ? std::string() : (" ports=" + std::to_string(ports_count));
     std::printf(
-        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=ok api_matches=%zu%s%zu\n",
+        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=ok install=ok launch=ok api_matches=%zu%s\n",
         state.mods.size(),
         relative_label(state, state.mods[chosen]).c_str(),
         state.catalog["hooks"].size(),
@@ -555,8 +758,7 @@ int self_test(AppState& state) {
         state.catalog["content_fields"].size(),
         risk.c_str(),
         state.api_result["matches"].size(),
-        state.bridge.ports.empty() ? "" : " ports=",
-        ports_count);
+        ports_suffix.c_str());
     return 0;
 }
 
@@ -731,6 +933,8 @@ void draw_manifest_tab(AppState& state) {
     if (ImGui::Button(tr("Save mod.ini", "保存 mod.ini"))) save_manifest(state);
     ImGui::SameLine();
     if (ImGui::Button(tr("Reload file", "重新读取"))) load_manifest(state);
+    ImGui::SameLine();
+    if (ImGui::Button(tr("Open folder", "打开目录"))) open_path(state, state.mods[state.selected], "mod folder");
     ImGui::SameLine();
     ImGui::TextDisabled("%s", tr("edit mod.ini; Save writes the file", "编辑 mod.ini；点击保存才写文件"));
     ImGui::Separator();
@@ -932,6 +1136,55 @@ void draw_pack_tab(AppState& state) {
     }
 }
 
+void draw_run_tab(AppState& state) {
+    ImGui::SetNextItemWidth(520);
+    ImGui::InputTextWithHint("##relink-exe", tr("Relink executable (mhguxx-relink / .exe)", "Relink 可执行文件 (mhguxx-relink / .exe)"), &state.relink_exe);
+    ImGui::SameLine();
+    if (ImGui::SmallButton("##pick-exe")) pick_executable(state);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Choose Relink executable", "选择 Relink 可执行文件"));
+    ImGui::SameLine();
+    if (ImGui::Button(tr("Launch Relink", "启动 Relink"))) {
+        launch_relink(state);
+        refresh_run_log(state);
+    }
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s", tr("uses .work/workbench-logs/ (never /tmp); no save edits", "日志写 .work/workbench-logs/（不用 /tmp）；不改存档"));
+
+    ImGui::SetNextItemWidth(520);
+    ImGui::InputTextWithHint("##game-dir", tr("Game root (contains data/ and runtime_mods/)", "游戏根目录（含 data/ 与 runtime_mods/）"), &state.game_dir);
+    ImGui::SameLine();
+    if (ImGui::SmallButton("##pick-game")) pick_folder(state, DialogTarget::GameDir);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Choose game root folder", "选择游戏根目录"));
+    ImGui::SameLine();
+    if (ImGui::Button(tr("Open game folder", "打开游戏目录"))) open_path(state, state.game_dir, "game folder");
+    ImGui::Separator();
+
+    ImGui::Checkbox(tr("Overwrite installed mod", "覆盖已安装模组"), &state.overwrite_installed);
+    ImGui::SameLine();
+    if (ImGui::Button(tr("Install selected mod -> runtime_mods", "安装当前模组到 runtime_mods"))) install_mod(state);
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s", tr("copies the mod folder into <game>/runtime_mods/<id>; restart Relink to load", "复制到 <游戏>/runtime_mods/<id>；重启 Relink 生效"));
+    ImGui::Separator();
+
+    ImGui::TextDisabled("%s", tr("Last launch log:", "最近启动日志:"));
+    ImGui::SameLine();
+    ImGui::TextUnformatted(state.run_log_path.empty() ? tr("(none)", "（无）") : state.run_log_path.c_str());
+    ImGui::SameLine();
+    if (ImGui::Button(tr("Refresh log", "刷新日志"))) refresh_run_log(state);
+    ImGui::SameLine();
+    if (ImGui::Button(tr("Open log file", "打开日志文件")) && !state.run_log_path.empty()) open_path(state, state.run_log_path, "log file");
+    ImGui::SameLine();
+    if (ImGui::Button(tr("Open mod folder", "打开模组目录")) && state.selected >= 0) open_path(state, state.mods[state.selected], "mod folder");
+    ImGui::BeginChild("run-log", ImVec2(0, 0), true);
+    if (!state.run_ran || state.run_log.empty()) {
+        ImGui::TextDisabled("%s", tr("Launch Relink (or pick a log and press Refresh) to inspect its stdout/stderr here.",
+                                     "启动 Relink（或刷新日志）后在这里查看 stdout/stderr。"));
+    } else {
+        ImGui::TextUnformatted(state.run_log.c_str());
+    }
+    ImGui::EndChild();
+}
+
 void draw_ui(AppState& state) {
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(viewport->WorkPos);
@@ -1017,6 +1270,10 @@ void draw_ui(AppState& state) {
             draw_ports_tab(state);
             ImGui::EndTabItem();
         }
+        if (ImGui::BeginTabItem(tr("Run", "运行"))) {
+            draw_run_tab(state);
+            ImGui::EndTabItem();
+        }
         ImGui::EndTabBar();
     }
     ImGui::EndChild();
@@ -1049,6 +1306,8 @@ void print_usage() {
         "  --workspace PATH     mod dir / runtime_mods / examples dir\n"
         "  --rmtool-root PATH   directory containing the rmtool/ Python package\n"
         "  --python PATH        Python executable (default: python3 on Linux, python on Windows, or RMTOOL_PYTHON)\n"
+        "  --relink-exe PATH    Relink executable for the Run tab (default: <relink>/build/mhguxx-relink[.exe])\n"
+        "  --game-dir PATH      game root containing data/ and runtime_mods/ (default: exe directory)\n"
         "  --cjk-font PATH      TTF/OTF font for CJK glyphs (default: auto-detect Noto CJK / MS YaHei)\n"
         "  --no-cjk-font        keep the default ASCII font (English UI labels)\n"
         "  --self-test          headless check of catalog + inspect + check (no window; for CI)\n"
@@ -1104,6 +1363,10 @@ int main(int argc, char** argv) {
             if (!next(state.cjk_font)) return 2;
         } else if (arg == "--no-cjk-font") {
             no_cjk_font = true;
+        } else if (arg == "--relink-exe") {
+            if (!next(state.relink_exe)) return 2;
+        } else if (arg == "--game-dir") {
+            if (!next(state.game_dir)) return 2;
         } else if (arg == "--frames") {
             std::string value;
             if (!next(value)) return 2;
@@ -1116,6 +1379,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    auto_detect_launch_paths(state);
     if (self_test_mode) return self_test(state);
     if (!screenshot_path.empty() && frames <= 0) frames = 3;
 

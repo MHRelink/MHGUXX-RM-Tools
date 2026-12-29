@@ -12,10 +12,15 @@
 - **Pack 标签页**：设置输出 `.rmod` 路径（默认 `rmtool-out/<mod-id>.rmod`），通过 `rmtool pack pack ... -o ...` 生成归档并 `verify`；显示命令输出/退出码。未签名归档；签名/密钥用 `rmtool pack keygen/pack --ed25519-key`。仅点击 Pack 才写文件。
 - **API Catalog 标签页**：搜索/过滤 `rmtool catalog`（hooks/events/exports/wasm_imports/lua_api/manifest/content_fields）；选择条目后可 **Copy**（Ctrl+点击也可复制）或 **Search docs**（`rmtool api --json` 在 Relink 文档/SDK/示例中定位说明，显示 `file:line text`）。
 - **Ports 标签页**：填写 `MHGUXX-Monster-Ports` 检出路径并 **Load ports**（`rmtool ports list --json`），以表格只读显示 registry 模块（module/state/maintainer/species/quest/era/map/rem）；构建仍用 `rmtool ports build/menu/map-port`。
-- **文件夹选择**：Relink / Workspace / Ports 路径旁有 `...` 按钮，调用 SDL3 原生目录选择对话框（取消/不可用不影响已有路径）。
+- **Run 标签页（本地运行回路）**：
+  - `Relink executable` / `Game root`（默认自动探测 `<relink>/build/mhguxx-relink[.exe]` 与其目录；可用 `--relink-exe`/`--game-dir` 覆盖，`...` 选文件/目录）。
+  - **Install selected mod → runtime_mods**：把当前 mod 目录复制到 `<game>/runtime_mods/<id>`（已存在需勾选 `Overwrite installed mod`；不自动改存档/不写 `enabled.txt`）；重启 Relink 生效。
+  - **Launch Relink**：detached 启动 exe（cwd=game root），stdout/stderr 重定向到 `.work/workbench-logs/relink-YYYYMMDD-HHMMSS.log`（不写 `/tmp`）；**Refresh log** 读尾部（最多 16KB）显示在 Run 页；**Open log file** / **Open game folder** 用系统默认程序打开。
+  - Manifest/Ports/Run 页提供 **Open folder / Open mod folder**（`SDL_OpenURL file://…`，系统文件管理器/默认程序）。
+- **文件夹选择**：Relink / Workspace / Ports / Game root 路径旁 `...` 调 SDL3 原生目录选择；Relink exe 用原生文件选择（取消/不可用不影响已有路径）。
 - **中文 UI**：自动探测系统 CJK 字体（Linux Noto CJK/WQY；Windows 微软雅黑/黑体/宋体/等线；macOS PingFang/STHeiti）并切换中文界面；无 CJK 字体时回落英文UI。可用 `--cjk-font PATH` 指定字体，`--no-cjk-font` 强制英文/默认字体。
 - **日志条**：显示命令结果/错误；`Reload` 重新扫描 Workspace 并刷新 catalog。
-- **`--self-test`**：无窗口自检（catalog + inspect + check + audit + api 检索 + pack/verify；传 `--ports` 时另测 ports list；pack 写入当前目录 `.work/workbench-selftest/` 后清理，不写 `/tmp`），供 CI/无桌面环境使用。
+- **`--self-test`**：无窗口自检（catalog + inspect + check + audit + api 检索 + pack/verify + install 到假游戏根 + detached launch/日志捕获；传 `--ports` 时另测 ports list；临时文件全部在 `.work/workbench-selftest/` 后清理，不写 `/tmp`），供 CI/无桌面环境使用。
 - **`--screenshot PATH`**：保存首个可用帧 BMP（隐含 `--frames 3`；用于文档/回归截图；不写 `/tmp`）。
 
 ## 构建
@@ -50,10 +55,11 @@ ImGui 1.92.8（核心 + SDL3 + SDLRenderer3 后端 + `imgui_stdlib`）与 nlohma
 
 - `--relink` 也可用 `MHGUXX_RELINK`，`--workspace` 默认当前目录；`--rmtool-root` 默认编译期源码目录，也可用 `RMTOOL_HOME`；`--python` 默认 `python3`（Linux）/`python`（Windows），也可用 `RMTOOL_PYTHON`。
 - 截图/回归：`SDL_VIDEODRIVER=offscreen SDL_RENDER_DRIVER=software ./rmworkbench --screenshot shot.bmp --frames 3 --relink ... --workspace ...`（Linux）。正常桌面运行默认使用 SDL3 自动选择的渲染器（Linux/Wayland 下可用 Vulkan 等）；本工作台是 2D UI，不依赖 Vulkan SDK。
-- **不会写 `imgui.ini`**（`io.IniFilename = nullptr`），不创建临时文件，不执行 mod 代码（WASM/Native 仅静态读取）。
+- **不会写 `imgui.ini`**（`io.IniFilename = nullptr`），不写 `/tmp`；仅在你点击 Save / Pack / Install / Launch 时写对应文件（mod.ini / `.rmod` / game `runtime_mods` / `.work/workbench-logs`）；不执行 mod 代码（WASM/Native 仅静态读取）。
 
 ## 已知限制（M2 首版）
 
-- 尚未实现：外部编辑器/内置代码编辑器、启动 Relink + 日志采集、API 一键插入代码片段（目前是文档检索/复制）、Ports 构建按钮（仅只读列表）、自绘内容批次编辑器、签名密钥管理（Pack 目前为未签名归档）、快捷键/主题细节。
+- 尚未实现：外部编辑器/内置代码编辑器、API 一键插入代码片段（目前是文档检索/复制）、Ports 构建按钮（仅只读列表/运行列表）、自绘内容批次编辑器、签名密钥管理（Pack 目前为未签名归档）、快捷键/主题细节。
+- Relink 启动不做存档/配置修改；若游戏或 exe 缺失只报错不自动下载；日志只在 `.work/workbench-logs/` 下生成。
 - 中文 UI 依赖系统 CJK 字体；无字体时自动回落英文（不会出现缺字方块）。
 - Linux 端已本地构建 + `--self-test`（含 audit/pack）+ 离屏/真实显示 GUI 冒烟 + 中文 UI 截图；Windows 端通过 CI（FetchContent SDL3 + MinGW-w64）构建 + `--self-test` 验证，未在真实 Windows 桌面交互测试。

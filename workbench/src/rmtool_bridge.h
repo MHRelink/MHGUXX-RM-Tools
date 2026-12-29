@@ -35,4 +35,12 @@ bool run_rmtool(const BridgeOptions& opt, const std::vector<std::string>& args,
 bool run_rmtool_json(const BridgeOptions& opt, const std::vector<std::string>& args,
                      nlohmann::json& out, int& exit_code, std::string& error);
 
+// Launch an executable detached with stdout/stderr redirected to log_path.
+// relative exe paths are resolved against cwd.  Returns false on spawn failure.
+bool launch_detached(const std::string& exe, const std::vector<std::string>& args,
+                     const std::string& cwd, const std::string& log_path, std::string& error);
+
+// Read the last max_bytes of a log file (empty if unreadable).
+std::string read_file_tail(const std::string& path, size_t max_bytes);
+
 }  // namespace rmwb
