@@ -15,6 +15,7 @@ Commands:
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import stat
@@ -26,6 +27,21 @@ from pathlib import Path
 LANGS = ("en", "es", "zh", "ko", "ja", "fr", "de", "ru")
 
 _INLINE_COMMENT = re.compile(r"\s[#;]")
+
+#: ``os.link`` errors that mean the filesystem cannot create hard links (FAT,
+#: exFAT, some network/FUSE mounts).  Other errors (EEXIST, EACCES, ENOSPC,
+#: ...) still fail normally.
+_HARDLINK_UNSUPPORTED = {
+    code
+    for code in (
+        getattr(errno, "EXDEV", None),
+        getattr(errno, "EPERM", None),
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "ENOSYS", None),
+    )
+    if code is not None
+}
 
 
 class LocaleError(RuntimeError):
@@ -211,6 +227,50 @@ def _check_path(path: Path) -> None:
         raise LocaleError(f"refusing linked locale path: {path}")
 
 
+def _publish_new_file(tmp: Path, path: Path) -> None:
+    """Create *path* from staged *tmp* without replacing an existing path.
+
+    POSIX uses an atomic hard link (no-clobber, full content visible at once).
+    Filesystems without hard-link support fall back to an exclusive create
+    (``O_EXCL``) followed by writing the staged bytes: a concurrently created
+    destination still fails with ``FileExistsError`` instead of being
+    overwritten, and a partial write is removed again before the error is
+    propagated so rollback sees no half-written locale file.
+    """
+    try:
+        os.link(tmp, path)
+        return
+    except OSError as exc:
+        if exc.errno not in _HARDLINK_UNSUPPORTED:
+            raise
+    data = tmp.read_bytes()
+    mode = stat.S_IMODE(tmp.stat().st_mode)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    complete = False
+    try:
+        try:
+            handle = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            handle.write(data)
+        complete = True
+    finally:
+        if not complete:
+            # Only remove a partial file that still looks like our own write;
+            # leave a concurrent writer's content untouched.
+            try:
+                partial = path.read_bytes()
+            except OSError:
+                partial = None
+            if partial is not None and data.startswith(partial):
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+
+
 def _apply(pending: dict[Path, tuple[str | None, str]]) -> None:
     """Stage every file first. Recheck previews before replacing and undo on I/O failure."""
     recovery: set[Path] = set()
@@ -245,7 +305,7 @@ def _apply(pending: dict[Path, tuple[str | None, str]]) -> None:
                     if os.name == "nt":
                         tmp.rename(path)
                     else:
-                        os.link(tmp, path)
+                        _publish_new_file(tmp, path)
                 else:
                     if _read_file(path) != pending[path][0]:
                         raise LocaleError(f"file changed during fill: {path}")

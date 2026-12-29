@@ -37,9 +37,13 @@ rmtool/
                 生成后跑 rmod_check
   inspect.py    inspect_target()：解析 mod.ini；WASM 二进制 sections（import/export）解析并与 catalog
                 已知导入交叉核对；Native magic 识别 + 可选 llvm-nm/nm 符号检查；Lua 入口检查；不执行 mod
-  content.py    create_content_mod()：M3 内容构建器（item/armor/weapon；本地化名称/描述、多级武器/防具、可选统计）；
-                校验原生 ID/字段，复制 SDK lib/，生成 mod.ini/main.lua（mhgu.item/equipment/weapon + finalize）/README，并调 upstream rmod_check
+  content.py    create_content_mod()/validate_mod_metadata()：M3 内容构建器（item/armor/weapon；本地化名称/描述、多级武器/防具、可选统计）；
+                校验原生 ID/字段、元数据安全（拒绝控制字符/内联注释导致的 INI 截断）、默认 content key；复制 SDK lib/，生成 mod.ini/main.lua/README，并调 upstream rmod_check
+  batch.py      JSON 规格一次生成混合内容模组（暂存→rmod_check→发布；拒绝覆盖/重复字段/越界原生值；JSON 报告路径改写为最终输出）
+  load_plan.py  enabled.txt + deps/load_order 预测加载顺序（text/JSON/DOT；与 runtime 语义对齐）
   deps.py       analyze()/format_text()：M3 依赖/版本/冲突/load_order 分析（siblings、范围语法、拓扑顺序、cycles、issues）
+  release.py    release 流水线：check/audit/inspect/locale/deps + 可选 pack/verify + release.json/RELEASE.md（确定性、拒绝覆盖、失败不产生输出）
+  ci.py         作者 GitHub Actions 工作流生成（Linux+Windows；克隆公开 Relink；check/audit/pack/verify/upload；根目录 .rm-ci 暂存）
   presets.py    list/get/render_preset() + list/get_template()：M3 27 预设 + 14 模板画廊（纯只读数据/占位符）
   explain.py    TOPICS/explain()/explain_messages()：M3 错误解释知识库（正则+关键词评分；--check 用强匹配优先）；
   locale.py     report()/fill()：M3 本地化；按上游 rmod_check 规则解析 locales/*.ini（LANGS=8 语言、默认/mod 段、
@@ -69,6 +73,9 @@ Relink 与 Monster-Ports 采用同一优先级：
 - **`catalog`**（M1）：`catalog <sections>` 输出机器可读目录；`hooks` 取 `rm_host_point_register("...")`，`events` 取 `runtime_mods_events_emit`/`rm_host_event_emit` + hooks，`exports` 用 `ast` 解析 `EXPORTS` 字面量赋值（不执行上游脚本），`wasm_imports` 解析 `RM_IMPORT("...")`，`lua_api` 统计 API/GUIDE 文档的 `rm.*`，`manifest` 解析 `mod.ini.example`（含注释/可选键；跳过 dependencies 动态键），`content_fields` 解析 API 文档根对象字段。
 - **`new --template`**（M1）：`wasm-rust` 生成 `build.py`（仅 Python + cargo；无 `sh`/POSIX 依赖），`Cargo.toml` 包名与 `mod.ini` id/name/wasm 改写为请求的 mod id；预构建 wasm 复制后自动 `rmod_check`。`--kind` 行为保持不变。
 - **`check --json`**（M1）：捕获 `rmod_check.py` 标准输出并解析每个目标的 `errors`/`warnings`；JSON 保留 `returncode`/`ok`/`stdout`/`stderr`；普通模式仍直接透传。
+- **`release`**（M4）：`release.py` 复用 `check` 解析、`audit --json`、`inspect`、`locale.report`、`deps.analyze`、upstream `pack`；`--report-only` 只读；打包模式暂存目录 → pack/verify → 写报告 → 三文件发布；`ok = check.ok && deps.ok && (locale not applicable || locale.ok)`，audit 非阻断；`--pub` 无 `--key` 致命；失败不建输出；JSON 契约供 Workbench 发布页消费。
+- **`ci init`**（M4）：`ci.py` 由 git 根解析 `mod_path`（根模组用 `.rm-ci/<id>` + `git archive HEAD` 暂存，子目录模组直传）；生成矩阵工作流（`shell: bash`、`actions/upload-artifact@v4`）；`--dry-run/--force/--json`；不依赖私有工具。
+- **`ports doctor/check --json/build --dry-run`**（M1/M4）：`ports.py` 追加只读 doctor（必备脚本/ports/port.json + 可选工具链/NDK/Relink header；exit 0/1/2）、`check_json` 包装、`preflight_build` 校验模块/recipe/`--out`/提供的目录；`--dry-run` 不执行 `build_port.py`、不建输出；`--ports`/`--relink` 可在 action 前后（子解析器均挂 common 选项）。
 - **`explain`**（M3）：`explain.py` 内置主题（id/title/patterns/cause/fix/see）；`explain(query)` 按精确 id、id/title 包含、正则 pattern、关键词评分（阈值 8）；`explain --check` 复用 `check` 的 `_parse_check_json`，每个消息优先 score≥30 的主题（最多 3 个）；JSON 输出 `results[].errors/warnings[].topics`；不依赖 Relink（`--check` 除外）。
 - **`deps`**（M3）：`deps.py` 解析 mod.ini 各段 + semver/range（文档/runtime 语法）；`analyze()` 输出报告，`format_text()` 人读；CLI `deps TARGET [--siblings] [--json]`，exit 0/1/2；不依赖 Relink。
 - **`preset`**（M3）：`presets.py` 27 个只读预设 + 模板画廊（覆盖 `templates.TEMPLATES`）；CLI `preset list|show|templates`，`--var KEY=VALUE` 替换 `{{key}}`；错误退出 2。
@@ -116,7 +123,7 @@ Relink 与 Monster-Ports 采用同一优先级：
 
 ## 6. 测试与临时文件
 
-- `make test` 导出 `TMPDIR=$(CURDIR)/.work/tmp`，使用 `unittest` + 临时假 Relink/假 Monster-Ports 目录；不依赖网络/游戏数据/上游仓库。测试覆盖 doctor（含 strict/optional ports）、info、new/list/check/audit/pack 透传与退出码、api 搜索/标题/JSON、ports info/list/check/render/reserve/build/menu/map-port/run 与未知工具错误、catalog 各 section/过滤/未知 section、模板（lua 别名、wasm-rust 跨平台生成、Lua 示例模板、冲突与缺失参数）、`check --json` 解析与退出码、`inspect`（WASM 正常/未知导入/缺 rmod_init/坏 magic/缺文件、Lua、Native 格式）、`ports list --json` 解析、content builder（item/armor/weapon + 本地化/多级/校验，独立 26 tests）、deps 模块 31 tests、presets 74 tests、locale report/fill、explain 主题匹配/--list/--check、CLI deps/preset/content 新参数、含空格路径。
+- `make test` 导出 `TMPDIR=$(CURDIR)/.work/tmp`，使用 `unittest` + 临时假 Relink/假 Monster-Ports 目录；不依赖网络/游戏数据/上游仓库。**327 tests** 覆盖 doctor（含 strict/optional ports）、info、new/list/check/audit/pack 透传与退出码、api 搜索/标题/JSON、ports info/list/check/render/reserve/build/menu/map-port/run 与未知工具错误、catalog 各 section/过滤/未知 section、模板（lua 别名、wasm-rust 跨平台生成、Lua 示例模板、冲突与缺失参数）、`check --json` 解析与退出码、`inspect`（WASM 正常/未知导入/缺 rmod_init/坏 magic/缺文件、Lua、Native 格式）、`ports list --json` 解析、content builder（item/armor/weapon + 本地化/多级/校验，独立 26）、batch 10、load-plan 9、locale fill 9、release 24、ci 16、PR 评审修复 26、ports 扩展 53、deps 31、presets 74、locale report/fill、explain、CLI deps/preset/content/ports/release/ci、含空格路径。
 - 仓库 `.work/` 为 gitignore 的本地工作目录（临时文件/日志），不提交。
 - 不用 `/tmp` 存构建/测试大文件；本地开发请把 `TMPDIR`/输出目录放在 `.work/` 下（`Makefile` 已设置）。
 

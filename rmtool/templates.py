@@ -328,6 +328,8 @@ def _create_wasm_rust(
     out = dest_root / mod_id
     if out.exists():
         raise TemplateError("目标目录已存在: " + str(out))
+    if src.resolve() in out.resolve().parents:
+        raise TemplateError("the destination cannot be inside the source example")
     crate = re.sub(r"[^A-Za-z0-9_-]", "_", mod_id) or "mod"
     display_name = _clean_text(name) if name else mod_id
     try:

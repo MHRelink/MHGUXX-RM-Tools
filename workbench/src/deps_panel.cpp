@@ -154,9 +154,23 @@ bool DepsPanel::self_test(const BridgeOptions& bridge, const std::vector<std::st
         std::fprintf(stderr, "dependency report self-test failed\n%s", log.c_str());
         return false;
     }
-    std::printf("dependency report self-test OK: mods=%zu ready=%zu edges=%zu problems=%zu\n",
-                rows.size(), data.at("order").size(), data.at("edges").size(), data.at("problems").size());
     return true;
+}
+
+std::size_t DepsPanel::mod_count() const {
+    return rows.size();
+}
+
+std::size_t DepsPanel::ready_count() const {
+    return data.is_object() && data.contains("order") && data["order"].is_array() ? data["order"].size() : 0;
+}
+
+std::size_t DepsPanel::edge_count() const {
+    return data.is_object() && data.contains("edges") && data["edges"].is_array() ? data["edges"].size() : 0;
+}
+
+std::size_t DepsPanel::problem_count() const {
+    return data.is_object() && data.contains("problems") && data["problems"].is_array() ? data["problems"].size() : 0;
 }
 
 void DepsPanel::draw_mods(float height, Translator tr) const {

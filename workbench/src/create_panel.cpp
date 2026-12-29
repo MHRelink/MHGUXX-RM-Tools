@@ -111,6 +111,18 @@ bool CreatePanel::self_test(const BridgeOptions& bridge) {
            batch.back() == "--json";
 }
 
+std::size_t CreatePanel::template_count() const {
+    return starters.size();
+}
+
+std::size_t CreatePanel::available_template_count() const {
+    std::size_t count = 0;
+    for (const auto& starter : starters) {
+        if (starter.available) ++count;
+    }
+    return count;
+}
+
 bool CreatePanel::create_mod(const BridgeOptions& bridge, const std::string& dest) {
     reset_result();
     int code = -1;

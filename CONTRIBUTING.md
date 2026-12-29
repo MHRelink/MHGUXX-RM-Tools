@@ -28,7 +28,7 @@ python3 -m rmtool --ports ../MHGUXX-Monster-Ports ports list
 - Python 3.9+，**标准库优先**；新增第三方依赖需先讨论（CLI 核心保持零依赖；Monster-Ports 的 4G 重建依赖在其自身 requirements）。
 - 输出/错误信息清晰、可脚本化；需要机器读取的命令提供 `--json`。
 - 临时文件/日志放 `.work/`（已 gitignore）；不要往 `/tmp` 塞大文件/构建产物。
-- 新增/修改行为必须附测试（`tests/`）；测试不得依赖真实游戏 dump、真实上游仓库或网络。
+- 新增/修改行为必须附测试（`tests/`；当前 **327 tests**）；测试不得依赖真实游戏 dump、真实上游仓库或网络。
 - 显式 `--relink`/`--ports` 路径应严格校验；自动发现只作为便利回退。
 - 代码风格：类型标注、`from __future__ import annotations`、无裸 `except`；用法/环境错误用退出码 2；透传上游退出码。
 

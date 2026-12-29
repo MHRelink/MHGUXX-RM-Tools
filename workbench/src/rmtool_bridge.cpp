@@ -41,6 +41,19 @@ void set_env(const char* name, const std::string& value) {
 }
 
 #ifdef _WIN32
+// Open an inheritable read handle to NUL for a child's stdin.  With
+// STARTF_USESTDHANDLES and bInheritHandles=TRUE, CreateProcessW requires every
+// standard handle to be valid and inheritable; GetStdHandle(STD_INPUT_HANDLE)
+// can be NULL or non-inheritable when the parent has no console/redirected
+// stdin (e.g. launched from a GUI or service), which makes CreateProcess fail.
+// The caller closes the returned handle right after CreateProcessW.
+HANDLE open_inheritable_nul_stdin() {
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    return CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+}
+
 // Quote for the Windows CRT argv parser, bypassing cmd.exe entirely. Double
 // backslashes before quotes (including the closing quote of a directory).
 std::wstring quote_argument(const std::string& arg) {
@@ -71,15 +84,26 @@ bool capture_python(const std::string& python, const std::vector<std::string>& a
         if (writer) CloseHandle(writer);
         return false;
     }
+    // Child stdin must be a valid, inheritable handle; NUL works even when the
+    // parent has no console or its stdin is invalid/non-inheritable.
+    HANDLE nul_stdin = open_inheritable_nul_stdin();
+    if (nul_stdin == INVALID_HANDLE_VALUE) {
+        const DWORD nul_error = GetLastError();
+        CloseHandle(reader);
+        CloseHandle(writer);
+        error = "Cannot open NUL stdin handle: " + std::to_string(nul_error);
+        return false;
+    }
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdInput = nul_stdin;
     si.hStdOutput = si.hStdError = writer;
     PROCESS_INFORMATION pi{};
     const BOOL started = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
                                          nullptr, nullptr, &si, &pi);
     const DWORD start_error = GetLastError();
+    CloseHandle(nul_stdin);
     CloseHandle(writer);
     if (!started) {
         CloseHandle(reader);
@@ -319,20 +343,31 @@ bool launch_detached(const std::string& exe, const std::vector<std::string>& arg
         error = "cannot open log file: " + log_path;
         return false;
     }
+    // Use an explicit inheritable NUL read handle instead of the parent's
+    // STD_INPUT_HANDLE, which can be NULL/non-inheritable (e.g. GUI launch) and
+    // would make CreateProcessW fail with STARTF_USESTDHANDLES.
+    HANDLE nul_stdin = open_inheritable_nul_stdin();
+    if (nul_stdin == INVALID_HANDLE_VALUE) {
+        CloseHandle(log_handle);
+        error = "cannot open NUL stdin handle: " + std::to_string(GetLastError());
+        return false;
+    }
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
     si.hStdOutput = log_handle;
     si.hStdError = log_handle;
-    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdInput = nul_stdin;
     PROCESS_INFORMATION pi{};
     std::vector<wchar_t> cmdline(command.begin(), command.end());
     cmdline.push_back(L'\0');
     BOOL ok = CreateProcessW(wexe.c_str(), cmdline.data(), nullptr, nullptr, TRUE,
                              CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS, nullptr, wcwd.c_str(), &si, &pi);
+    const DWORD create_error = GetLastError();
+    CloseHandle(nul_stdin);
     CloseHandle(log_handle);
     if (!ok) {
-        error = "CreateProcess failed for " + exe_path.u8string();
+        error = "CreateProcess failed for " + exe_path.u8string() + " (Windows error " + std::to_string(create_error) + ")";
         return false;
     }
     CloseHandle(pi.hThread);

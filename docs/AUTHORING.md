@@ -54,3 +54,19 @@ Preview first. Enable `--create` for missing target files, `--replace-empty` for
 工作台覆盖安装会把旧模组保留在游戏根目录的 `.rmworkbench-install-*/previous/<id>`，日志给出具体路径。退出游戏后可先移开新版，再把旧目录恢复到 `runtime_mods`。安装不会修改启停配置。Relink 可能自动启用新放入的模组。
 
 Workbench keeps the previous installation under `.rmworkbench-install-*/previous/<id>` in the game root. See the log for its exact location. Close the game, move the new folder aside and restore the previous one under `runtime_mods` if needed. Installation leaves enablement settings untouched. Relink can auto-enable new folders.
+
+## 发布与 CI · Release and CI
+
+`release MOD_DIR` 把校验与发布串成一条流水线：check、audit、inspect、locale 与 deps 全部记录；`--report-only` 只读输出，适合在发布前审阅（exit 0 就绪 / 1 有阻断问题 / 2 致命错误）。默认模式在 `--out DIR`（默认 `dist/`）生成 `<id>-<version>.rmod`，并写 `release.json` 与 `RELEASE.md`；设置 `--key PRIVATE.pem --pub PUBLIC.pem` 时使用 Ed25519 签名并独立验签，只有 `--key` 时给出未独立验签警告；`--pub` 无 `--key` 视为错误。已存在归档/报告默认拒绝覆盖，需要 `--force`；校验未通过时不会创建输出目录。`audit` 的 medium/high 风险不会阻断，但会写入警告和清单；`release.json` 与 `RELEASE.md` 不含时间戳，相同输入/密钥产物可复现。
+
+`release MOD_DIR` runs check, audit, inspect, locale and deps and records them. `--report-only` writes nothing (exit 0 ready / 1 blocking issue / 2 fatal). By default it packs `<id>-<version>.rmod` into `--out` (default `dist/`), verifies it and writes `release.json` + `RELEASE.md`. Pass `--key PRIVATE.pem --pub PUBLIC.pem` for Ed25519 signing with independent verification; `--key` alone warns that the signature was not independently verified; `--pub` without `--key` is an error. Existing archives/reports are refused unless `--force`; a failed validation does not create the output directory. Audit medium/high risk is non-blocking but recorded. Reports contain no timestamps, so signed archives and reports are reproducible.
+
+`ci init [MOD_DIR]` 为模组仓库写入 `.github/workflows/rm-mod.yml`：Linux + Windows 矩阵克隆公开 `MHGUXX-Relink`（`--relink-ref`，默认 `master`），运行 `rmod_check`/`rmod_audit`/`rmod_pack pack+verify` 并上传 `.rmod`。仓库根目录就是模组时，工作流先用 `git archive HEAD` 暂存到 `.rm-ci/<id>`（避免把 `.git`/`dist` 打进归档），再交给 SDK 工具；子目录模组直接使用相对路径。`--dry-run` 只打印 YAML；已存在需 `--force`。工作流不依赖本仓库或密钥；签名步骤仅作为注释示例。
+
+`ci init [MOD_DIR]` writes `.github/workflows/rm-mod.yml` for a mod repository: a Linux + Windows matrix clones public `MHGUXX-Relink` (`--relink-ref`, default `master`), runs check/audit/pack/verify and uploads the `.rmod`. For a repo-root mod it stages tracked files with `git archive HEAD` into `.rm-ci/<id>` first (so `.git`/`dist` are not packed); subdirectory mods use their relative path directly. `--dry-run` prints YAML only; an existing file needs `--force`. The workflow depends on neither this tool repo nor secrets; the signing step is only a commented example.
+
+## 移植工具体检 · Ports doctor
+
+`ports doctor [--ndk PATH] [--relink PATH] [--json]` 只读检查 Monster-Ports 检出：必备脚本（`tools/registry.py`、`build_port.py`、`build_menu.py`、`map_port.py`）、`ports/`、`ports/*/port.json`，以及可选的 Python/git/cc/make/NDK/Relink `runtime/mod_native.h`。必填缺失 exit 1，致命（无检出）exit 2，有警告但必填齐全 exit 0。`ports check --json` 包装 `registry.py check`（保留原退出码与 passthrough）；`ports build --dry-run` 只校验模块/recipe、`--out` 是否可用及提供的 `--sdk`/`--root`/`--ndk` 目录，不运行 `build_port.py`、不创建输出。
+
+`ports doctor` checks the Monster-Ports checkout read-only (required scripts, `ports/`, per-module `port.json`; optional Python/git/cc/make/NDK/Relink header), exit 1 for missing required items / 2 fatal / 0 with warnings only. `ports check --json` wraps `registry.py check`; `ports build --dry-run` validates the module/recipe, `--out` and any provided `--sdk`/`--root`/`--ndk` without running `build_port.py` or creating output.

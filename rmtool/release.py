@@ -1,0 +1,970 @@
+"""M4 release pipeline for Runtime Mods: validate, pack/sign/verify, report.
+
+``rmtool release MOD_DIR`` reuses the existing building blocks instead of
+duplicating SDK rules:
+
+* ``rmod_check.py``  (via the Relink repo tool)     -> static validation
+* ``rmod_audit.py``  (via the Relink repo tool)     -> review risk/hits
+* ``inspect.inspect_target``                        -> manifest/artifact inspection
+* ``locale.report``                                 -> locales/*.ini comparison
+* ``deps.analyze``                                  -> dependency/load-order report
+* ``rmod_pack.py pack`` / ``rmod_pack.py verify``   -> archive + signature
+
+Two modes are supported:
+
+``--report-only``
+    Run every validation and print the release checklist.  Nothing is written,
+    no archive is produced.  Exit 0 when the validation gates pass, 1 when
+    they fail, 2 on fatal setup/tool errors.
+
+normal (pack) mode
+    After the validation gates pass, pack ``<out>/<id>-<version>.rmod`` via the
+    upstream pack tool (optionally signed with ``--key``), verify it via the
+    upstream verify tool (with ``--pub`` when both ``--key`` and ``--pub`` are
+    given), then write ``release.json`` + ``RELEASE.md`` next to the archive.
+    Everything is staged under a temporary directory and published only after
+    all files are ready, so a failed run never leaves partial output behind.
+    Existing archive/reports are refused unless ``--force``.
+
+Exit codes: 0 ok, 1 validation/verification failure (JSON report is printed),
+2 fatal (bad arguments/paths, tool failure, write/publish failure; error on
+stderr only).
+
+The JSON report contract (consumed by the Workbench Release tab)::
+
+    {
+      "tool": "rmtool 0.1.0", "command": "release", "tool_version": "0.1.0",
+      "ok": bool, "mode": "report" | "pack",
+      "mod": {"id", "name", "version", "kind", "api", "game", "dir", "risk"},
+      "checks": {
+        "check":   {"ok", "errors": [str], "warnings": [str]},
+        "audit":   {"risk": str, "errors": [str], "warnings": [str], "hits": object},
+        "inspect": {"ok", "errors": [str], "warnings": [str]},
+        "locale":  {"applicable": bool, "ok": bool, "languages": [str],
+                    "missing": [str], "empty": [str], "errors": [str], "warnings": [str]},
+        "deps":    {"ok", "errors": [str], "warnings": [str],
+                    "issues": [object], "order": [str]}
+      },
+      "archive": null | {"path", "sha256", "size", "signed", "verified"},
+      "errors": [str], "warnings": [str], "manual_checklist": [str]
+    }
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Callable
+
+from . import __version__
+from . import deps as deps_mod
+from . import inspect as inspect_mod
+from . import locale as locale_mod
+from .relink import RelinkError, RelinkRepo
+
+TOOL_VERSION = f"rmtool {__version__}"
+
+#: Manual in-game checks every release report carries (deterministic order).
+MANUAL_CHECKLIST: tuple[str, ...] = (
+    "Back up your save files before installing or replacing the mod (rmtool never touches saves).",
+    "Close the game, then install the release archive into <game>/runtime_mods/<id> (or use rmod_pack.py install with a signed index).",
+    "Launch the game and open the F1 mod menu / conflict page; check for conflicts and adjust load order if needed.",
+    "Run a short in-game smoke test (e.g. load a quest/hunt) and confirm the mod's content or settings behave as expected.",
+    "Close the game and review log.txt for RM errors, warnings or crashes (a native mod crash exits with code 25).",
+    "Publish the archive together with its sha256 (and the Ed25519 public key when signed) so users can verify the download.",
+)
+
+_RISK_ORDER = ("high", "medium", "low", "unknown")
+_SAFE_LEAF_RE = re.compile(r"[^A-Za-z0-9._+-]")
+
+
+class ReleaseError(RuntimeError):
+    """Fatal release setup/tool/output error (exit code 2)."""
+
+
+class _VerifyFailure(Exception):
+    """Archive verification failed (validation failure, exit code 1)."""
+
+    def __init__(self, errors: list[str]) -> None:
+        super().__init__("; ".join(errors))
+        self.errors = errors
+
+
+# --------------------------------------------------------------------------- helpers
+
+
+def _print_error(message: str) -> None:
+    print(f"rmtool: error: {message}", file=sys.stderr)
+
+
+def parse_check_json(text: str) -> list[dict[str, object]]:
+    """Parse ``rmod_check.py``'s human output into per-target errors/warnings.
+
+    Mirrors the parser historically kept in ``cli._parse_check_json``; kept here
+    so both ``rmtool check --json`` and ``rmtool release`` share one parser.
+    """
+    results: list[dict[str, object]] = []
+    current: dict[str, object] | None = None
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        if not line:
+            continue
+        match = re.match(r"^(.*?):\s+(\d+) error\(s\),\s+(\d+) warning\(s\)$", line)
+        if match and not raw[:1].isspace() and not line.startswith("rmod_check:"):
+            current = {"target": match.group(1), "errors": [], "warnings": []}
+            results.append(current)
+            continue
+        match = re.match(r"^\s+(error|warning):\s*(.*)$", raw)
+        if match and current is not None:
+            bucket = "errors" if match.group(1) == "error" else "warnings"
+            items = current[bucket]
+            assert isinstance(items, list)
+            items.append(match.group(2))
+    return results
+
+
+def _output_lines(proc: Any, limit: int = 12) -> list[str]:
+    text = "\n".join(part for part in (proc.stdout or "", proc.stderr or "") if part)
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return lines[:limit]
+
+
+def _detail(proc: Any, limit: int = 6) -> str:
+    return " | ".join(_output_lines(proc, limit=limit))
+
+
+def _optional_path(raw: object, flag: str) -> Path | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        raise ReleaseError(f"{flag} must name a file")
+    path = Path(text).expanduser()
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return path.absolute()
+
+
+def _resolve_mod_dir(raw: str) -> Path:
+    text = str(raw).strip()
+    if not text:
+        raise ReleaseError("MOD_DIR is required")
+    path = Path(text).expanduser()
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    try:
+        path = path.resolve()
+    except (OSError, RuntimeError):
+        path = path.absolute()
+    if path.is_file() and path.name.lower() == "mod.ini":
+        path = path.parent
+    if not path.exists():
+        raise ReleaseError(f"mod directory not found: {raw}")
+    if not path.is_dir():
+        raise ReleaseError(f"mod path is not a directory: {raw}")
+    return path
+
+
+def _resolve_out(raw: str) -> Path:
+    text = str(raw).strip()
+    if not text:
+        raise ReleaseError("--out must name a directory")
+    path = Path(text).expanduser()
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return path.absolute()
+
+
+def _resolve_siblings(raw: object) -> Path:
+    text = str(raw).strip()
+    if not text:
+        raise ReleaseError("--siblings must name a directory")
+    path = Path(text).expanduser()
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    try:
+        path = path.resolve()
+    except (OSError, RuntimeError):
+        path = path.absolute()
+    if not path.exists():
+        raise ReleaseError(f"siblings directory not found: {raw}")
+    if not path.is_dir():
+        raise ReleaseError(f"siblings is not a directory: {raw}")
+    return path
+
+
+def _manifest_identity(mod_dir: Path) -> dict[str, str]:
+    """Read the ``[mod]`` section of mod.ini without failing on bad files."""
+    try:
+        manifest = inspect_mod.parse_mod_ini(mod_dir / "mod.ini")
+    except OSError:
+        return {}
+    meta = manifest.get("mod", {})
+    return {str(key): str(value) for key, value in meta.items()} if isinstance(meta, dict) else {}
+
+
+def _safe_leaf(value: object, fallback: str) -> str:
+    text = _SAFE_LEAF_RE.sub("_", str(value or "").strip())
+    text = text.strip(".") or fallback
+    if text in (".", ".."):
+        text = fallback
+    return text[:64]
+
+
+def archive_name(meta: dict[str, str], mod_dir: Path) -> str:
+    """Deterministic, path-safe archive filename: ``<id>-<version>.rmod``."""
+    mod_id = meta.get("id") or mod_dir.name
+    version = meta.get("version") or "0.0.0"
+    return f"{_safe_leaf(mod_id, 'mod')}-{_safe_leaf(version, '0.0.0')}.rmod"
+
+
+# --------------------------------------------------------------------------- checks
+
+
+def _run_check(repo: RelinkRepo, mod_dir: Path) -> dict[str, object]:
+    try:
+        proc = repo.run_tool("check", [str(mod_dir)], capture=True)
+    except (RelinkError, OSError) as exc:
+        raise ReleaseError(f"check failed to run: {exc}") from exc
+    parsed = parse_check_json(proc.stdout or "")
+    errors: list[str] = []
+    warnings: list[str] = []
+    if parsed:
+        target = parsed[0]
+        raw_errors = target.get("errors", [])
+        raw_warnings = target.get("warnings", [])
+        if isinstance(raw_errors, list):
+            errors = [str(item) for item in raw_errors]
+        if isinstance(raw_warnings, list):
+            warnings = [str(item) for item in raw_warnings]
+    ok = proc.returncode == 0
+    if not ok and not errors:
+        # rmod_check crashed or printed an unexpected shape; keep the raw tail.
+        details = _output_lines(proc, limit=8)
+        errors = details or [f"rmod_check failed with exit code {proc.returncode}"]
+    return {"ok": ok, "errors": errors, "warnings": warnings}
+
+
+def _run_audit(repo: RelinkRepo, mod_dir: Path) -> tuple[dict[str, object], dict[str, Any]]:
+    try:
+        proc = repo.run_tool("audit", ["--json", str(mod_dir)], capture=True)
+    except (RelinkError, OSError) as exc:
+        raise ReleaseError(f"audit failed to run: {exc}") from exc
+    if proc.returncode not in (0, 1):
+        detail = _detail(proc) or f"exit code {proc.returncode}"
+        raise ReleaseError(f"audit --json failed: {detail}")
+    try:
+        records = json.loads(proc.stdout or "")
+    except json.JSONDecodeError as exc:
+        raise ReleaseError(f"audit --json returned invalid JSON: {exc}") from exc
+    if not isinstance(records, list) or not records or not isinstance(records[0], dict):
+        raise ReleaseError("audit --json returned no mod record")
+    record = records[0]
+    raw_hits = record.get("hits")
+    hits: dict[str, Any] = raw_hits if isinstance(raw_hits, dict) else {}
+    raw_risk = record.get("risk")
+    risk = str(raw_risk) if raw_risk not in (None, "") else "unknown"
+    raw_errors = record.get("errors")
+    raw_warnings = record.get("warnings")
+    errors = [str(item) for item in raw_errors] if isinstance(raw_errors, list) else []
+    warnings = [str(item) for item in raw_warnings] if isinstance(raw_warnings, list) else []
+    if proc.returncode == 1 and not errors:
+        errors = ["audit reported failure without details"]
+    return {"risk": risk, "errors": errors, "warnings": warnings, "hits": hits}, record
+
+
+def _run_inspect(repo: RelinkRepo, mod_dir: Path) -> dict[str, object]:
+    try:
+        data = inspect_mod.inspect_target(repo, mod_dir)
+    except Exception as exc:  # noqa: BLE001 - inspect is a non-blocking step; record, never abort release
+        return {"ok": False, "errors": [f"inspect failed: {exc}"], "warnings": []}
+    raw_errors = data.get("errors") if isinstance(data, dict) else None
+    raw_warnings = data.get("warnings") if isinstance(data, dict) else None
+    errors = [str(item) for item in raw_errors] if isinstance(raw_errors, list) else []
+    warnings = [str(item) for item in raw_warnings] if isinstance(raw_warnings, list) else []
+    ok = bool(data.get("ok")) if isinstance(data, dict) else False
+    return {"ok": ok, "errors": errors, "warnings": warnings}
+
+
+def _run_locale(mod_dir: Path) -> dict[str, object]:
+    if not (mod_dir / "locales").is_dir():
+        return {
+            "applicable": False,
+            "ok": True,
+            "languages": [],
+            "missing": [],
+            "empty": [],
+            "errors": [],
+            "warnings": [],
+        }
+    try:
+        report, code = locale_mod.report(mod_dir)
+    except (locale_mod.LocaleError, OSError) as exc:
+        return {
+            "applicable": True,
+            "ok": False,
+            "languages": [],
+            "missing": [],
+            "empty": [],
+            "errors": [str(exc)],
+            "warnings": [],
+        }
+    languages = [str(lang) for lang in report.get("languages", [])]
+    missing: list[str] = []
+    for lang in report.get("missing_languages", []):
+        missing.append(f"{lang}: locales/{lang}.ini")
+    files = report.get("files", {})
+    empty: list[str] = []
+    if isinstance(files, dict):
+        for lang in languages:
+            info = files.get(lang, {})
+            if not isinstance(info, dict):
+                continue
+            for key in info.get("missing", []):
+                missing.append(f"{lang}:{key}")
+            for key in info.get("empty", []):
+                empty.append(f"{lang}:{key}")
+    raw_errors = report.get("errors")
+    raw_warnings = report.get("warnings")
+    errors = [str(item) for item in raw_errors] if isinstance(raw_errors, list) else []
+    warnings = [str(item) for item in raw_warnings] if isinstance(raw_warnings, list) else []
+    ok = bool(report.get("ok")) and code == 0
+    return {
+        "applicable": True,
+        "ok": ok,
+        "languages": languages,
+        "missing": missing,
+        "empty": empty,
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+
+def _run_deps(mod_dir: Path, siblings: Path | None) -> dict[str, object]:
+    if not (mod_dir / "mod.ini").is_file():
+        return {
+            "ok": False,
+            "errors": ["mod.ini not found; dependency analysis skipped"],
+            "warnings": [],
+            "issues": [],
+            "order": [],
+        }
+    try:
+        if siblings is not None:
+            report = deps_mod.analyze(mod_dir, siblings=siblings)
+        else:
+            report = deps_mod.analyze(mod_dir)
+    except deps_mod.DepsError as exc:
+        raise ReleaseError(f"dependency analysis failed: {exc}") from exc
+    raw_errors = report.get("errors")
+    raw_warnings = report.get("warnings")
+    raw_issues = report.get("issues")
+    raw_order = report.get("order")
+    return {
+        "ok": bool(report.get("ok")),
+        "errors": [str(item) for item in raw_errors] if isinstance(raw_errors, list) else [],
+        "warnings": [str(item) for item in raw_warnings] if isinstance(raw_warnings, list) else [],
+        "issues": [issue for issue in raw_issues if isinstance(issue, dict)] if isinstance(raw_issues, list) else [],
+        "order": [str(item) for item in raw_order] if isinstance(raw_order, list) else [],
+    }
+
+
+# --------------------------------------------------------------------------- report assembly
+
+
+def _identity(mod_dir: Path, meta: dict[str, str], audit_record: dict[str, Any], risk: str) -> dict[str, object]:
+    def pick(key: str, fallback: str) -> str:
+        value = meta.get(key)
+        if value not in (None, ""):
+            return str(value)
+        raw = audit_record.get(key)
+        if raw not in (None, "", "?"):
+            return str(raw)
+        return fallback
+
+    mod_id = pick("id", mod_dir.name)
+    name = meta.get("name") or mod_id
+    return {
+        "id": mod_id,
+        "name": str(name),
+        "version": pick("version", "?"),
+        "kind": pick("kind", "?"),
+        "api": pick("api", "?"),
+        "game": pick("game", "?"),
+        "dir": str(mod_dir),
+        "risk": risk,
+    }
+
+
+def _aggregate(checks: dict[str, dict[str, Any]]) -> tuple[list[str], list[str], bool]:
+    check = checks["check"]
+    audit = checks["audit"]
+    inspect = checks["inspect"]
+    locale = checks["locale"]
+    deps = checks["deps"]
+
+    errors: list[str] = []
+    if not check["ok"]:
+        errors.extend(f"check: {message}" for message in check["errors"])
+    if not deps["ok"]:
+        errors.extend(f"deps: {message}" for message in deps["errors"])
+    if locale["applicable"] and not locale["ok"]:
+        errors.extend(f"locale: {message}" for message in locale["errors"])
+
+    warnings: list[str] = []
+    warnings.extend(f"check: {message}" for message in check["warnings"])
+    warnings.extend(f"deps: {message}" for message in deps["warnings"])
+    if locale["applicable"]:
+        warnings.extend(f"locale: {message}" for message in locale["warnings"])
+    warnings.extend(f"inspect: {message}" for message in inspect["errors"])
+    warnings.extend(f"inspect: {message}" for message in inspect["warnings"])
+    warnings.extend(f"audit: {message}" for message in audit["warnings"])
+    if audit["errors"] and check["ok"]:
+        # audit wraps rmod_check; when check already failed those errors are the
+        # blocking ones above.  Anything left is recorded as a non-blocking notice.
+        warnings.extend(f"audit: {message}" for message in audit["errors"])
+    if audit["risk"] in ("medium", "high"):
+        warnings.append(
+            f"audit: risk={audit['risk']} (non-blocking; review checks.audit.hits before publishing)"
+        )
+
+    ok = bool(check["ok"] and deps["ok"] and (not locale["applicable"] or locale["ok"]))
+    return errors, warnings, ok
+
+
+def collect(repo: RelinkRepo, mod_dir: Path, *, siblings: Path | None = None) -> dict[str, Any]:
+    """Run all validation steps and return the report payload (no writes)."""
+    meta = _manifest_identity(mod_dir)
+    check = _run_check(repo, mod_dir)
+    audit, audit_record = _run_audit(repo, mod_dir)
+    inspect = _run_inspect(repo, mod_dir)
+    locale = _run_locale(mod_dir)
+    deps = _run_deps(mod_dir, siblings)
+    checks: dict[str, dict[str, Any]] = {
+        "check": check,
+        "audit": audit,
+        "inspect": inspect,
+        "locale": locale,
+        "deps": deps,
+    }
+    errors, warnings, ok = _aggregate(checks)
+    payload: dict[str, Any] = {
+        "tool": TOOL_VERSION,
+        "command": "release",
+        "tool_version": __version__,
+        "ok": ok,
+        "mode": "report",
+        "mod": _identity(mod_dir, meta, audit_record, str(audit["risk"])),
+        "checks": checks,
+        "archive": None,
+        "errors": errors,
+        "warnings": warnings,
+        "manual_checklist": list(MANUAL_CHECKLIST),
+    }
+    return payload
+
+
+# --------------------------------------------------------------------------- packing / publishing
+
+
+def _hash_file(path: Path) -> tuple[str, int]:
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+            size += len(chunk)
+    return digest.hexdigest(), size
+
+
+def _write_text(path: Path, text: str) -> None:
+    with path.open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
+
+
+def _write_reports(directory: Path, payload: dict[str, Any]) -> None:
+    """Write ``release.json`` + ``RELEASE.md`` into *directory* (usually the stage)."""
+    json_text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    markdown = render_markdown(payload)
+    _write_text(directory / "release.json", json_text)
+    _write_text(directory / "RELEASE.md", markdown)
+
+
+def _publish(
+    repo: RelinkRepo,
+    payload: dict[str, Any],
+    *,
+    mod_dir: Path,
+    out: Path,
+    key: Path | None,
+    pub: Path | None,
+    force: bool,
+    archive_name: str,
+) -> dict[str, Any]:
+    """Pack, verify, write reports in a stage dir, then publish into ``out``."""
+    stage: Path | None = None
+    try:
+        try:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            stage = Path(tempfile.mkdtemp(prefix=f".{out.name}.rmtool-release-", dir=str(out.parent)))
+        except OSError as exc:
+            raise ReleaseError(f"cannot create staging directory for {out}: {exc}") from exc
+
+        stage_archive = stage / archive_name
+        pack_args = ["pack", str(mod_dir), "-o", str(stage_archive)]
+        if key is not None:
+            pack_args += ["--ed25519-key", str(key)]
+        try:
+            pack_proc = repo.run_tool("pack", pack_args, capture=True)
+        except (RelinkError, OSError) as exc:
+            raise ReleaseError(f"pack failed to run: {exc}") from exc
+        if pack_proc.returncode != 0:
+            detail = _detail(pack_proc)
+            message = f"pack failed (exit {pack_proc.returncode})"
+            raise ReleaseError(f"{message}: {detail}" if detail else message)
+        if not stage_archive.is_file():
+            raise ReleaseError(f"pack reported success but did not create the archive: {stage_archive}")
+
+        try:
+            sha256, size = _hash_file(stage_archive)
+        except OSError as exc:
+            raise ReleaseError(f"cannot read packed archive {stage_archive}: {exc}") from exc
+
+        verify_args = ["verify", str(stage_archive)]
+        if key is not None and pub is not None:
+            verify_args += ["--ed25519-pub", str(pub)]
+        try:
+            verify_proc = repo.run_tool("pack", verify_args, capture=True)
+        except (RelinkError, OSError) as exc:
+            raise ReleaseError(f"verify failed to run: {exc}") from exc
+        signed = key is not None
+        verified = signed and pub is not None
+        if verify_proc.returncode != 0:
+            if verify_proc.returncode == 1:
+                lines = _output_lines(verify_proc)
+                # Drop the generic "rmod_pack: <staged archive>: N error(s)" header:
+                # the staged path is cleaned up and would only confuse the report.
+                details = [
+                    line for line in lines if not re.match(r"^rmod_pack: .*: \d+ error\(s\)$", line)
+                ]
+                picked = details or lines
+                errors = [f"verify: {line}" for line in picked] or [
+                    "verify: archive verification failed (exit 1)"
+                ]
+                raise _VerifyFailure(errors)
+            detail = _detail(verify_proc)
+            message = f"verify failed (exit {verify_proc.returncode})"
+            raise ReleaseError(f"{message}: {detail}" if detail else message)
+
+        archive: dict[str, Any] = {
+            "path": str(out / archive_name),
+            "sha256": sha256,
+            "size": size,
+            "signed": signed,
+            "verified": verified,
+        }
+        payload["archive"] = archive
+
+        # Write reports into the stage first: if either report cannot be written,
+        # nothing is published into ``out`` at all.
+        try:
+            _write_reports(stage, payload)
+        except OSError as exc:
+            raise ReleaseError(f"failed to write release reports (release.json/RELEASE.md): {exc}") from exc
+
+        try:
+            out.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ReleaseError(f"cannot create output directory {out}: {exc}") from exc
+        targets = [out / archive_name, out / "release.json", out / "RELEASE.md"]
+        if not force:
+            existing = [target for target in targets if os.path.lexists(target)]
+            if existing:
+                raise ReleaseError(f"output already exists: {existing[0]} (pass --force to overwrite)")
+        published: list[str] = []
+        try:
+            for target in targets:
+                if target.is_dir():
+                    raise ReleaseError(f"cannot overwrite directory: {target}")
+                source = stage / target.name
+                try:
+                    os.replace(source, target)
+                except OSError:
+                    shutil.move(str(source), str(target))
+                published.append(target.name)
+        except ReleaseError:
+            raise
+        except OSError as exc:
+            done = ", ".join(published) if published else "nothing"
+            raise ReleaseError(
+                f"failed to publish release files to {out} (already published: {done}): {exc}"
+            ) from exc
+        return archive
+    finally:
+        if stage is not None:
+            shutil.rmtree(stage, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------- human / markdown output
+
+
+def _check_line(checks: dict[str, dict[str, Any]]) -> list[str]:
+    check = checks["check"]
+    audit = checks["audit"]
+    inspect = checks["inspect"]
+    locale = checks["locale"]
+    deps = checks["deps"]
+
+    ok_tag = "[OK]  "
+    fail_tag = "[FAIL]"
+    warn_tag = "[WARN]"
+    na_tag = "[N/A] "
+
+    lines: list[str] = []
+    lines.append(
+        f"  {ok_tag if check['ok'] else fail_tag} check:   {len(check['errors'])} error(s), {len(check['warnings'])} warning(s)"
+    )
+    audit_ok = audit["risk"] not in ("medium", "high") and not audit["errors"] and not audit["warnings"]
+    hit_categories = sum(len(value) for value in audit["hits"].values() if isinstance(value, dict))
+    lines.append(
+        f"  {ok_tag if audit_ok else warn_tag} audit:   risk={audit['risk']} "
+        f"({len(audit['errors'])} error(s), {len(audit['warnings'])} warning(s), {hit_categories} hit category(s))"
+    )
+    lines.append(
+        f"  {ok_tag if inspect['ok'] else warn_tag} inspect: {len(inspect['errors'])} error(s), {len(inspect['warnings'])} warning(s)"
+    )
+    if locale["applicable"]:
+        langs = ", ".join(locale["languages"]) or "none"
+        details = [f"languages={langs}"]
+        if locale["missing"]:
+            details.append(f"missing={len(locale['missing'])}")
+        if locale["empty"]:
+            details.append(f"empty={len(locale['empty'])}")
+        lines.append(
+            f"  {ok_tag if locale['ok'] else fail_tag} locale:  {', '.join(details)}"
+        )
+    else:
+        lines.append(f"  {na_tag} locale:  not applicable (no locales/ directory)")
+    order = " -> ".join(deps["order"]) if deps["order"] else "none"
+    lines.append(
+        f"  {ok_tag if deps['ok'] else fail_tag} deps:    order={order}; {len(deps['issues'])} issue(s)"
+    )
+    return lines
+
+
+def _archive_lines(payload: dict[str, Any]) -> list[str]:
+    archive = payload.get("archive")
+    if not isinstance(archive, dict):
+        if payload.get("mode") == "report":
+            return ["archive: none (report-only)"]
+        return ["archive: none (nothing published)"]
+    if archive["verified"]:
+        signature = "signed (ed25519), verified with public key"
+    elif archive["signed"]:
+        signature = "signed (ed25519), signature not independently verified (no --pub)"
+    else:
+        signature = "unsigned"
+    archive_path = Path(str(archive["path"]))
+    lines = [
+        f"archive: {archive['path']}",
+        f"  sha256: {archive['sha256']}",
+        f"  size: {archive['size']} bytes",
+        f"  signature: {signature}",
+        f"  reports: {archive_path.parent / 'release.json'}, {archive_path.parent / 'RELEASE.md'}",
+    ]
+    return lines
+
+
+def format_text(payload: dict[str, Any]) -> str:
+    """Render the concise human checklist."""
+    mod = payload["mod"]
+    lines: list[str] = []
+    lines.append(
+        f"release: {mod['id']} {mod['version']} ({mod['kind']}, api {mod['api']}, game {mod['game']})"
+    )
+    lines.append(f"  dir: {mod['dir']}")
+    mode = "report-only (no files written)" if payload["mode"] == "report" else "pack"
+    lines.append(f"  mode: {mode}")
+    lines.extend(_check_line(payload["checks"]))
+    if payload["errors"]:
+        lines.append("errors:")
+        for message in payload["errors"]:
+            lines.append(f"  - {message}")
+    if payload["warnings"]:
+        lines.append("warnings:")
+        for message in payload["warnings"]:
+            lines.append(f"  - {message}")
+    lines.extend(_archive_lines(payload))
+    lines.append("manual checklist:")
+    for item in payload["manual_checklist"]:
+        lines.append(f"  [ ] {item}")
+    if payload["ok"]:
+        suffix = "report-only" if payload["mode"] == "report" else "packed"
+        lines.append(f"release: OK ({suffix})")
+    else:
+        count = len(payload["errors"])
+        suffix = "; nothing written" if payload.get("archive") is None else ""
+        lines.append(f"release: FAILED ({count} error(s){suffix})")
+    return "\n".join(lines)
+
+
+def _risk_sorted(hits: dict[str, Any]) -> list[tuple[str, str, list[str]]]:
+    rows: list[tuple[str, str, list[str]]] = []
+    levels = [level for level in _RISK_ORDER if level in hits] + sorted(
+        level for level in hits if level not in _RISK_ORDER
+    )
+    for level in levels:
+        categories = hits.get(level)
+        if not isinstance(categories, dict):
+            continue
+        for category in sorted(str(name) for name in categories):
+            locations = categories.get(category)
+            if isinstance(locations, list):
+                rows.append((level, "%s / %s" % (level, category), [str(item) for item in locations]))
+            else:
+                rows.append((level, "%s / %s" % (level, category), [str(locations)]))
+    return rows
+
+
+def render_markdown(payload: dict[str, Any]) -> str:
+    """Render the deterministic ``RELEASE.md`` checklist."""
+    mod = payload["mod"]
+    checks = payload["checks"]
+    archive = payload.get("archive")
+    lines: list[str] = []
+    lines.append(f"# Release: {mod['id']} {mod['version']}")
+    lines.append("")
+    lines.append(
+        f"Generated by {payload['tool']} (tool_version {payload['tool_version']}, command `rmtool release`). "
+        "No timestamps: this report is deterministic for the same inputs."
+    )
+    lines.append("")
+    lines.append("## Mod")
+    lines.append("")
+    lines.append(f"- id: `{mod['id']}`")
+    lines.append(f"- name: {mod['name']}")
+    lines.append(f"- version: `{mod['version']}`")
+    lines.append(f"- kind: `{mod['kind']}`")
+    lines.append(f"- api: `{mod['api']}`")
+    lines.append(f"- game: `{mod['game']}`")
+    lines.append(f"- directory: `{mod['dir']}`")
+    lines.append(f"- audit risk: `{mod['risk'] if mod['risk'] is not None else 'unknown'}`")
+    lines.append("")
+    lines.append("## Archive")
+    lines.append("")
+    if not isinstance(archive, dict):
+        lines.append("No archive was published by this run.")
+    else:
+        signed = "yes (ed25519)" if archive["signed"] else "no"
+        if archive["verified"]:
+            verified = "yes (ed25519 signature verified with the provided public key)"
+        elif archive["signed"]:
+            verified = "no (signature not independently verified; no public key was provided)"
+        else:
+            verified = "no (unsigned archive)"
+        lines.append(f"- path: `{archive['path']}`")
+        lines.append(f"- sha256: `{archive['sha256']}`")
+        lines.append(f"- size: {archive['size']} bytes")
+        lines.append(f"- signed: {signed}")
+        lines.append(f"- verified: {verified}")
+    lines.append("")
+    lines.append("## Validation summary")
+    lines.append("")
+    check = checks["check"]
+    audit = checks["audit"]
+    inspect = checks["inspect"]
+    locale = checks["locale"]
+    deps = checks["deps"]
+    lines.append(
+        f"- **check**: {'OK' if check['ok'] else 'FAIL'} - {len(check['errors'])} error(s), {len(check['warnings'])} warning(s)"
+    )
+    hit_categories = sum(len(value) for value in audit["hits"].values() if isinstance(value, dict))
+    lines.append(
+        f"- **audit**: risk=`{audit['risk']}` - {len(audit['errors'])} error(s), "
+        f"{len(audit['warnings'])} warning(s), {hit_categories} hit category(s) (non-blocking)"
+    )
+    lines.append(
+        f"- **inspect**: {'OK' if inspect['ok'] else 'WARN'} - {len(inspect['errors'])} error(s), {len(inspect['warnings'])} warning(s) (non-blocking)"
+    )
+    if locale["applicable"]:
+        locale_bits = [f"languages: {', '.join(locale['languages']) or 'none'}"]
+        locale_bits.append(f"missing: {', '.join(locale['missing']) or 'none'}")
+        locale_bits.append(f"empty: {', '.join(locale['empty']) or 'none'}")
+        lines.append(
+            f"- **locale**: {'OK' if locale['ok'] else 'FAIL'} - {'; '.join(locale_bits)}"
+        )
+    else:
+        lines.append("- **locale**: not applicable (no `locales/` directory)")
+    order = " -> ".join(deps["order"]) if deps["order"] else "none"
+    lines.append(
+        f"- **deps**: {'OK' if deps['ok'] else 'FAIL'} - order: {order}; {len(deps['issues'])} issue(s)"
+    )
+    lines.append("")
+
+    hit_rows = _risk_sorted(audit["hits"])
+    if hit_rows:
+        lines.append("## Audit hits")
+        lines.append("")
+        for _level, label, locations in hit_rows:
+            lines.append(f"- **{label}**: {', '.join(locations)}")
+        lines.append("")
+
+    if payload["errors"]:
+        lines.append("## Errors")
+        lines.append("")
+        for message in payload["errors"]:
+            lines.append(f"- {message}")
+        lines.append("")
+    if payload["warnings"]:
+        lines.append("## Warnings")
+        lines.append("")
+        for message in payload["warnings"]:
+            lines.append(f"- {message}")
+        lines.append("")
+
+    lines.append("## Install steps")
+    lines.append("")
+    lines.append(
+        "1. Verify the archive before installing: "
+        "`python sdk/runtime-mod/rmod_pack.py verify <archive> [--ed25519-pub PUBLIC.pem]` "
+        "(use the public key that matches the signing key)."
+    )
+    lines.append("2. Back up your save files, then close the game.")
+    lines.append(
+        f"3. Extract the archive and copy its `{mod['id']}/` folder into `<game>/runtime_mods/{mod['id']}` "
+        "(or install it with `rmod_pack.py install INDEX <id> --dest runtime_mods`)."
+    )
+    lines.append(
+        "4. Launch the game, open the F1 mod menu / conflict page to check conflicts and load order, "
+        "then run a short in-game smoke test and review `log.txt`."
+    )
+    lines.append("")
+    lines.append("## Manual in-game checklist")
+    lines.append("")
+    for item in payload["manual_checklist"]:
+        lines.append(f"- [ ] {item}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- entry point
+
+
+def _prepare(args: Any) -> dict[str, Any]:
+    mod_dir = _resolve_mod_dir(str(getattr(args, "mod", "") or ""))
+    report_only = bool(getattr(args, "report_only", False))
+    force = bool(getattr(args, "force", False))
+    key = _optional_path(getattr(args, "key", None), "--key")
+    pub = _optional_path(getattr(args, "pub", None), "--pub")
+    if pub is not None and key is None:
+        raise ReleaseError("--pub requires --key: provide the private key used to sign the archive")
+    out_raw = getattr(args, "out", None)
+    out = _resolve_out("dist" if out_raw is None else str(out_raw))
+    siblings_raw = getattr(args, "siblings", None)
+    siblings = _resolve_siblings(siblings_raw) if siblings_raw is not None else None
+    archive = None
+    key_path = key if not report_only else None
+    pub_path = pub if not report_only else None
+    if not report_only:
+        if key is not None and not key.is_file():
+            raise ReleaseError(f"private key not found: {key}")
+        if pub is not None and not pub.is_file():
+            raise ReleaseError(f"public key not found: {pub}")
+        if os.path.lexists(out) and not out.is_dir():
+            raise ReleaseError(f"--out is not a directory: {out}")
+        meta = _manifest_identity(mod_dir)
+        archive = archive_name(meta, mod_dir)
+        targets = [out / archive, out / "release.json", out / "RELEASE.md"]
+        for target in targets:
+            if os.path.lexists(target):
+                if target.is_dir():
+                    raise ReleaseError(f"output path is a directory: {target}")
+                if not force:
+                    raise ReleaseError(
+                        f"output already exists: {target} (pass --force to overwrite)"
+                    )
+    return {
+        "mod_dir": mod_dir,
+        "report_only": report_only,
+        "force": force,
+        "key": key_path,
+        "pub": pub_path,
+        "out": out,
+        "siblings": siblings,
+        "archive_name": archive,
+        "json": bool(getattr(args, "json", False)),
+    }
+
+
+def run(args: Any, relink_resolver: Callable[[Any], RelinkRepo]) -> int:
+    """Execute ``rmtool release``; returns the process exit code."""
+    as_json = bool(getattr(args, "json", False))
+    try:
+        context = _prepare(args)
+    except ReleaseError as exc:
+        _print_error(str(exc))
+        return 2
+
+    try:
+        repo = relink_resolver(args)
+    except RelinkError as exc:
+        _print_error(str(exc))
+        return 2
+
+    try:
+        payload = collect(repo, context["mod_dir"], siblings=context["siblings"])
+    except ReleaseError as exc:
+        _print_error(str(exc))
+        return 2
+
+    if context["report_only"]:
+        return _emit(payload, as_json)
+
+    payload["mode"] = "pack"
+    if not payload["ok"]:
+        return _emit(payload, as_json)
+
+    if context["key"] is not None and context["pub"] is None:
+        payload["warnings"].append(
+            "signature not independently verified: the archive is signed with --key but no --pub was given"
+        )
+    try:
+        _publish(
+            repo,
+            payload,
+            mod_dir=context["mod_dir"],
+            out=context["out"],
+            key=context["key"],
+            pub=context["pub"],
+            force=context["force"],
+            archive_name=str(context["archive_name"]),
+        )
+    except _VerifyFailure as exc:
+        payload["ok"] = False
+        payload["archive"] = None
+        payload["errors"].extend(exc.errors)
+        return _emit(payload, as_json)
+    except ReleaseError as exc:
+        _print_error(str(exc))
+        return 2
+    return _emit(payload, as_json)
+
+
+def _emit(payload: dict[str, Any], as_json: bool) -> int:
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(format_text(payload))
+    return 0 if payload["ok"] else 1

@@ -7,6 +7,7 @@ directories are created under ``$TMPDIR`` (the Makefile points it at
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -15,6 +16,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+try:  # ``unittest discover -s tests`` imports test modules as top-level modules.
+    from test_release import _FAKE_AUDIT, _FAKE_CHECK, _FAKE_PACK
+except ImportError:  # ``python -m unittest tests.test_rmtool`` (namespace package).
+    from tests.test_release import _FAKE_AUDIT, _FAKE_CHECK, _FAKE_PACK
 
 REPO = Path(__file__).resolve().parents[1]
 TMP_ROOT = Path(os.environ.get("RMTOOL_TEST_TMP") or os.environ.get("TMPDIR") or (REPO / ".work" / "tmp"))
@@ -410,6 +416,56 @@ class RMtoolTest(unittest.TestCase):
         proc = self.run_tool("--ports", str(self.ports), "ports", "run", "no-such-tool")
         self.assertEqual(proc.returncode, 2)
         self.assertIn("available:", proc.stderr)
+
+    def test_ports_doctor_check_build_cli(self) -> None:
+        mod_dir = self.ports / "ports" / "demo"
+        mod_dir.mkdir(parents=True)
+        (mod_dir / "port.json").write_text('{"module":"demo"}\n', encoding="utf-8")
+        (mod_dir / "recipe.py").write_text("# recipe\n", encoding="utf-8")
+
+        proc = self.run_tool("ports", "doctor", "--ports", str(self.ports), "--json")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["action"], "doctor")
+        self.assertEqual(data["missing"], [])
+        self.assertTrue(data["checks"])
+        proc = self.run_tool("ports", "doctor", "--ports", str(self.tmp / "no-ports"), "--json")
+        self.assertEqual(proc.returncode, 2)
+        self.assertTrue(json.loads(proc.stdout).get("fatal"))
+
+        proc = self.run_tool("ports", "check", "--ports", str(self.ports), "--json", "--mods", "some-out")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["action"], "check")
+        self.assertEqual(data["args"], ["--mods", "some-out"])
+        self.assertIn("STUB_REGISTRY check --mods some-out", data["stdout"])
+        self.assertIsNone(data["summary"])
+        env = {**self.env, "STUB_PORTS_RC": "3"}
+        proc = self.run_tool("ports", "check", "--ports", str(self.ports), "--json", env=env)
+        self.assertEqual(proc.returncode, 3)
+        data = json.loads(proc.stdout)
+        self.assertFalse(data["ok"])
+        self.assertEqual(data["returncode"], 3)
+
+        out = self.tmp / "build-out"
+        proc = self.run_tool(
+            "ports", "build", "--ports", str(self.ports), "--dry-run", "demo", "--out", str(out)
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("would run", proc.stdout)
+        self.assertIn("validation: OK", proc.stdout)
+        self.assertNotIn("STUB_BUILD_PORT", proc.stdout)
+        self.assertFalse(out.exists())
+        proc = self.run_tool("ports", "build", "--ports", str(self.ports), "--dry-run", "demo")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--out", proc.stdout)
+        proc = self.run_tool(
+            "ports", "build", "--ports", str(self.ports), "--dry-run", "ghost", "--out", str(out)
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("module", proc.stdout.lower())
 
     def test_ports_missing_explicit_is_error(self) -> None:
         proc = self.run_tool("--ports", str(self.tmp / "no-ports"), "ports", "list")
@@ -1100,6 +1156,326 @@ class RMtoolTest(unittest.TestCase):
         proc = self.run_tool("--ports", str(ports), "ports", "list")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assert_cwd(proc.stdout, ports)
+
+
+class ReleaseCiCliTest(unittest.TestCase):
+    """CLI tests for the M4 ``release`` and ``ci init`` subcommands.
+
+    Uses the same fake Relink tools as ``tests/test_release.py`` (fake
+    check/audit JSON + token-signing pack/keygen) so no crypto, game data or
+    real Relink checkout is needed.
+    """
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="rmtool-cli-m4-", dir=str(TMP_ROOT))
+        self.tmp = Path(self._tmp.name)
+        self.relink = self.tmp / "MHGUXX-Relink"
+        sdk = self.relink / "sdk" / "runtime-mod"
+        sdk.mkdir(parents=True)
+        (sdk / "rmod_check.py").write_text(_FAKE_CHECK, encoding="utf-8")
+        (sdk / "rmod_audit.py").write_text(_FAKE_AUDIT, encoding="utf-8")
+        (sdk / "rmod_pack.py").write_text(_FAKE_PACK, encoding="utf-8")
+        self.env = os.environ.copy()
+        self.env["MHGUXX_RELINK"] = str(self.relink)
+        self.env["MHGUXX_MONSTER_PORTS"] = str(self.tmp / "no-ports")
+        self.env["PYTHONUTF8"] = "1"
+        for name in (
+            "STUB_CMD_LOG", "STUB_PACK_FAIL", "STUB_PACK_PARTIAL", "STUB_PACK_NO_ARCHIVE",
+            "STUB_VERIFY_RC", "STUB_AUDIT_RC", "STUB_AUDIT_INVALID",
+        ):
+            self.env.pop(name, None)
+        self.cmd_log = self.tmp / "cmd.log"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def run_cli(
+        self, *args: str, env: dict[str, str] | None = None, cwd: Path | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        run_env = dict(self.env if env is None else env)
+        pythonpath = run_env.get("PYTHONPATH", "")
+        if str(REPO) not in pythonpath.split(os.pathsep):
+            run_env["PYTHONPATH"] = str(REPO) + (os.pathsep + pythonpath if pythonpath else "")
+        return subprocess.run(
+            [sys.executable, "-m", "rmtool", *args],
+            cwd=str(cwd or REPO),
+            env=run_env,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+
+    def write_mod(
+        self,
+        name: str = "hello-f1",
+        *,
+        root: Path | None = None,
+        game: str = "1.4.0",
+        main_lua: str = "-- demo\nrm.log(0, 'hi')\n",
+        locales: bool = True,
+    ) -> Path:
+        mod = (root if root is not None else self.tmp / "mods") / name
+        mod.mkdir(parents=True, exist_ok=True)
+        (mod / "mod.ini").write_text(
+            f"[mod]\nid = {name}\nname = {name} title\nversion = 1.0.0\nkind = lua\n"
+            f"api = 1\ngame = {game}\nlua = main.lua\n",
+            encoding="utf-8",
+        )
+        (mod / "main.lua").write_text(main_lua, encoding="utf-8")
+        if locales:
+            loc = mod / "locales"
+            loc.mkdir(exist_ok=True)
+            (loc / "en.ini").write_text("name = Demo\nhelp = Help\n", encoding="utf-8")
+            (loc / "zh.ini").write_text("name = 演示\nhelp = 帮助\n", encoding="utf-8")
+        return mod
+
+    # ------------------------------------------------------------------ help texts
+
+    def test_release_and_ci_help(self) -> None:
+        proc = self.run_cli("release", "--help")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for needle in ("MOD_DIR", "--report-only", "--out", "--key", "--pub", "--force", "--siblings", "--json"):
+            self.assertIn(needle, proc.stdout, needle)
+        proc = self.run_cli("ci", "init", "--help")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for needle in ("MOD_DIR", "--out", "--relink-ref", "--mod-path", "--force", "--dry-run", "--json"):
+            self.assertIn(needle, proc.stdout, needle)
+        proc = self.run_cli("ci", "--help")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("init", proc.stdout)
+        proc = self.run_cli("--help")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("release", proc.stdout)
+        self.assertIn("ci", proc.stdout)
+
+    # ------------------------------------------------------------------ release CLI
+
+    def test_release_report_only_cli(self) -> None:
+        good = self.write_mod("hello-f1")
+        env = {**self.env, "STUB_CMD_LOG": str(self.cmd_log)}
+        proc = self.run_cli("release", str(good), "--report-only", "--json", "--relink", str(self.relink), env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["tool"], "rmtool 0.1.0")
+        self.assertEqual(payload["command"], "release")
+        self.assertEqual(payload["mode"], "report")
+        self.assertTrue(payload["ok"])
+        self.assertIsNone(payload["archive"])
+        self.assertEqual(payload["errors"], [])
+        self.assertEqual(payload["mod"]["id"], "hello-f1")
+        self.assertEqual(payload["mod"]["kind"], "lua")
+        self.assertEqual(payload["mod"]["risk"], "low")
+        self.assertTrue(payload["checks"]["check"]["ok"])
+        self.assertEqual(payload["checks"]["audit"]["risk"], "low")
+        self.assertEqual(payload["checks"]["locale"]["languages"], ["en", "zh"])
+        self.assertEqual(payload["checks"]["deps"]["order"], ["hello-f1"])
+        self.assertTrue(payload["manual_checklist"])
+        self.assertFalse((self.tmp / "dist").exists(), "report-only must not create dist/")
+        self.assertFalse(self.cmd_log.exists(), "report-only must not invoke pack/keygen")
+
+        # Human checklist.
+        proc = self.run_cli("release", str(good), "--report-only", "--relink", str(self.relink))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("release: hello-f1 1.0.0 (lua, api 1, game 1.4.0)", proc.stdout)
+        self.assertIn("mode: report-only (no files written)", proc.stdout)
+        self.assertIn("archive: none (report-only)", proc.stdout)
+        self.assertIn("manual checklist:", proc.stdout)
+        self.assertIn("release: OK (report-only)", proc.stdout)
+        self.assertFalse((self.tmp / "dist").exists())
+
+        # Bad mod: valid JSON, ok=false, exit 1; human checklist exits 1 with FAILED.
+        bad = self.write_mod("bad-mod", game="1.3.0", locales=False)
+        proc = self.run_cli("release", str(bad), "--report-only", "--json", "--relink", str(self.relink))
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["mode"], "report")
+        self.assertIsNone(payload["archive"])
+        self.assertTrue(any(m.startswith("check: ") for m in payload["errors"]), payload["errors"])
+        self.assertFalse(payload["checks"]["check"]["ok"])
+        proc = self.run_cli("release", str(bad), "--report-only", "--relink", str(self.relink))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("release: FAILED", proc.stdout)
+        self.assertIn("check: mod.ini: game is not 1.4.0", proc.stdout)
+        self.assertFalse((self.tmp / "dist").exists())
+
+    def test_release_pack_signed_unsigned_and_overwrite_cli(self) -> None:
+        mod = self.write_mod("signed-cli")
+        # Keygen through the existing raw pack passthrough.
+        keys = self.tmp / "keys"
+        proc = self.run_cli("--relink", str(self.relink), "pack", "keygen", "--out", str(keys))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        key, pub = keys / "ed25519.key", keys / "ed25519.pub"
+        self.assertTrue(key.is_file() and pub.is_file())
+
+        out_dir = self.tmp / "dist"
+        env = {**self.env, "STUB_CMD_LOG": str(self.cmd_log)}
+        proc = self.run_cli(
+            "release", str(mod), "--out", str(out_dir), "--key", str(key), "--pub", str(pub),
+            "--json", "--relink", str(self.relink), env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["mode"], "pack")
+        archive = payload["archive"]
+        self.assertTrue(archive["signed"])
+        self.assertTrue(archive["verified"])
+        archive_path = out_dir / "signed-cli-1.0.0.rmod"
+        self.assertEqual(archive["path"], str(archive_path.resolve()))
+        self.assertEqual(archive["sha256"], hashlib.sha256(archive_path.read_bytes()).hexdigest())
+        self.assertEqual(archive["size"], archive_path.stat().st_size)
+        self.assertTrue((out_dir / "release.json").is_file())
+        markdown = (out_dir / "RELEASE.md").read_text(encoding="utf-8")
+        self.assertIn("# Release: signed-cli 1.0.0", markdown)
+        self.assertIn(archive["sha256"], markdown)
+        self.assertIn("verified: yes", markdown)
+        self.assertEqual(json.loads((out_dir / "release.json").read_text(encoding="utf-8")), payload)
+        entries = [json.loads(line) for line in self.cmd_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(entries[0][0], "pack")
+        self.assertIn("--ed25519-key", entries[0])
+        self.assertEqual(entries[1][0], "verify")
+        self.assertIn("--ed25519-pub", entries[1])
+
+        # Re-run without --force: exit 2, stderr only, outputs untouched.
+        before = archive_path.read_bytes()
+        proc = self.run_cli("release", str(mod), "--out", str(out_dir), "--json", "--relink", str(self.relink))
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("output already exists", proc.stderr)
+        self.assertIn("--force", proc.stderr)
+        self.assertEqual(archive_path.read_bytes(), before)
+
+        # --force re-packs (unsigned this time) and overwrites all three artifacts.
+        proc = self.run_cli(
+            "release", str(mod), "--out", str(out_dir), "--force", "--json", "--relink", str(self.relink)
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["ok"])
+        self.assertFalse(payload["archive"]["signed"])
+        self.assertFalse(payload["archive"]["verified"])
+        self.assertIn("unsigned", (out_dir / "RELEASE.md").read_text(encoding="utf-8"))
+        # Staging directories are cleaned up.
+        self.assertEqual(list(self.tmp.glob(".*.rmtool-release-*")), [])
+
+    def test_release_fatal_cli(self) -> None:
+        mod = self.write_mod("fatal-cli")
+        keys = self.tmp / "keys"
+        self.run_cli("--relink", str(self.relink), "pack", "keygen", "--out", str(keys))
+        proc = self.run_cli(
+            "release", str(mod), "--report-only", "--pub", str(keys / "ed25519.pub"), "--json",
+            "--relink", str(self.relink),
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("--pub requires --key", proc.stderr)
+        proc = self.run_cli("release", str(self.tmp / "no-such-mod"), "--report-only", "--json", "--relink", str(self.relink))
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("mod directory not found", proc.stderr)
+        # A bad explicit Relink checkout is fatal and clean (no traceback).
+        env = {**self.env, "MHGUXX_RELINK": str(self.tmp / "missing-relink")}
+        proc = self.run_cli("release", str(mod), "--report-only", "--json", env=env, cwd=self.tmp)
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(proc.stdout, "")
+        self.assertIn("MHGUXX-Relink", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+
+    # ------------------------------------------------------------------ ci init CLI
+
+    @unittest.skipUnless(shutil.which("git"), "git is required for ci init layout tests")
+    def test_ci_init_cli(self) -> None:
+        def git_repo(name: str, *, mod_ini: bool = True, subdir: str | None = None) -> Path:
+            repo = self.tmp / name
+            repo.mkdir(parents=True)
+            init = subprocess.run(
+                ["git", "init", "-q", str(repo)], capture_output=True, encoding="utf-8", errors="replace"
+            )
+            self.assertEqual(init.returncode, 0, init.stderr)
+            target = repo / subdir if subdir else repo
+            target.mkdir(parents=True, exist_ok=True)
+            if mod_ini:
+                self.write_mod(target.name, root=target.parent, locales=False)
+            return repo
+
+        env = {**self.env, "GIT_CEILING_DIRECTORIES": str(TMP_ROOT.resolve())}
+
+        # Typical author repo: mod.ini at the repo root -> mod path ".".
+        repo = git_repo("author-repo")
+        proc = self.run_cli("ci", "init", str(repo), "--json", env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["tool"], "rmtool 0.1.0")
+        self.assertEqual(payload["command"], "ci")
+        self.assertEqual(payload["mode"], "init")
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["written"])
+        self.assertEqual(payload["mod_path"], ".")
+        self.assertEqual(payload["relink_ref"], "master")
+        workflow_path = repo / ".github" / "workflows" / "rm-mod.yml"
+        self.assertEqual(payload["path"], str(workflow_path.resolve()))
+        self.assertEqual(payload["workflow"], workflow_path.read_text(encoding="utf-8"))
+        self.assertIn("MHRelink/MHGUXX-Relink", payload["workflow"])
+        self.assertIn("ubuntu-latest, windows-latest", payload["workflow"])
+        self.assertIn("actions/upload-artifact@v4", payload["workflow"])
+
+        # Existing workflow: refused with exit 2; --force overwrites.
+        proc = self.run_cli("ci", "init", str(repo), "--json", env=env)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("workflow already exists", proc.stderr)
+        error_payload = json.loads(proc.stdout)
+        self.assertFalse(error_payload["ok"])
+        self.assertFalse(error_payload["written"])
+        proc = self.run_cli("ci", "init", str(repo), "--force", "--relink-ref", "v1.2.3", "--json", env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["relink_ref"], "v1.2.3")
+        self.assertIn('RELINK_REF: "v1.2.3"', workflow_path.read_text(encoding="utf-8"))
+
+        # Dry-run: prints YAML, writes nothing.
+        repo2 = git_repo("dry-run-repo")
+        proc = self.run_cli("ci", "init", str(repo2), "--dry-run", env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("name: RM mod checks", proc.stdout)
+        self.assertNotIn("created ", proc.stdout)
+        self.assertFalse((repo2 / ".github").exists())
+
+        # Subdirectory mod layout: mod path is relative to the repo root.
+        repo3 = git_repo("subdir-repo", subdir="mods/sub-mod")
+        proc = self.run_cli("ci", "init", str(repo3 / "mods" / "sub-mod"), "--json", env=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["mod_path"], "mods/sub-mod")
+        self.assertEqual(payload["path"], str((repo3 / ".github" / "workflows" / "rm-mod.yml").resolve()))
+        self.assertIn('MOD_PATH: "mods/sub-mod"', payload["workflow"])
+
+        # Outside git: error without --mod-path; works with --mod-path (output under MOD_DIR).
+        plain = self.write_mod("plain-mod", root=self.tmp / "plain-root", locales=False)
+        proc = self.run_cli("ci", "init", str(plain), "--json", env=env)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("not inside a git repository", proc.stderr)
+        self.assertFalse(json.loads(proc.stdout)["ok"])
+        self.assertFalse((plain / ".github").exists())
+        proc = self.run_cli(
+            "ci", "init", str(plain), "--mod-path", ".", "--out", "ci/rm-mod.yml", "--json", env=env
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["mod_path"], ".")
+        self.assertEqual(payload["path"], str((plain / "ci" / "rm-mod.yml").resolve()))
+        self.assertTrue((plain / "ci" / "rm-mod.yml").is_file())
+
+        # Invalid --relink-ref and --mod-path are fatal (exit 2).
+        proc = self.run_cli("ci", "init", str(repo2), "--relink-ref", "bad ref", "--json", env=env)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--relink-ref", proc.stderr)
+        self.assertFalse(json.loads(proc.stdout)["ok"])
+        proc = self.run_cli("ci", "init", str(repo2), "--mod-path", "../escape", "--json", env=env)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--mod-path", proc.stderr)
 
 
 if __name__ == "__main__":

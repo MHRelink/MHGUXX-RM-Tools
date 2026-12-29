@@ -1,11 +1,12 @@
 // RM Workbench - desktop authoring shell for MHGUXX-Relink Runtime Mods (RM API).
 //
-// M2 first slice + M3: project/mod list, mod.ini editor, Check/Inspect/Audit
+// M2 first slice + M3 + M4: project/mod list, mod.ini editor, Check/Inspect/Audit
 // diagnostics, API catalog browser (with pasteable snippets), content builder,
-// pack/install/run loop, Monster-Ports helper (registry + build-port form) and
-// the Diagnostics tab (explain --check, locale report/fill, deps).  All
-// SDK/catalog logic is delegated to the Python `rmtool` CLI (JSON); the
-// workbench itself never copies game data or executes mod code.
+// pack/install/run loop, Monster-Ports helper (registry + build-port form), the
+// Diagnostics tab (explain --check, locale report/fill, deps) and the Release
+// tab (release --report-only readiness review: checks, audit hits, locale/deps,
+// manual checklist).  All SDK/catalog logic is delegated to the Python `rmtool`
+// CLI (JSON); the workbench itself never copies game data or executes mod code.
 
 #include <algorithm>
 #include <cctype>
@@ -80,6 +81,27 @@ std::string pick_cjk_font() {
     return {};
 }
 
+// Detail-tab IDs in visual order.  The numeric value is both the internal tab
+// id and the visual position in the tab bar, so `--tab N`, the docs and the
+// rendered tab order always agree.  Keep this in sync with draw_ui().
+enum TabId : int {
+    TabManifest = 0,
+    TabCheck = 1,
+    TabLoadPlan = 2,
+    TabAudit = 3,
+    TabInspect = 4,
+    TabFiles = 5,
+    TabLocales = 6,
+    TabBuilder = 7,
+    TabPack = 8,
+    TabApiCatalog = 9,
+    TabPorts = 10,
+    TabRun = 11,
+    TabDiagnostics = 12,
+    TabRelease = 13,
+    kTabCount = 14,
+};
+
 struct AppState {
     rmwb::BridgeOptions bridge;
     std::string workspace;
@@ -122,6 +144,12 @@ struct AppState {
     bool deps_ran = false;
     bool deps_available = true;
     std::string deps_error;
+    json release_result;
+    bool release_ran = false;
+    bool release_available = true;
+    std::string release_error;
+    std::string release_mod;
+    int release_exit_code = -1;
     std::map<std::string, json> explain_topic_cache;
     std::string diag_mod;
     std::string relink_exe;
@@ -145,7 +173,7 @@ struct AppState {
     bool open_deps = false;
     bool open_check = false;
     std::string open_builder;
-    int active_tab = 0;
+    int active_tab = TabManifest;
     int pending_tab = -1;
     bool light_theme = false;
     std::string ports_mods;
@@ -191,6 +219,8 @@ const char* kCatalogSections[] = {"All", "hooks", "events", "exports", "wasm_imp
 void append_log(AppState& state, const std::string& text);
 std::string timestamp_now();
 void reset_diagnostics(AppState& state);
+void reset_release(AppState& state);
+std::string release_summary(const AppState& state);  // defined with the Release tab UI
 
 enum class DialogTarget { Relink = 0, Workspace = 1, Ports = 2, Executable = 3, GameDir = 4, Editor = 5, PackKey = 6, PackPub = 7, BuilderDest, BatchSpec };
 SDL_Window* g_window = nullptr;
@@ -470,6 +500,7 @@ void save_file(AppState& state) {
     if (state.selected_file == "mod.ini" || state.selected_file == "enabled.txt") state.deps = {};
     if (state.selected_file.rfind("locales/", 0) == 0) state.locale = {};
     reset_diagnostics(state);
+    reset_release(state);
     state.status = "saved " + state.selected_file;
     append_log(state, "[save file] " + path.u8string());
 }
@@ -532,6 +563,7 @@ void load_manifest(AppState& state) {
     state.audit_ran = false;
     state.pack_ran = false;
     reset_diagnostics(state);
+    reset_release(state);
     state.inspect_result = json();
     state.check_result = json();
     state.audit_result = json();
@@ -908,6 +940,19 @@ void reset_diagnostics(AppState& state) {
     state.diag_mod.clear();
 }
 
+// Release review is read-only and independent of the diagnostics cache: reset it
+// only when the selected mod or its files change, so switching between tabs does
+// not re-run `rmtool release`, while a mod switch / reload / save refreshes it on
+// the next visit (same lazy pattern as Diagnostics' diag_mod).
+void reset_release(AppState& state) {
+    state.release_ran = false;
+    state.release_result = json();
+    state.release_available = true;
+    state.release_error.clear();
+    state.release_mod.clear();
+    state.release_exit_code = -1;
+}
+
 json fetch_explain_topic(AppState& state, const std::string& id) {
     auto cached = state.explain_topic_cache.find(id);
     if (cached != state.explain_topic_cache.end()) return cached->second;
@@ -1102,6 +1147,7 @@ bool run_locale_fill(AppState& state, bool write) {
     if (write) {
         state.locale = {};
         scan_mod_files(state, true);
+        reset_release(state);
         state.check_ran = state.audit_ran = state.inspect_ran = state.pack_ran = false;
         const bool refreshed = run_locale_report(state);
         if (refreshed) {
@@ -1157,6 +1203,65 @@ void run_all_diagnostics(AppState& state) {
     run_deps_check(state);
     state.status = "diagnostics refreshed";
     append_log(state, "[diagnostics] refreshed for " + fs::u8path(state.mods[state.selected]).filename().u8string());
+}
+
+// `rmtool release MOD --report-only --json`: exit 0 when ready, exit 1 when
+// validation fails; both still emit valid JSON.  Exit 2 / stderr only means the
+// command is unavailable or fatal.  rmwb::run_rmtool_json() returns true
+// whenever stdout parses as JSON, so non-zero exits with valid JSON are handled
+// here instead of being treated as failures.
+bool fetch_release_report(AppState& state, const std::string& mod, json& result, int& exit_code, std::string& error) {
+    result = json();
+    error.clear();
+    exit_code = 0;
+    if (!rmwb::run_rmtool_json(state.bridge, {"release", mod, "--report-only", "--json"}, result, exit_code, error)) {
+        result = json();
+        return false;
+    }
+    return true;
+}
+
+bool run_release_review(AppState& state) {
+    state.release_ran = true;
+    state.release_result = json();
+    state.release_error.clear();
+    state.release_available = true;
+    state.release_exit_code = -1;
+    if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) {
+        state.release_error = "no mod selected";
+        state.release_available = false;
+        state.status = "no mod selected";
+        return false;
+    }
+    const std::string mod = state.mods[state.selected];
+    state.release_mod = mod;
+    json result;
+    int code = 0;
+    std::string error;
+    if (!fetch_release_report(state, mod, result, code, error)) {
+        state.release_available = !cli_command_missing(error);
+        state.release_error = error;
+        state.status = state.release_available ? "release review failed" : "release unavailable";
+        append_log(state, std::string("[release] ") + (state.release_available ? "" : "command unavailable: ") + cli_error_summary(error));
+        return false;
+    }
+    // The contract guarantees a report object with `ok` + `checks`; keep the
+    // panel usable (and self-test strict) if an old/incomplete CLI returns
+    // something else as valid JSON.
+    if (!result.is_object() || !result.contains("checks") || !result["checks"].is_object()) {
+        state.release_error = "invalid release report from `rmtool release`: missing ok/checks object\n" + result.dump();
+        state.release_exit_code = code;
+        state.status = "release review failed";
+        append_log(state, "[release] invalid report (rc=" + std::to_string(code) + "): missing ok/checks object");
+        return false;
+    }
+    state.release_result = result;
+    state.release_exit_code = code;
+    const bool ok = result.value("ok", false);
+    state.status = ok ? "release review OK" : "release review found issues";
+    append_log(state, "[release] " + fs::u8path(mod).filename().u8string() + (ok ? ": READY" : ": NOT READY") +
+                           " (report-only, rc=" + std::to_string(code) + ")");
+    return true;
 }
 
 void run_keygen(AppState& state) {
@@ -1404,6 +1509,7 @@ void save_manifest(AppState& state) {
     }
     state.deps = {};
     state.check_ran = false;
+    reset_release(state);
     state.status = "saved mod.ini";
     append_log(state, "[save] " + path.u8string());
 }
@@ -1780,6 +1886,51 @@ int self_test(AppState& state) {
         std::fprintf(stderr, "self-test: deps failed: %s\n", cli_error_summary(state.deps_error).c_str());
         return 1;
     }
+    // Release review: `rmtool release --report-only --json` (wired by the CLI in
+    // parallel).  When the command is not in this CLI yet report release=pending
+    // and do not fail; once available require ok=true, exit 0 and all five check
+    // sections for the selected (hello-f1) example.
+    run_release_review(state);
+    std::string release_token = "release=pending";
+    if (state.release_result.is_object()) {
+        const json& checks = state.release_result.contains("checks") && state.release_result["checks"].is_object()
+                                 ? state.release_result["checks"]
+                                 : json::object();
+        bool checks_present = true;
+        for (const char* key : {"check", "audit", "inspect", "locale", "deps"}) {
+            if (!checks.contains(key) || !checks[key].is_object()) {
+                checks_present = false;
+                break;
+            }
+        }
+        const bool release_ok = state.release_result.value("ok", false);
+        if (!release_ok || !checks_present || state.release_exit_code != 0) {
+            std::fprintf(stderr, "self-test: release review failed for %s (ok=%s, checks=%s, rc=%d)\n", state.mods[chosen].c_str(),
+                         release_ok ? "true" : "false", checks_present ? "present" : "missing", state.release_exit_code);
+            if (state.release_result.contains("errors") && state.release_result["errors"].is_array()) {
+                for (const auto& item : state.release_result["errors"]) {
+                    if (item.is_string()) std::fprintf(stderr, "  %s\n", item.get<std::string>().c_str());
+                }
+            }
+            return 1;
+        }
+        // Copy summary is pure formatting from the report; keep it buildable.
+        const std::string summary = release_summary(state);
+        if (summary.find("Release review:") == std::string::npos || summary.find("ready: yes") == std::string::npos ||
+            summary.find("manual checklist:") == std::string::npos) {
+            std::fprintf(stderr, "self-test: release summary formatting failed\n");
+            return 1;
+        }
+        release_token = "release=ok";
+    } else if (state.release_available) {
+        // The command ran but did not produce a usable JSON report.
+        std::fprintf(stderr, "self-test: release review failed: %s\n", cli_error_summary(state.release_error).c_str());
+        return 1;
+    } else {
+        // run_release_review() only marks the command unavailable when the CLI
+        // itself rejected `release` (argparse "invalid choice" etc.); don't fail.
+        std::fprintf(stderr, "self-test: note: `rmtool release` is not wired in this CLI yet; reporting release=pending\n");
+    }
     const std::string id = state.audit_result[0].value("id", fs::u8path(state.mods[chosen]).filename().u8string());
     const std::string risk = state.audit_result[0].value("risk", "?");
     // Keygen + signed pack/verify through the Workbench bridge into .work (never /tmp).
@@ -1893,7 +2044,7 @@ int self_test(AppState& state) {
         ? std::string()
         : (" ports=" + std::to_string(ports_count) + " ports_check=ok ports_render=ok ports_cmd=ok");
     std::printf(
-        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok builder=ok api_matches=%zu explain=ok locale=ok %s%s\n",
+        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok builder=ok api_matches=%zu explain=ok locale=ok %s %s%s\n",
         state.mods.size(),
         relative_label(state, state.mods[chosen]).c_str(),
         state.catalog["hooks"].size(),
@@ -1906,6 +2057,7 @@ int self_test(AppState& state) {
         risk.c_str(),
         state.api_result["matches"].size(),
         deps_token.c_str(),
+        release_token.c_str(),
         ports_suffix.c_str());
     return 0;
 }
@@ -3148,6 +3300,448 @@ void draw_diagnostics_tab(AppState& state) {
     ImGui::EndChild();
 }
 
+// --------------------------------------------------------------------------- release review tab UI
+
+// Read a JSON member without asserting on a missing key (reports from an older
+// or partial CLI must never crash the UI).  Missing keys fall back to an empty
+// object; callers check is_object()/is_array() before reading contents.
+const json& json_field(const json& object, const char* key) {
+    static const json empty = json::object();
+    if (!object.is_object() || !object.contains(key)) return empty;
+    return object[key];
+}
+
+size_t json_array_size(const json& object, const char* key) {
+    const json& value = json_field(object, key);
+    return value.is_array() ? value.size() : 0;
+}
+
+// Join at most `limit` string items; `total` receives the full count so callers
+// can append a "(+N more)" marker.
+std::string join_limited(const json& value, const std::string& sep, size_t limit, size_t& total) {
+    std::string out;
+    total = 0;
+    if (!value.is_array()) return out;
+    for (const auto& item : value) {
+        if (!item.is_string()) continue;
+        ++total;
+        if (total > limit) continue;
+        if (!out.empty()) out += sep;
+        out += item.get<std::string>();
+    }
+    return out;
+}
+
+ImVec4 release_risk_color(const AppState& state, const std::string& risk) {
+    if (risk == "high") return diag_error_color(state);
+    if (risk == "medium") return diag_warn_color(state);
+    if (risk == "low") return diag_ok_color(state);
+    return ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+}
+
+std::string release_mod_label(const json& mod, const std::string& fallback) {
+    const std::string id = json_string(mod, "id", fallback);
+    const std::string kind = json_string(mod, "kind");
+    const std::string name = json_string(mod, "name");
+    std::string label = id;
+    if (!kind.empty()) label += " [" + kind + "]";
+    if (!name.empty() && name != id) label += " - " + name;
+    return label;
+}
+
+// Upstream `rmod_audit --json` hits shape: {risk: {category: ["file:line", ...]}}.
+size_t audit_hit_count(const json& hits) {
+    size_t count = 0;
+    if (hits.is_object()) {
+        for (auto risk = hits.begin(); risk != hits.end(); ++risk) {
+            if (!risk.value().is_object()) continue;
+            for (auto category = risk.value().begin(); category != risk.value().end(); ++category) {
+                if (category.value().is_array()) count += category.value().size();
+            }
+        }
+    } else if (hits.is_array()) {
+        count = hits.size();
+    }
+    return count;
+}
+
+// Render audit hits high-risk first, capped so the Release tab stays readable;
+// the full report is always available through `rmtool release` / Copy summary.
+void draw_release_hits(AppState& state, const json& hits, size_t max_lines = 8, size_t max_locations = 6) {
+    if (!hits.is_object()) return;
+    std::vector<std::string> risk_order = {"high", "medium", "low"};
+    for (auto it = hits.begin(); it != hits.end(); ++it) {
+        if (std::find(risk_order.begin(), risk_order.end(), it.key()) == risk_order.end()) risk_order.push_back(it.key());
+    }
+    size_t lines = 0;
+    size_t skipped_lines = 0;
+    for (const std::string& risk : risk_order) {
+        if (!hits.contains(risk) || !hits[risk].is_object()) continue;
+        for (auto category = hits[risk].begin(); category != hits[risk].end(); ++category) {
+            if (!category.value().is_array() || category.value().empty()) continue;
+            if (lines >= max_lines) {
+                ++skipped_lines;
+                continue;
+            }
+            ++lines;
+            size_t total = 0;
+            const std::string locations = join_limited(category.value(), ", ", max_locations, total);
+            std::string line = "  [" + risk + "] " + category.key() + ": " + locations;
+            if (total > max_locations) line += " (+" + std::to_string(total - max_locations) + " " + tr("more", "条未显示") + ")";
+            ImGui::PushStyleColor(ImGuiCol_Text, release_risk_color(state, risk));
+            ImGui::TextWrapped("%s", line.c_str());
+            ImGui::PopStyleColor();
+        }
+    }
+    if (skipped_lines) {
+        ImGui::TextDisabled("  (+%zu %s)", skipped_lines, tr("more category lines; see the CLI report", "个分类未显示；详见 CLI 报告"));
+    }
+}
+
+void draw_release_messages(AppState& state, const char* en_label, const char* zh_label, const json& list, bool is_error, size_t limit = 12) {
+    if (!list.is_array()) return;
+    size_t shown = 0;
+    size_t total = 0;
+    for (const auto& item : list) {
+        if (!item.is_string()) continue;
+        ++total;
+        if (shown >= limit) continue;
+        ++shown;
+        ImGui::PushStyleColor(ImGuiCol_Text, is_error ? diag_error_color(state) : diag_warn_color(state));
+        ImGui::TextWrapped("%s: %s", tr(en_label, zh_label), item.get<std::string>().c_str());
+        ImGui::PopStyleColor();
+    }
+    if (total > shown) ImGui::TextDisabled("  (+%zu %s)", total - shown, tr("more; see the CLI report", "条未显示；详见 CLI 报告"));
+}
+
+void draw_release_string_list(AppState& state, const char* en_label, const char* zh_label, const json& list, const ImVec4& color,
+                              size_t limit = 10) {
+    if (!list.is_array() || list.empty()) return;
+    size_t total = 0;
+    const std::string joined = join_limited(list, ", ", limit, total);
+    if (joined.empty()) return;
+    std::string line = std::string(tr(en_label, zh_label)) + " (" + std::to_string(total) + "): " + joined;
+    if (total > limit) line += " (+" + std::to_string(total - limit) + " " + tr("more", "条未显示") + ")";
+    ImGui::PushStyleColor(ImGuiCol_Text, color);
+    ImGui::TextWrapped("%s", line.c_str());
+    ImGui::PopStyleColor();
+}
+
+void draw_release_issue(AppState& state, const json& issue) {
+    if (!issue.is_object()) return;
+    const std::string severity = json_string(issue, "severity", "error");
+    const std::string code = json_string(issue, "code");
+    const std::string message = json_string(issue, "message");
+    const std::string mod = json_string(issue, "mod");
+    const std::string peer = json_string(issue, "peer");
+    std::string line = "  [" + severity + "] ";
+    if (!code.empty()) line += code + ": ";
+    line += message;
+    if (!mod.empty() && message.find(mod) == std::string::npos) line += " (mod=" + mod + ")";
+    if (!peer.empty() && message.find(peer) == std::string::npos) line += " (peer=" + peer + ")";
+    ImGui::PushStyleColor(ImGuiCol_Text, severity == "error" ? diag_error_color(state) : diag_warn_color(state));
+    ImGui::TextWrapped("%s", line.c_str());
+    ImGui::PopStyleColor();
+}
+
+// One-line section heading: blue label | colored status | gray counts.  Keeps
+// the five checks compact on 1360x860 so the manual checklist stays visible.
+void release_section_line(AppState& state, const char* label, const std::string& status, const ImVec4& status_color, const std::string& details) {
+    ImGui::TextColored(diag_info_color(state), "%s", label);
+    ImGui::SameLine();
+    ImGui::TextDisabled("|");
+    ImGui::SameLine();
+    ImGui::TextColored(status_color, "%s", status.c_str());
+    if (!details.empty()) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("| %s", details.c_str());
+    }
+}
+
+// Plain-text summary for the Copy summary button (English tokens so it can be
+// pasted into issues/PRs regardless of the UI language).
+std::string release_summary(const AppState& state) {
+    const json& report = state.release_result;
+    if (!report.is_object()) return {};
+    const json& mod = json_field(report, "mod");
+    const json& checks = json_field(report, "checks");
+    const bool ok = json_bool(report, "ok", false);
+    std::string out = "Release review: " + release_mod_label(mod, "(unknown mod)") + "\n";
+    out += "ready: " + std::string(ok ? "yes" : "no") + " (ok=" + (ok ? "true" : "false") + ", mode=" + json_string(report, "mode", "report") +
+           ", rc=" + std::to_string(state.release_exit_code) + ")\n";
+    out += "version " + json_string(mod, "version", "?") + " | api " + json_string(mod, "api", "?") + " | game " +
+           json_string(mod, "game", "?") + " | risk " + json_string(mod, "risk", "?") + "\n";
+    const std::string dir = json_string(mod, "dir");
+    if (!dir.empty()) out += "dir: " + dir + "\n";
+    const json& check = json_field(checks, "check");
+    out += std::string("check: ") + (json_bool(check, "ok", false) ? "OK" : "errors") + " (errors=" + std::to_string(json_array_size(check, "errors")) +
+           ", warnings=" + std::to_string(json_array_size(check, "warnings")) + ")\n";
+    const json& audit = json_field(checks, "audit");
+    out += "audit: risk " + json_string(audit, "risk", json_string(mod, "risk", "?")) + " (hits=" + std::to_string(audit_hit_count(json_field(audit, "hits"))) +
+           ", errors=" + std::to_string(json_array_size(audit, "errors")) + ", warnings=" + std::to_string(json_array_size(audit, "warnings")) + ")\n";
+    const json& inspect = json_field(checks, "inspect");
+    out += std::string("inspect: ") + (json_bool(inspect, "ok", false) ? "OK" : "errors") + " (errors=" + std::to_string(json_array_size(inspect, "errors")) +
+           ", warnings=" + std::to_string(json_array_size(inspect, "warnings")) + ")\n";
+    const json& locale = json_field(checks, "locale");
+    if (json_bool(locale, "applicable", false)) {
+        const std::string langs = join_string_array(json_field(locale, "languages"), ", ");
+        out += std::string("locale: ") + (json_bool(locale, "ok", false) ? "OK" : "issues") + " (languages=" + (langs.empty() ? "(none)" : langs) +
+               ", missing=" + std::to_string(json_array_size(locale, "missing")) + ", empty=" + std::to_string(json_array_size(locale, "empty")) +
+               ", errors=" + std::to_string(json_array_size(locale, "errors")) + ", warnings=" + std::to_string(json_array_size(locale, "warnings")) + ")\n";
+    } else {
+        out += "locale: not applicable\n";
+    }
+    const json& deps = json_field(checks, "deps");
+    const std::string order = join_string_array(json_field(deps, "order"), " -> ");
+    out += std::string("deps: ") + (json_bool(deps, "ok", false) ? "OK" : "issues") + " (issues=" + std::to_string(json_array_size(deps, "issues")) +
+           ", errors=" + std::to_string(json_array_size(deps, "errors")) + ", warnings=" + std::to_string(json_array_size(deps, "warnings")) +
+           ", order=" + (order.empty() ? "(none)" : order) + ")\n";
+    out += "errors: " + std::to_string(json_array_size(report, "errors")) + " | warnings: " + std::to_string(json_array_size(report, "warnings")) + "\n";
+    auto append_items = [&out](const char* prefix, const json& list) {
+        if (!list.is_array()) return;
+        for (const auto& item : list) {
+            if (item.is_string()) out += std::string(prefix) + item.get<std::string>() + "\n";
+        }
+    };
+    append_items("  error: ", json_field(report, "errors"));
+    append_items("  warning: ", json_field(report, "warnings"));
+    const json& checklist = json_field(report, "manual_checklist");
+    if (checklist.is_array() && !checklist.empty()) {
+        out += "manual checklist:\n";
+        append_items("  [ ] ", checklist);
+    }
+    return out;
+}
+
+void draw_release_tab(AppState& state) {
+    if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) {
+        ImGui::TextWrapped("%s", tr("Select a mod in the left panel to review its release readiness.",
+                                    "请先在左侧选择一个模组，再运行发布检查。"));
+        return;
+    }
+    const std::string mod = state.mods[state.selected];
+    // load_manifest()/save reset release_mod; opening or switching to this tab
+    // for a mod runs the read-only review once (same lazy pattern as Diagnostics).
+    if (state.release_mod != mod) run_release_review(state);
+
+    if (ImGui::Button(tr("Run release review", "运行发布检查"))) run_release_review(state);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", tr("Run `rmtool release <mod> --report-only --json` for this mod (read-only; no archive or files are written)",
+                                   "对当前模组运行 `rmtool release <mod> --report-only --json`（只读；不生成归档或写入文件）"));
+    }
+    ImGui::SameLine();
+    const bool has_report = state.release_result.is_object();
+    ImGui::BeginDisabled(!has_report);
+    if (ImGui::Button(tr("Copy summary", "复制摘要"))) {
+        const std::string summary = release_summary(state);
+        ImGui::SetClipboardText(summary.c_str());
+        append_log(state, "[release] summary copied (" + std::to_string(summary.size()) + " chars)");
+        state.status = "release summary copied";
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("%s", tr("Copy the review result as plain text", "把检查结果复制为纯文本"));
+    }
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s", tr("report-only; packing stays in the Pack tab", "仅报告；打包仍在“打包”页"));
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("%s: %s", tr("selected mod", "当前模组"), mod.c_str());
+    ImGui::PopStyleColor();
+    ImGui::Separator();
+    ImGui::BeginChild("release-scroll", ImVec2(0, 0), false);
+
+    if (!state.release_ran) {
+        ImGui::TextDisabled("%s", tr("Not run yet.", "尚未运行。"));
+    } else if (!state.release_result.is_object()) {
+        ImGui::TextColored(diag_error_color(state), "%s",
+                           state.release_available
+                               ? tr("release review failed; see log.", "发布检查运行失败，见日志。")
+                               : tr("release command unavailable (rmtool release is not wired in this CLI yet); see log.",
+                                    "release 命令不可用（本 CLI 尚未接入 rmtool release）；见日志。"));
+        if (!state.release_error.empty()) ImGui::TextWrapped("%s", cli_error_summary(state.release_error).c_str());
+    } else {
+        const json& report = state.release_result;
+        const json& report_mod = json_field(report, "mod");
+        const json& checks = json_field(report, "checks");
+        const bool ok = json_bool(report, "ok", false);
+        const std::string mode = json_string(report, "mode", "report");
+        const std::string risk = json_string(report_mod, "risk", json_string(json_field(checks, "audit"), "risk"));
+        const size_t aggregate_errors = json_array_size(report, "errors");
+        const size_t aggregate_warnings = json_array_size(report, "warnings");
+
+        // Overall readiness + identity/risk.
+        ImGui::TextColored(ok ? diag_ok_color(state) : diag_error_color(state), "%s", ok ? tr("Release ready", "发布就绪") : tr("Release not ready", "发布未就绪"));
+        ImGui::SameLine();
+        ImGui::TextDisabled("ok=%s | mode=%s | rc=%d | %s=%zu %s=%zu", ok ? "true" : "false", mode.c_str(), state.release_exit_code,
+                            tr("errors", "错误"), aggregate_errors, tr("warnings", "警告"), aggregate_warnings);
+        ImGui::TextWrapped("%s: %s | %s %s | api %s | game %s", tr("mod", "模组"), release_mod_label(report_mod, fs::u8path(mod).filename().u8string()).c_str(),
+                           tr("version", "版本"), json_string(report_mod, "version", "?").c_str(), json_string(report_mod, "api", "?").c_str(),
+                           json_string(report_mod, "game", "?").c_str());
+        ImGui::TextColored(release_risk_color(state, risk), "%s: %s", tr("risk", "风险"), risk.empty() ? "?" : risk.c_str());
+        ImGui::SameLine();
+        // The selected-mod line above already shows the path; keep the archive
+        // state on the risk line instead of spending a row on it.
+        const json& archive = json_field(report, "archive");
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        if (archive.is_object()) {
+            std::string line = std::string("| ") + tr("archive", "归档") + ": " + json_string(archive, "path");
+            if (archive.contains("size") && archive["size"].is_number_integer()) line += " (" + std::to_string(archive["size"].get<long long>()) + " bytes)";
+            const std::string sha = json_string(archive, "sha256");
+            if (!sha.empty()) line += " | sha256 " + sha;
+            line += " | signed=" + std::string(json_bool(archive, "signed", false) ? "true" : "false") +
+                    " verified=" + std::string(json_bool(archive, "verified", false) ? "true" : "false");
+            ImGui::TextWrapped("%s", line.c_str());
+        } else {
+            ImGui::TextWrapped("| %s: %s", tr("archive", "归档"), tr("none (report-only; use Pack to build .rmod)", "无（仅报告；打包请用“打包”页）"));
+        }
+        ImGui::PopStyleColor();
+        if (aggregate_errors) {
+            ImGui::TextColored(diag_error_color(state), "%s (%zu)", tr("Errors", "错误"), aggregate_errors);
+            draw_release_messages(state, "error", "错误", json_field(report, "errors"), true);
+        }
+        if (aggregate_warnings) {
+            ImGui::TextColored(diag_warn_color(state), "%s (%zu)", tr("Warnings", "警告"), aggregate_warnings);
+            draw_release_messages(state, "warning", "警告", json_field(report, "warnings"), false);
+        }
+
+        // ---- Check ---------------------------------------------------------
+        {
+            const json& check = json_field(checks, "check");
+            if (!check.is_object()) {
+                release_section_line(state, tr("Check (rmtool check)", "检查（rmtool check）"), tr("missing from report", "报告中缺少该分区"),
+                                     diag_warn_color(state), "");
+            } else {
+                const bool section_ok = json_bool(check, "ok", false);
+                char details[128];
+                std::snprintf(details, sizeof details, "%s: %zu | %s: %zu", tr("errors", "错误"), json_array_size(check, "errors"), tr("warnings", "警告"),
+                              json_array_size(check, "warnings"));
+                release_section_line(state, tr("Check (rmtool check)", "检查（rmtool check）"), section_ok ? tr("OK", "通过") : tr("errors found", "发现错误"),
+                                     section_ok ? diag_ok_color(state) : diag_error_color(state), details);
+                draw_release_messages(state, "error", "错误", json_field(check, "errors"), true);
+                draw_release_messages(state, "warning", "警告", json_field(check, "warnings"), false);
+            }
+        }
+
+        // ---- Audit ---------------------------------------------------------
+        {
+            const json& audit = json_field(checks, "audit");
+            if (!audit.is_object()) {
+                release_section_line(state, tr("Audit (rmtool audit)", "审计（rmtool audit）"), tr("missing from report", "报告中缺少该分区"),
+                                     diag_warn_color(state), "");
+            } else {
+                const std::string audit_risk = json_string(audit, "risk", risk);
+                const json& hits = json_field(audit, "hits");
+                char details[128];
+                std::snprintf(details, sizeof details, "%s: %zu | %s: %zu | %s: %zu", tr("hits", "命中"), audit_hit_count(hits), tr("errors", "错误"),
+                              json_array_size(audit, "errors"), tr("warnings", "警告"), json_array_size(audit, "warnings"));
+                const std::string audit_status = std::string(tr("risk", "风险")) + ": " + (audit_risk.empty() ? "?" : audit_risk);
+                release_section_line(state, tr("Audit (rmtool audit)", "审计（rmtool audit）"), audit_status, release_risk_color(state, audit_risk), details);
+                draw_release_messages(state, "error", "错误", json_field(audit, "errors"), true);
+                draw_release_messages(state, "warning", "警告", json_field(audit, "warnings"), false);
+                draw_release_hits(state, hits);
+            }
+        }
+
+        // ---- Inspect -------------------------------------------------------
+        {
+            const json& inspect = json_field(checks, "inspect");
+            if (!inspect.is_object()) {
+                release_section_line(state, tr("Inspect (rmtool inspect)", "体检（rmtool inspect）"), tr("missing from report", "报告中缺少该分区"),
+                                     diag_warn_color(state), "");
+            } else {
+                const bool section_ok = json_bool(inspect, "ok", false);
+                char details[128];
+                std::snprintf(details, sizeof details, "%s: %zu | %s: %zu", tr("errors", "错误"), json_array_size(inspect, "errors"), tr("warnings", "警告"),
+                              json_array_size(inspect, "warnings"));
+                release_section_line(state, tr("Inspect (rmtool inspect)", "体检（rmtool inspect）"),
+                                     section_ok ? tr("OK", "通过") : tr("errors found", "发现错误"),
+                                     section_ok ? diag_ok_color(state) : diag_error_color(state), details);
+                draw_release_messages(state, "error", "错误", json_field(inspect, "errors"), true);
+                draw_release_messages(state, "warning", "警告", json_field(inspect, "warnings"), false);
+            }
+        }
+
+        // ---- Locale --------------------------------------------------------
+        {
+            const json& locale = json_field(checks, "locale");
+            if (!locale.is_object()) {
+                release_section_line(state, tr("Locale (rmtool locale report)", "本地化（rmtool locale report）"),
+                                     tr("missing from report", "报告中缺少该分区"), diag_warn_color(state), "");
+            } else if (!json_bool(locale, "applicable", false)) {
+                release_section_line(state, tr("Locale (rmtool locale report)", "本地化（rmtool locale report）"),
+                                     tr("not applicable (no locales/ directory)", "不适用（无 locales/ 目录）"),
+                                     ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), "");
+            } else {
+                const bool section_ok = json_bool(locale, "ok", false);
+                const std::string langs = join_string_array(json_field(locale, "languages"), ", ");
+                char details[256];
+                std::snprintf(details, sizeof details, "%s: %s | %s: %zu | %s: %zu | %s: %zu | %s: %zu", tr("languages", "语言"),
+                              langs.empty() ? tr("(none)", "（无）") : langs.c_str(), tr("missing", "缺失"), json_array_size(locale, "missing"),
+                              tr("empty", "空值"), json_array_size(locale, "empty"), tr("errors", "错误"), json_array_size(locale, "errors"),
+                              tr("warnings", "警告"), json_array_size(locale, "warnings"));
+                release_section_line(state, tr("Locale (rmtool locale report)", "本地化（rmtool locale report）"),
+                                     section_ok ? tr("OK", "通过") : tr("issues found", "发现问题"),
+                                     section_ok ? diag_ok_color(state) : diag_error_color(state), details);
+                draw_release_messages(state, "error", "错误", json_field(locale, "errors"), true);
+                draw_release_messages(state, "warning", "警告", json_field(locale, "warnings"), false);
+                draw_release_string_list(state, "missing", "缺失", json_field(locale, "missing"), diag_warn_color(state));
+                draw_release_string_list(state, "empty", "空值", json_field(locale, "empty"), diag_warn_color(state));
+            }
+        }
+
+        // ---- Deps ----------------------------------------------------------
+        {
+            const json& deps = json_field(checks, "deps");
+            if (!deps.is_object()) {
+                release_section_line(state, tr("Dependencies (rmtool deps)", "依赖（rmtool deps）"),
+                                     tr("missing from report", "报告中缺少该分区"), diag_warn_color(state), "");
+            } else {
+                const bool section_ok = json_bool(deps, "ok", false);
+                const json& issues = json_field(deps, "issues");
+                const std::string order_text = join_string_array(json_field(deps, "order"), " -> ");
+                char details[128];
+                std::snprintf(details, sizeof details, "%s: %zu | %s: %zu | %s: %zu", tr("issues", "问题"), json_array_size(deps, "issues"),
+                              tr("errors", "错误"), json_array_size(deps, "errors"), tr("warnings", "警告"), json_array_size(deps, "warnings"));
+                release_section_line(state, tr("Dependencies (rmtool deps)", "依赖（rmtool deps）"),
+                                     section_ok ? tr("OK", "通过") : tr("issues found", "发现问题"),
+                                     section_ok ? diag_ok_color(state) : diag_error_color(state), details);
+                ImGui::TextWrapped("%s: %s", tr("load order", "加载顺序"), order_text.empty() ? tr("(none)", "（无）") : order_text.c_str());
+                if (issues.is_array() && !issues.empty()) {
+                    for (const auto& issue : issues) {
+                        if (issue.is_object()) {
+                            draw_release_issue(state, issue);
+                        } else if (issue.is_string()) {
+                            ImGui::PushStyleColor(ImGuiCol_Text, diag_error_color(state));
+                            ImGui::TextWrapped("  %s", issue.get<std::string>().c_str());
+                            ImGui::PopStyleColor();
+                        }
+                    }
+                } else {
+                    draw_release_messages(state, "error", "错误", json_field(deps, "errors"), true);
+                    draw_release_messages(state, "warning", "警告", json_field(deps, "warnings"), false);
+                }
+            }
+        }
+
+        // ---- Manual in-game checklist --------------------------------------
+        ImGui::TextColored(diag_info_color(state), "%s", tr("Manual in-game checklist", "游戏内手动核对清单"));
+        {
+            const json& checklist = json_field(report, "manual_checklist");
+            size_t shown = 0;
+            ImGui::Indent(8.0f);
+            for (const auto& item : checklist) {
+                if (!item.is_string()) continue;
+                ++shown;
+                ImGui::TextWrapped("[ ] %s", item.get<std::string>().c_str());
+            }
+            if (!shown) ImGui::TextDisabled("%s", tr("(no checklist items in report)", "（报告中无手动核对项）"));
+            ImGui::Unindent(8.0f);
+        }
+    }
+
+    ImGui::EndChild();
+}
+
 void apply_theme(AppState& state) {
     ImGuiStyle& style = ImGui::GetStyle();
     if (state.light_theme) {
@@ -3207,8 +3801,8 @@ void draw_ui(AppState& state) {
         if (!state.bridge.relink.empty()) run_catalog(state, true);
     }
     if (io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_S, false) && state.selected >= 0) {
-        if (state.active_tab == 4 && !state.selected_file.empty() && state.file_editable) save_file(state);
-        else if (state.active_tab == 0) save_manifest(state);
+        if (state.active_tab == TabFiles && !state.selected_file.empty() && state.file_editable) save_file(state);
+        else if (state.active_tab == TabManifest) save_manifest(state);
     }
     if (io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_T, false)) {
         state.light_theme = !state.light_theme;
@@ -3282,19 +3876,20 @@ void draw_ui(AppState& state) {
         auto tab_flags = [&](int index) -> ImGuiTabItemFlags {
             return state.pending_tab == index ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
         };
-        if (ImGui::BeginTabItem(tr("Manifest", "清单"), nullptr, tab_flags(0))) {
-            state.active_tab = 0;
+        // Tab order here is the visual order and matches enum TabId / `--tab N`.
+        if (ImGui::BeginTabItem(tr("Manifest", "清单"), nullptr, tab_flags(TabManifest))) {
+            state.active_tab = TabManifest;
             draw_manifest_tab(state);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem(tr("Check", "检查"), nullptr, tab_flags(1))) {
-            state.active_tab = 1;
+        if (ImGui::BeginTabItem(tr("Check", "检查"), nullptr, tab_flags(TabCheck))) {
+            state.active_tab = TabCheck;
             draw_check_tab(state);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem(tr("Load plan", "加载计划"), nullptr, tab_flags(11))) {
+        if (ImGui::BeginTabItem(tr("Load plan", "加载计划"), nullptr, tab_flags(TabLoadPlan))) {
             state.open_deps = false;
-            state.active_tab = 11;
+            state.active_tab = TabLoadPlan;
             state.deps.draw(state.bridge, state.mods, tr);
             if (!state.deps.log.empty()) {
                 append_log(state, state.deps.log);
@@ -3302,23 +3897,23 @@ void draw_ui(AppState& state) {
             }
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem(tr("Audit", "审计"), nullptr, tab_flags(2))) {
-            state.active_tab = 2;
+        if (ImGui::BeginTabItem(tr("Audit", "审计"), nullptr, tab_flags(TabAudit))) {
+            state.active_tab = TabAudit;
             draw_audit_tab(state);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem(tr("Inspect", "体检"), nullptr, tab_flags(3))) {
-            state.active_tab = 3;
+        if (ImGui::BeginTabItem(tr("Inspect", "体检"), nullptr, tab_flags(TabInspect))) {
+            state.active_tab = TabInspect;
             draw_inspect_tab(state);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem(tr("Files", "源码"), nullptr, tab_flags(4))) {
-            state.active_tab = 4;
+        if (ImGui::BeginTabItem(tr("Files", "源码"), nullptr, tab_flags(TabFiles))) {
+            state.active_tab = TabFiles;
             draw_files_tab(state);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem(tr("Locales", "本地化"), nullptr, tab_flags(12))) {
-            state.active_tab = 12;
+        if (ImGui::BeginTabItem(tr("Locales", "本地化"), nullptr, tab_flags(TabLocales))) {
+            state.active_tab = TabLocales;
             state.open_locale = false;
             if (state.selected < 0) {
                 ImGui::TextWrapped("%s", tr("Select a mod first.", "请先选择一个模组。"));
@@ -3326,6 +3921,7 @@ void draw_ui(AppState& state) {
                 const bool dirty = state.file_modified && state.selected_file.rfind("locales/", 0) == 0;
                 if (state.locale.draw(state.bridge, state.mods[state.selected], dirty, tr)) {
                     reset_diagnostics(state);
+                    reset_release(state);
                     scan_mod_files(state, true);
                     state.check_ran = state.audit_ran = state.inspect_ran = state.pack_ran = false;
                     state.status = tr("Languages updated", "语言文件已更新");
@@ -3337,34 +3933,39 @@ void draw_ui(AppState& state) {
             }
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem(tr("Builder", "构建"), nullptr, tab_flags(5))) {
-            state.active_tab = 5;
+        if (ImGui::BeginTabItem(tr("Builder", "构建"), nullptr, tab_flags(TabBuilder))) {
+            state.active_tab = TabBuilder;
             draw_creation_pages(state);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem(tr("Pack", "打包"), nullptr, tab_flags(6))) {
-            state.active_tab = 6;
+        if (ImGui::BeginTabItem(tr("Pack", "打包"), nullptr, tab_flags(TabPack))) {
+            state.active_tab = TabPack;
             draw_pack_tab(state);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem(tr("API Catalog", "API 目录"), nullptr, tab_flags(7))) {
-            state.active_tab = 7;
+        if (ImGui::BeginTabItem(tr("API Catalog", "API 目录"), nullptr, tab_flags(TabApiCatalog))) {
+            state.active_tab = TabApiCatalog;
             draw_catalog_items(state);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem(tr("Ports", "移植工具"), nullptr, tab_flags(8))) {
-            state.active_tab = 8;
+        if (ImGui::BeginTabItem(tr("Ports", "移植工具"), nullptr, tab_flags(TabPorts))) {
+            state.active_tab = TabPorts;
             draw_ports_tab(state);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem(tr("Run", "运行"), nullptr, tab_flags(9))) {
-            state.active_tab = 9;
+        if (ImGui::BeginTabItem(tr("Run", "运行"), nullptr, tab_flags(TabRun))) {
+            state.active_tab = TabRun;
             draw_run_tab(state);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem(tr("Diagnostics", "诊断"), nullptr, tab_flags(10))) {
-            state.active_tab = 10;
+        if (ImGui::BeginTabItem(tr("Diagnostics", "诊断"), nullptr, tab_flags(TabDiagnostics))) {
+            state.active_tab = TabDiagnostics;
             draw_diagnostics_tab(state);
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem(tr("Release", "发布"), nullptr, tab_flags(TabRelease))) {
+            state.active_tab = TabRelease;
+            draw_release_tab(state);
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();
@@ -3408,9 +4009,10 @@ void print_usage() {
         "  --cjk-font PATH      TTF/OTF font for CJK glyphs (default: auto-detect Noto CJK / MS YaHei)\n"
         "  --no-cjk-font        keep the default ASCII font (English UI labels)\n"
         "  --select MOD|N       start with the given mod (directory name or 0-based index)\n"
-        "  --tab NAME|N         start on a detail tab: manifest check audit inspect files builder pack catalog ports run diagnostics load-plan locales (or 0..12)\n"
-        "  --self-test          headless check of catalog + checks + audit + diagnostics (explain/locale/deps) + pack/install/launch/builder (no window; for CI)\n"
-        "  --self-test-authoring  read-only template and dependency checks\n"
+        "  --tab NAME|N         start on a detail tab; N is the visual position 0..13 (0 manifest, 1 check, 2 load-plan, 3 audit, 4 inspect, 5 files, 6 locales, 7 builder, 8 pack, 9 catalog, 10 ports, 11 run, 12 diagnostics, 13 release)\n"
+        "                       NAME: manifest check load-plan audit inspect files locales builder pack catalog ports run diagnostics release\n"
+        "  --self-test          headless check of catalog + checks + audit + diagnostics (explain/locale/deps) + release review + pack/install/launch/builder (no window; for CI)\n"
+        "  --self-test-authoring  read-only template and dependency checks; prints `authoring self-test OK: mods=... ready=... templates=... available=... edges=... problems=...`\n"
         "  --load-plan          check all scanned mods (alias: --deps-report)\n"
         "  --check-report       open Check and validate the selected mod\n"
         "  --templates          open the template gallery\n"
@@ -3478,16 +4080,16 @@ int main(int argc, char** argv) {
             test_authoring = true;
         } else if (arg == "--deps-report" || arg == "--load-plan") {
             state.open_deps = true;
-            state.pending_tab = 11;
+            state.pending_tab = TabLoadPlan;
         } else if (arg == "--check-report") {
             state.open_check = true;
-            state.pending_tab = 1;
+            state.pending_tab = TabCheck;
         } else if (arg == "--templates") {
-            state.pending_tab = 5;
+            state.pending_tab = TabBuilder;
             state.open_builder = "templates";
         } else if (arg == "--batch") {
             if (!next(state.create.spec)) return 2;
-            state.pending_tab = 5;
+            state.pending_tab = TabBuilder;
             state.open_builder = "batch";
         } else if (arg == "--self-test-locale") {
             test_locale = true;
@@ -3495,7 +4097,7 @@ int main(int argc, char** argv) {
             test_install = true;
         } else if (arg == "--locale-report") {
             state.open_locale = true;
-            state.pending_tab = 12;
+            state.pending_tab = TabLocales;
         } else if (arg == "--relink") {
             if (!next(state.bridge.relink)) return 2;
         } else if (arg == "--ports") {
@@ -3532,26 +4134,29 @@ int main(int argc, char** argv) {
             if (!next(value)) return 2;
             const std::string key = lower(value);
             int index = -1;
-            if (key == "manifest" || key == "清单") index = 0;
-            else if (key == "check" || key == "检查") index = 1;
-            else if (key == "audit" || key == "审计") index = 2;
-            else if (key == "inspect" || key == "体检") index = 3;
-            else if (key == "files" || key == "源码") index = 4;
-            else if (key == "builder" || key == "build" || key == "构建") index = 5;
-            else if (key == "pack" || key == "打包") index = 6;
-            else if (key == "catalog" || key == "api" || key == "api-catalog" || key == "api 目录" || key == "api目录") index = 7;
-            else if (key == "ports" || key == "移植工具") index = 8;
-            else if (key == "run" || key == "运行") index = 9;
-            else if (key == "diagnostics" || key == "diag" || key == "诊断") index = 10;
-            else if (key == "load-plan" || key == "dependencies" || key == "加载计划") index = 11;
-            else if (key == "locales" || key == "locale" || key == "本地化") index = 12;
+            if (key == "manifest" || key == "清单") index = TabManifest;
+            else if (key == "check" || key == "检查") index = TabCheck;
+            else if (key == "load-plan" || key == "loadplan" || key == "dependencies" || key == "加载计划") index = TabLoadPlan;
+            else if (key == "audit" || key == "审计") index = TabAudit;
+            else if (key == "inspect" || key == "体检") index = TabInspect;
+            else if (key == "files" || key == "源码") index = TabFiles;
+            else if (key == "locales" || key == "locale" || key == "本地化") index = TabLocales;
+            else if (key == "builder" || key == "build" || key == "构建") index = TabBuilder;
+            else if (key == "pack" || key == "打包") index = TabPack;
+            else if (key == "catalog" || key == "api" || key == "api-catalog" || key == "api 目录" || key == "api目录") index = TabApiCatalog;
+            else if (key == "ports" || key == "移植工具") index = TabPorts;
+            else if (key == "run" || key == "运行") index = TabRun;
+            else if (key == "diagnostics" || key == "diag" || key == "诊断") index = TabDiagnostics;
+            else if (key == "release" || key == "发布") index = TabRelease;
             else if (!key.empty() && std::all_of(key.begin(), key.end(), [](unsigned char c) { return std::isdigit(c); })) {
                 const int parsed = std::atoi(key.c_str());
-                if (parsed >= 0 && parsed <= 12) index = parsed;
+                // Numeric indices are visual positions (0..13), identical to the
+                // TabId values and the rendered tab order.
+                if (parsed >= 0 && parsed < kTabCount) index = parsed;
             }
             if (index < 0) {
                 std::fprintf(stderr,
-                             "rmworkbench: --tab expects 0..12 or manifest/check/audit/inspect/files/builder/pack/catalog/ports/run/diagnostics/load-plan/locales\n");
+                             "rmworkbench: --tab expects 0..13 (visual order) or manifest/check/load-plan/audit/inspect/files/locales/builder/pack/catalog/ports/run/diagnostics/release\n");
                 return 2;
             }
             state.active_tab = index;
@@ -3572,7 +4177,15 @@ int main(int argc, char** argv) {
     auto_detect_launch_paths(state);
     if (test_authoring) {
         scan_mods(state);
-        return state.create.self_test(state.bridge) && state.deps.self_test(state.bridge, state.mods) ? 0 : 1;
+        // Run both checks so a failure in either reports its own details; print a
+        // single combined summary on success (templates used to be silent here).
+        const bool templates_ok = state.create.self_test(state.bridge);
+        const bool deps_ok = state.deps.self_test(state.bridge, state.mods);
+        if (!templates_ok || !deps_ok) return 1;
+        std::printf("authoring self-test OK: mods=%zu ready=%zu templates=%zu available=%zu edges=%zu problems=%zu\n",
+                    state.deps.mod_count(), state.deps.ready_count(), state.create.template_count(),
+                    state.create.available_template_count(), state.deps.edge_count(), state.deps.problem_count());
+        return 0;
     }
     if (test_locale) {
         scan_mods(state);

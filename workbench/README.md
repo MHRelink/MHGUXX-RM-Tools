@@ -5,10 +5,10 @@
 ## 创作流程 · Authoring
 
 1. 指定可信的 Relink 源码目录和自己的工作区，点击「重新加载」。在「构建」里选择「模板」「单条内容」或「JSON 批量构建」。输出目录默认是当前目录下的 `rmtool-out`。生成后切到输出目录再重新加载。
-2. 「加载计划」用 `rmtool load-plan` 检查整个工作区的模组，按编号显示预计顺序。「诊断」中的 `rmtool deps` 从选中的单个模组出发，检查它及同级目录中的依赖。切换到「检查」查看单个模组的 SDK 诊断和修复建议。预检只读磁盘上的文件，编辑后先保存。
+2. 「加载计划」用 `rmtool load-plan` 检查整个工作区的模组，按编号显示预计顺序。「诊断」中的 `rmtool deps` 从选中的单个模组出发，检查它及同级目录中的依赖。切换到「检查」查看单个模组的 SDK 诊断和修复建议。「发布」用 `rmtool release <mod> --report-only --json` 汇总就绪状态、审计命中、本地化/依赖问题与手动核对清单（只读，不生成归档）。预检只读磁盘上的文件，编辑后先保存。
 3. 「本地化」可预览将补齐或替换的键。用「运行」页安装前请检查来源和目录，并仅加载可信模组。
 
-Select a trusted Relink checkout. Open Builder to choose a template, a single entry or a JSON batch. Reload the output folder to see new mods. Load plan (`rmtool load-plan`) checks the scanned workspace. Diagnostics (`rmtool deps`) traces the selected mod and its sibling dependencies. Check shows per-mod SDK diagnostics and matching fixes. Review the Locales preview before writing.
+Select a trusted Relink checkout. Open Builder to choose a template, a single entry or a JSON batch. Reload the output folder to see new mods. Load plan (`rmtool load-plan`) checks the scanned workspace. Diagnostics (`rmtool deps`) traces the selected mod and its sibling dependencies. Check shows per-mod SDK diagnostics and matching fixes. Release (`rmtool release --report-only`) summarizes readiness, audit hits, locale/deps status and the manual in-game checklist without writing files. Review the Locales preview before writing.
 
 | 启动参数 / Flag | 用途 / Action |
 | --- | --- |
@@ -16,11 +16,14 @@ Select a trusted Relink checkout. Open Builder to choose a template, a single en
 | `--batch examples/workshop-kit.json` | 预览清单 / Preview the specification without building |
 | `--load-plan` / `--deps-report` | 检查工作区依赖 / Check workspace dependencies |
 | `--check-report` | 检查选中模组 / Validate the selected mod |
-| `--self-test-authoring` | 只读测试模板和依赖 / Headless template and dependency checks |
+| `--tab release --select hello-f1` | 打开发布页并只读评审选中模组 / Open Release and review the selected mod (read-only) |
+| `--self-test-authoring` | 只读测试模板和依赖；成功时输出 `authoring self-test OK: mods=... ready=... templates=... available=... edges=... problems=...` / Headless template and dependency checks |
 
 详见[创作指南 / Authoring guide](../docs/AUTHORING.md)。
 
 ## 功能
+
+共 **14 个标签页**（标签栏视觉顺序，也是 `--tab N` 的数字 0..13）：清单、检查、加载计划、审计、体检、源码、本地化、构建、打包、API 目录、移植工具、运行、诊断、发布。
 
 - **项目/Mod 列表**：扫描 Workspace 下的 `mod.ini`（单个 mod 目录、`runtime_mods/` 或 Relink `examples/` 均可），显示 `id [kind] - name`。
 - **Manifest 标签页**：查看/编辑 `mod.ini`，`Save mod.ini` 写回文件（纯文本编辑；保存后建议重新 Check）。
@@ -32,6 +35,13 @@ Select a trusted Relink checkout. Open Builder to choose a template, a single en
   - **Explain check**：`rmtool explain --check <mod> --json`（退出码 1 仍返回有效 JSON）；逐条显示 error/warning 消息、主题 `[id] title`、`cause` / `fix` / `see`；若某主题缺 `cause`/`fix`，回退调用 `rmtool explain <id> --json` 补齐（本会话缓存），仍缺则只显示标题；无匹配主题显示 `(no topic match)`；同时显示 `returncode` 与 0 错误/警告状态。
   - **Locale report** 使用 `rmtool locale report <mod> --json`。显示参考语言、缺失或多余的键、空值、重复、解析错误与警告。点击 **Fill dry-run** 预览从 `en.ini` 补齐到现有语言的键。确认 **Fill missing keys (write)** 的写入弹窗后，工作台会再次比对预览。计划发生变化、源码页有未保存的语言文件或没有新增键时均不会写入。成功后自动刷新报告。
   - **Deps**：`rmtool deps <mod> --json`（依赖/版本范围/冲突/load_order 分析；退出码 1 仍为有效 JSON）；显示分析的模组及版本、加载顺序、顺序约束（after/before）、依赖边（`OK` / `MISSING` / `UNSAT`，可选依赖、已装版本、issue）、冲突（`CONFLICT`）、issues（error/warning）、cycles 及 errors/warnings 摘要。若 `rmtool deps` 尚未接入 CLI，面板显示 `deps command unavailable...` 及 `rmtool: error: ...` 摘要，不崩溃。
+- **发布（Release）标签页（M4）**：只读调用 `rmtool release <mod> --report-only --json`（不打包、不写 `dist/` 或任何文件；打包仍在「打包」页/CLI）。与诊断页相同的懒加载模式：切换模组、重新加载工作区、保存 `mod.ini`/源码/语言文件后清空缓存，下次打开此页时自动运行；也可随时点 **Run release review** 重跑。显示：
+  - **总体就绪**：`Release ready` / `Release not ready`、`ok`、`mode=report`、退出码与顶层 errors/warnings 计数；模组身份（`id [kind] - name`、版本、api、game）、风险等级（low/medium/high 着色）及归档状态（report-only 下 `archive` 为 `none`）。
+  - **Check / Audit / Inspect / Locale / Deps 五个分区**（单行标题：分区 | 状态 | 计数）：逐条错误/警告；Audit 显示风险等级、命中总数及按 high→medium→low 的 `[风险] 分类: file:line`（最多 8 行/每类最多 6 处，超出提示 CLI 报告）；Locale 显示是否适用、语言列表、缺失键/空值键（最多 10 项）及错误/警告；Deps 显示加载顺序、issues 对象（`[severity] code: message`）与 errors/warnings。
+  - **顶层 Errors / Warnings**：汇总阻塞原因与非阻塞提示（如 audit medium/high 风险、inspect 错误）。
+  - **Manual in-game checklist**：`[ ]` 手动核对列表（备份存档、安装/启动/冒烟测试、检查 `log.txt`、发布 sha256/公钥等）。
+  - **Copy summary**：把结果复制为英文纯文本摘要（总体、各分区计数、errors/warnings、手动清单）到剪贴板；只读，不写文件。
+  - 若 CLI 尚未接入 `release`（argparse 报 `invalid choice`），面板显示“release 命令不可用（本 CLI 尚未接入 rmtool release）；见日志。”及 CLI 错误摘要，不崩溃；此时 `--self-test` 报 `release=pending`。
 - **源码（Files）标签页**：列出 mod 目录内 `.lua/.ini/.json/.md/.c/.h/.rs/.toml/.txt` 等文件（深度≤2；跳过 target/build/data 等）；**内置轻量编辑器**：文本文件（≤96KB）可直接编辑（`InputTextMultiline`），`Save file` 显式保存、`Reload file` 重读、`[已修改]` 标记；二进制/超限只读预览。可选外部编辑器（`--editor` / `RM_WORKBENCH_EDITOR`，留空则系统默认程序打开）；`Refresh files` / `Open folder`。切换文件时未保存修改会丢弃并记日志。
 - **构建（Builder）标签页（M3）**：选择 `item`/`armor`/`weapon`，填写 Mod ID、原生 ID、名称、描述、输出目录与内容键，以及按类型字段（item: icon/rarity/sell/max carry；armor: part/model/price/defense；weapon: kind/attack/kire/model/price/rarity）；点击 **Generate content mod** 调 `rmtool content new` 生成完整 Lua 内容模组（`mod.ini`、`main.lua`、`lib/`、`README.md`）并自动 `rmod_check`；显示输出，`Open output folder` 打开输出目录。
 - **Pack 标签页**：设置输出 `.rmod` 路径（默认 `rmtool-out/<mod-id>.rmod`）；**Pack** 调 `rmtool pack pack ... -o ... [--ed25519-key KEY]`，**Verify** 调 `pack verify ... [--ed25519-pub PUB]`；可选 **Keygen (ed25519)**（`rmtool pack keygen --out DIR`，自动填入 `ed25519.key`/`ed25519.pub`，并提示备份私钥）；显示输出/退出码。未设私钥时为未签名归档；仅点击 Pack/Keygen 才写文件。**ed25519 keygen/签名依赖上游 `rmod_pack.py` 所需的 Python `cryptography` 包**（`python -m pip install cryptography`；缺失时日志给提示，未签名打包不受影响）。
@@ -51,9 +61,10 @@ Select a trusted Relink checkout. Open Builder to choose a template, a single en
 - **主题**：默认深色；`--theme dark|light` 或顶栏 `主题` 按钮 / `Ctrl+T` 切换深/浅色（浅色截图见 `docs/evidence/2026-12-29-m2-workbench-light.png`）。
 - **日志条**：显示命令结果/错误；`Reload` 重新扫描 Workspace 并刷新 catalog。`--ports` 启动自动加载 registry 也会记日志。
 - **键盘快捷键**：`F5` 重载 Workspace + Catalog；`Ctrl+S` 保存（清单页保存 `mod.ini`，源码页保存当前文件）；`Ctrl+T` 切换深/浅主题；`Ctrl+Enter` Check；`Ctrl+Shift+Enter` Inspect；`Ctrl+Shift+A` Audit（需选中 mod；输入框聚焦时也能触发）。
-- **`--tab NAME|N` / `--select MOD|N`**：启动时直达指定详情页（`manifest`/`check`/`audit`/`inspect`/`files`/`builder`/`pack`/`catalog`/`ports`/`run`/`diagnostics`/`load-plan`/`locales` 或 `0..12`）与模组（目录名或 0 起始序号）；用于截图/回归/演示。诊断页可配合 `--tab diagnostics --select hello-f1` 无交互自动运行并显示三项结果。
-- **`--self-test`**：无窗口自检，顺序为 catalog + inspect + check + audit + api 检索 + **诊断**（`explain --check` 干净路径 + `.work/workbench-selftest/explain-bad` 的非零退出/有效 JSON/主题 `cause`+`fix` 路径；`locale report` 干净路径 + 临时副本的缺键 report/干跑/`--write`/复检，绝不改上游 examples；`deps` 已接入 CLI 时要求干净 `deps=ok`，未接入时打印 `deps=pending` 提示但不失败）+ keygen + **signed pack/verify**（需要 `cryptography`）+ install 到假游戏根 + detached launch/日志捕获 + **Builder 生成 item 模组**；另含纯函数断言：catalog snippet 生成（hooks/events/lua_api/wasm_imports/manifest/exports/content_fields）与 Ports build 表单命令/引号/空字段逻辑。传 `--ports` 时另测 ports list + check + render hunts.tsv + 自定义 ports 命令 `list`。输出形如 `... api_matches=12 explain=ok locale=ok deps=ok ports=6 ports_check=ok ports_render=ok ports_cmd=ok`（未接 deps CLI 时为 `deps=pending`）；临时文件全部在 `.work/workbench-selftest/` 后清理，不写 `/tmp`。
+- **`--tab NAME|N` / `--select MOD|N`**：启动时直达指定详情页与模组（目录名或 0 起始序号）；用于截图/回归/演示。**数字 `N` 为标签栏视觉顺序 0..13**：0 `manifest`（清单）/ 1 `check`（检查）/ 2 `load-plan`（加载计划）/ 3 `audit`（审计）/ 4 `inspect`（体检）/ 5 `files`（源码）/ 6 `locales`（本地化）/ 7 `builder`（构建）/ 8 `pack`（打包）/ 9 `catalog`（API 目录）/ 10 `ports`（移植工具）/ 11 `run`（运行）/ 12 `diagnostics`（诊断）/ 13 `release`（发布）。`--tab NAME` 别名保持兼容：`load-plan`/`loadplan`/`dependencies`、`locales`/`locale`、`builder`/`build`、`catalog`/`api`/`api-catalog`、`diagnostics`/`diag`，以及各页中文名（`清单`/`检查`/`加载计划`/`审计`/`体检`/`源码`/`本地化`/`构建`/`打包`/`API 目录`/`移植工具`/`运行`/`诊断`/`发布`）。旧版数字索引与视觉顺序不一致（Load plan 曾为 11、Locales 曾为 12）已修正；`--tab diagnostics --select hello-f1` 与 `--tab release --select hello-f1` 均无交互自动运行。
+- **`--self-test`**：无窗口自检，顺序为 catalog + inspect + check + audit + api 检索 + **诊断**（`explain --check` 干净路径 + `.work/workbench-selftest/explain-bad` 的非零退出/有效 JSON/主题 `cause`+`fix` 路径；`locale report` 干净路径 + 临时副本的缺键 report/干跑/`--write`/复检，绝不改上游 examples；`deps` 已接入 CLI 时要求干净 `deps=ok`，未接入时打印 `deps=pending` 提示但不失败）+ **发布评审**（在选中的 `hello-f1` 上运行 `rmtool release --report-only --json`，要求 `ok=true`、`check/audit/inspect/locale/deps` 五个分区齐全且退出码 0；若 CLI 尚未接入 `release`，stderr 提示并输出 `release=pending`，不失败；若命令可用但 `ok=false`/缺分区/崩溃则失败）+ keygen + **signed pack/verify**（需要 `cryptography`）+ install 到假游戏根 + detached launch/日志捕获 + **Builder 生成 item 模组**；另含纯函数断言：catalog snippet 生成（hooks/events/lua_api/wasm_imports/manifest/exports/content_fields）与 Ports build 表单命令/引号/空字段逻辑。传 `--ports` 时另测 ports list + check + render hunts.tsv + 自定义 ports 命令 `list`。输出形如 `... api_matches=12 explain=ok locale=ok deps=ok release=ok ports=6 ports_check=ok ports_render=ok ports_cmd=ok`（未接 deps CLI 时为 `deps=pending`；未接 release 时为 `release=pending`）；临时文件全部在 `.work/workbench-selftest/` 后清理，不写 `/tmp`。
 - **`--screenshot PATH`**：保存最后渲染帧 BMP（隐含 `--frames 3`；用于文档/回归截图；不写 `/tmp`）。保存后可用图像工具转 PNG。
+- **`--self-test-authoring`**：只读测试模板画廊（`rmtool templates --json`、`new`/`content batch` 参数构造）与工作区依赖报告（`rmtool load-plan --json`），不生成模组、不写文件。成功时输出单行汇总 `authoring self-test OK: mods=19 ready=19 templates=14 available=14 edges=2 problems=0`（模板检查不再静默；`available` 为当前 Relink 检出中可用的模板数）；任一项失败返回非零并打印对应错误。
 - **`--self-test-install`**：在 `.work/` 独立夹具中验证同目录、双向嵌套、覆盖保护、备份与交换失败回退。无需游戏目录或 Relink 源码。
 
 ### Installation and rollback
@@ -122,15 +133,22 @@ ImGui 1.92.8（核心 + SDL3 + SDLRenderer3 后端 + `imgui_stdlib`）与 nlohma
   --relink /path/to/MHGUXX-Relink \
   --workspace /path/to/MHGUXX-Relink/sdk/runtime-mod/examples \
   --tab diagnostics --select hello-f1
+
+# 直接打开发布页（只读检查 hello-f1；截图/回归）
+./build-workbench/rmworkbench \
+  --relink /path/to/MHGUXX-Relink \
+  --workspace /path/to/MHGUXX-Relink/sdk/runtime-mod/examples \
+  --tab release --select hello-f1
 ```
 
 - `--relink` 也可用 `MHGUXX_RELINK`，`--workspace` 默认当前目录；`--rmtool-root` 默认编译期源码目录，也可用 `RMTOOL_HOME`；`--python` 默认 `python3`（Linux）/`python`（Windows），也可用 `RMTOOL_PYTHON`。`--ports` 也可用 `MHGUXX_MONSTER_PORTS`；启动时若该路径有效会自动执行一次 `ports list`（仅只读）。
-- 截图/回归：`SDL_VIDEODRIVER=offscreen SDL_RENDER_DRIVER=software ./rmworkbench --screenshot shot.bmp --frames 3 --relink ... --workspace ... [--tab diagnostics --select hello-f1]`（Linux；诊断页自动运行，`--frames 3` 取第三帧即可看到结果；建议 `--frames 5` 更稳）。
-- **不会写 `imgui.ini`**（`io.IniFilename = nullptr`）。本地化报告和预览只读，确认后才会修改语言文件。保存、生成、打包、安装、启动和自检等操作会按相应功能写入文件。工作台对 WASM 和 Native 仅做静态读取。
+- 截图/回归：`SDL_VIDEODRIVER=offscreen SDL_RENDER_DRIVER=software ./rmworkbench --screenshot shot.bmp --frames 3 --relink ... --workspace ... [--tab diagnostics|release --select hello-f1]`（Linux；诊断页/发布页自动运行，`--frames 3` 取第三帧即可看到结果；建议 `--frames 5`–`6` 更稳）。`--tab N` 的数字为视觉顺序（0 清单 … 13 发布）。
+- **不会写 `imgui.ini`**（`io.IniFilename = nullptr`）。本地化报告和预览只读，确认后才会修改语言文件；发布页只读（`--report-only`，不写归档或 `release.json`/`RELEASE.md`）。保存、生成、打包、安装、启动和自检等操作会按相应功能写入文件。工作台对 WASM 和 Native 仅做静态读取。
 
 ## 已知限制
 
 - **诊断页**一次只针对当前选中 mod；Explain 仅封装 `rmtool explain --check`（主题浏览/单条查询请用 CLI `rmtool explain --list` / `rmtool explain <text>`）；跨 mod 批量诊断未做。
+- **发布页**只做 `rmtool release <mod> --report-only` 只读评审：不生成 `dist/`、`.rmod` 归档或 `release.json`/`RELEASE.md`（打包请用「打包」页或 `rmtool release` 非 `--report-only` 模式）；`audit` 的 medium/high 风险按契约非阻塞（仍会出现在 `warnings` 与审计分区中）；不替代游戏内手动核对；`Copy summary` 复制的是英文纯文本摘要；若 CLI 未接入 `release`，面板提示命令不可用，自检输出 `release=pending`。
 - **Locale fill** 在诊断页只补齐已有语言文件中的缺失键。新建语言文件、更改参考语言或替换空值请使用「本地化」页。两处写入都需要预览和确认。填入的是参考文本，需要后续翻译。
 - **Deps** 在诊断页只分析选中模组及同级依赖。需要检查整个工作区时，请使用「加载计划」。旧版 CLI 缺少 `deps` 时，诊断页提示命令不可用，自检显示 `deps=pending`。
 - **API Copy snippet** 只复制到剪贴板，不直接插入文件/编辑器；lua_api 分节条目是 `rmtool catalog` 中的名称（通常不带 `rm.` 前缀），因此生成 `-- TODO: rm support for <entry>`，仅当条目本身以 `rm.` 开头时原样复制；manifest 复制 `sample` 样例值而非整行 `key = sample`；hooks/events 生成的是最小模板（含 TODO 占位），运行前需自行补全逻辑。
@@ -139,4 +157,4 @@ ImGui 1.92.8（核心 + SDL3 + SDLRenderer3 后端 + `imgui_stdlib`）与 nlohma
 - 尚未实现：多行撤销/语法高亮（内置编辑器为基础文本编辑）；内容构建器不含风格/控制器/任务/地图/怪物/护石/预设。
 - Relink 启动不做存档/配置修改；若游戏或 exe 缺失只报错不自动下载；日志只在 `.work/workbench-logs/` 下生成。
 - 中文 UI 依赖系统 CJK 字体；无字体时自动回落英文（不会出现缺字方块）。
-- Linux 端已本地构建 + `--self-test`（含 audit/explain/locale/pack/deps）+ 离屏/真实显示 GUI 冒烟 + 中文/英文/深浅主题截图；Windows 端通过 CI（FetchContent SDL3 + MinGW-w64）构建 + `--self-test` 验证，未在真实 Windows 桌面交互测试；Windows 路径引号逻辑在命令拆分器层面做了处理，但未在 Windows 实机验证 `Run build`。
+- Linux 端已本地构建 + `--self-test`（含 audit/explain/locale/pack/deps/release）+ 离屏/真实显示 GUI 冒烟 + 中文/英文/深浅主题截图；Windows 端通过 CI（FetchContent SDL3 + MinGW-w64）构建 + `--self-test` 验证，未在真实 Windows 桌面交互测试；Windows 路径引号逻辑在命令拆分器层面做了处理，但未在 Windows 实机验证 `Run build`。Windows 下 `capture_python` / `launch_detached` 为子进程 stdin 使用独立可继承的 `NUL` 读句柄（`CreateFileW(L"NUL", GENERIC_READ, ...)`，`CreateProcessW` 后立即关闭，避免父进程无控制台或 stdin 无效/不可继承时 `STARTF_USESTDHANDLES` 导致创建失败；无句柄泄漏），该分支仅代码审阅，未在 Windows 实机验证。

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <functional>
 #include <string>
 #include <vector>
@@ -16,6 +17,10 @@ public:
     using Picker = std::function<void()>;
 
     bool self_test(const BridgeOptions& bridge);
+    // Counts from the last successful self_test()/gallery load, used by the
+    // `--self-test-authoring` summary line.
+    std::size_t template_count() const;
+    std::size_t available_template_count() const;
     bool draw_templates(const BridgeOptions& bridge, std::string& dest, Translator tr, const Picker& pick_dest);
     bool draw_batch(const BridgeOptions& bridge, std::string& dest, Translator tr,
                     const Picker& pick_dest, const Picker& pick_spec);

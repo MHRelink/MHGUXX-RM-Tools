@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -15,13 +14,16 @@ from . import __version__
 from . import apiindex
 from . import batch
 from . import catalog as catalog_mod
+from . import ci as ci_mod
 from . import content as content_mod
 from . import load_plan
 from . import deps as deps_mod
 from . import explain as explain_mod
 from . import inspect as inspect_mod
 from . import locale as locale_mod
+from . import ports as ports_mod
 from . import presets as presets_mod
+from . import release as release_mod
 from . import templates
 from .ports import PORTS_SCRIPTS, PortsError, PortsRepo, discover_ports
 from .relink import CORE_TOOLS, RelinkError, RelinkRepo, discover_relink
@@ -278,24 +280,7 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 def _parse_check_json(text: str) -> list[dict[str, object]]:
     """Parse rmod_check.py's human output into per-target errors/warnings."""
-    results: list[dict[str, object]] = []
-    current: dict[str, object] | None = None
-    for raw in text.splitlines():
-        line = raw.rstrip()
-        if not line:
-            continue
-        match = re.match(r"^(.*?):\s+(\d+) error\(s\),\s+(\d+) warning\(s\)$", line)
-        if match and not raw[:1].isspace() and not line.startswith("rmod_check:"):
-            current = {"target": match.group(1), "errors": [], "warnings": []}
-            results.append(current)
-            continue
-        match = re.match(r"^\s+(error|warning):\s*(.*)$", raw)
-        if match and current is not None:
-            bucket = "errors" if match.group(1) == "error" else "warnings"
-            items = current[bucket]
-            assert isinstance(items, list)
-            items.append(match.group(2))
-    return results
+    return release_mod.parse_check_json(text)
 
 
 def cmd_check(args: argparse.Namespace) -> int:
@@ -332,6 +317,20 @@ def cmd_pack(args: argparse.Namespace) -> int:
     if not tool_args:
         tool_args = ["--help"]
     return _run_tool("pack", args, tool_args)
+
+
+# --------------------------------------------------------------------------- release pipeline (M4)
+
+
+def cmd_release(args: argparse.Namespace) -> int:
+    return release_mod.run(args, _relink)
+
+
+# --------------------------------------------------------------------------- author CI workflow (M4)
+
+
+def cmd_ci_init(args: argparse.Namespace) -> int:
+    return ci_mod.run(args)
 
 
 def cmd_api(args: argparse.Namespace) -> int:
@@ -817,6 +816,40 @@ def cmd_ports_run(args: argparse.Namespace) -> int:
     return int(result.returncode)
 
 
+def cmd_ports_doctor(args: argparse.Namespace) -> int:
+    report = ports_mod.doctor(
+        explicit=getattr(args, "ports", None),
+        relink=getattr(args, "relink", None),
+        ndk=getattr(args, "ndk", None),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(ports_mod.format_doctor(report))
+    return ports_mod.doctor_exit_code(report)
+
+
+def cmd_ports_check(args: argparse.Namespace) -> int:
+    if getattr(args, "json", False):
+        report = ports_mod.check_json(
+            list(getattr(args, "args", None) or []),
+            explicit=getattr(args, "ports", None),
+        )
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return int(report["returncode"])
+    return _run_ports_tool("registry", args, ["check", *getattr(args, "args", [])])
+
+
+def cmd_ports_build(args: argparse.Namespace) -> int:
+    tool_args = list(getattr(args, "args", None) or [])
+    if getattr(args, "dry_run", False):
+        explicit = getattr(args, "ports", None)
+        issues = ports_mod.preflight_build(explicit, tool_args)
+        print(ports_mod.format_build_plan(explicit, tool_args, issues))
+        return ports_mod.preflight_exit_code(issues)
+    return _run_ports_tool("build-port", args, tool_args)
+
+
 # --------------------------------------------------------------------------- parser
 
 
@@ -902,6 +935,57 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("pack", help="pack/sign/verify/index/install (rmod_pack.py arguments are passed through)")
     _add_common_relink(p)
     p.set_defaults(func=cmd_pack)
+
+    rel = sub.add_parser(
+        "release",
+        help="M4: validate a mod, pack/sign/verify it and write release.json + RELEASE.md",
+        description=(
+            "Run check, audit, inspect, locale and deps; by default pack + verify "
+            "<out>/<mod-id>-<version>.rmod and write release.json + RELEASE.md. "
+            "With --report-only nothing is written. Exit 0 ok, 1 validation/verification "
+            "failure, 2 fatal."
+        ),
+    )
+    _add_common_relink(rel)
+    rel.add_argument("mod", metavar="MOD_DIR", help="mod directory (or its mod.ini)")
+    rel.add_argument("--out", metavar="DIR", default="dist", help="output directory, cwd-relative (default: dist)")
+    rel.add_argument("--key", metavar="PRIVATE.pem", help="Ed25519 private key PEM for signing (rmod_pack.py keygen)")
+    rel.add_argument("--pub", metavar="PUBLIC.pem", help="Ed25519 public key PEM to verify the signature (requires --key)")
+    rel.add_argument("--report-only", action="store_true", help="run validations and print the checklist; write nothing")
+    rel.add_argument("--force", action="store_true", help="overwrite existing archive/release.json/RELEASE.md in --out")
+    rel.add_argument("--siblings", metavar="DIR", help="sibling mods root for dependency analysis (default: parent of MOD_DIR)")
+    rel.add_argument("--json", action="store_true", help="machine-readable report")
+    rel.set_defaults(func=cmd_release)
+
+    ci_p = sub.add_parser(
+        "ci",
+        help="M4: author CI for a mod repository (GitHub Actions workflow)",
+        description="Generate a GitHub Actions workflow (check/audit/pack/verify on Linux + Windows) for an author mod repository.",
+    )
+    csub = ci_p.add_subparsers(dest="ci_command", required=True, metavar="ACTION")
+    p = csub.add_parser(
+        "init",
+        help="write .github/workflows/rm-mod.yml (or print it with --dry-run)",
+        description=(
+            "Generate a GitHub Actions workflow that clones the public MHGUXX-Relink SDK and runs "
+            "rmod_check, rmod_audit, rmod_pack pack/verify on ubuntu-latest + windows-latest, then "
+            "uploads dist/*.rmod. No dependency on the private RM-Tools repository; signing is a "
+            "commented optional step."
+        ),
+    )
+    p.add_argument("mod", nargs="?", default=".", metavar="MOD_DIR", help="mod directory (or its mod.ini; default: current directory)")
+    p.add_argument(
+        "--out",
+        metavar="PATH",
+        default=None,
+        help="workflow path (default: <repo root>/.github/workflows/rm-mod.yml; relative paths resolve against the repo root, or MOD_DIR outside git)",
+    )
+    p.add_argument("--relink-ref", metavar="REF", default="master", help="MHGUXX-Relink git ref to clone: branch, tag or commit (default: master)")
+    p.add_argument("--mod-path", metavar="REL", default=None, help="mod path relative to the repository root (override; required outside git)")
+    p.add_argument("--force", action="store_true", help="overwrite an existing workflow file")
+    p.add_argument("--dry-run", action="store_true", help="print the workflow YAML without writing anything")
+    p.add_argument("--json", action="store_true", help="machine-readable report")
+    p.set_defaults(func=cmd_ci_init)
 
     p = sub.add_parser("api", help="search RM API docs / SDK / examples (read-only)")
     _add_common_relink(p)
@@ -1021,36 +1105,57 @@ def build_parser() -> argparse.ArgumentParser:
 
     ports = sub.add_parser("ports", help="reuse existing MHGUXX-Monster-Ports tools (registry/builders)")
     _add_common_ports(ports)
+    _add_common_relink(ports)
     ports.set_defaults(func=cmd_ports_info)
     psub = ports.add_subparsers(dest="ports_command", metavar="ACTION")
 
+    p = psub.add_parser("doctor", help="check Monster-Ports checkout, optional toolchains and Relink header")
+    _add_common_ports(p)
+    _add_common_relink(p)
+    p.add_argument("--ndk", metavar="PATH", default=argparse.SUPPRESS, help="Android NDK root (or ANDROID_NDK*/NDK_*)")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=cmd_ports_doctor)
+
     p = psub.add_parser("info", help="show Monster-Ports checkout and available tools")
+    _add_common_ports(p)
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=cmd_ports_info)
 
     p = psub.add_parser("list", help="registry.py list (--json wraps as structured modules)")
+    _add_common_ports(p)
     p.add_argument("--json", action="store_true", help="machine-readable modules list")
     p.set_defaults(func=cmd_ports_list)
 
-    p = psub.add_parser("check", help="registry.py check [--mods DIR] [--base REF]")
-    p.set_defaults(func=cmd_ports_registry("check"))
+    p = psub.add_parser("check", help="registry.py check [--mods DIR] [--base REF] (--json wraps the result)")
+    _add_common_ports(p)
+    _add_common_relink(p)
+    p.add_argument("--json", action="store_true", help="capture registry.py check stdout/stderr as JSON")
+    p.set_defaults(func=cmd_ports_check)
 
     p = psub.add_parser("render", help="registry.py render --out FILE")
+    _add_common_ports(p)
     p.set_defaults(func=cmd_ports_registry("render"))
 
     p = psub.add_parser("reserve", help="registry.py reserve ...")
+    _add_common_ports(p)
     p.set_defaults(func=cmd_ports_registry("reserve"))
 
-    p = psub.add_parser("build", help="build a monster port RM mod (build_port.py ...)")
-    p.set_defaults(func=cmd_ports_tool("build-port"))
+    p = psub.add_parser("build", help="build a monster port RM mod (build_port.py ...; --dry-run validates only)")
+    _add_common_ports(p)
+    p.add_argument("--dry-run", action="store_true", help="validate arguments and print the build command without running build_port.py")
+    p.set_defaults(func=cmd_ports_build)
 
     p = psub.add_parser("menu", help="build the Pub menu RM mod (build_menu.py ...)")
+    _add_common_ports(p)
     p.set_defaults(func=cmd_ports_tool("build-menu"))
 
     p = psub.add_parser("map-port", help="convert a Hub quest to another map (map_port.py ...)")
+    _add_common_ports(p)
     p.set_defaults(func=cmd_ports_tool("map-port"))
 
     p = psub.add_parser("run", help="run any Monster-Ports tool (registry/build_menu/build_port/map_port/...)")
+    _add_common_ports(p)
+    _add_common_relink(p)
     p.add_argument("tool", metavar="TOOL", help="tool name: " + ", ".join(PORTS_SCRIPTS))
     p.set_defaults(func=cmd_ports_run)
 

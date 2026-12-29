@@ -15,6 +15,7 @@ from .content import ContentError, Declaration
 from .relink import RelinkError, RelinkRepo
 
 _METADATA = {"mod_id", "mod_name", "author", "mod_description"}
+_MOD_TEXT_METADATA = ("mod_name", "author", "mod_description")
 _COMMON = {"type", "id", "name", "description", "name_locales", "description_locales", "content_key"}
 # The JSON field names follow the CLI. Reuse its scalar broadcast and per-level validation.
 _LEVEL_FIELDS = {
@@ -60,6 +61,8 @@ def _validate_fields(obj: dict[str, Any], allowed: set[str], required: set[str])
             if not isinstance(value, str) or "\x00" in value:
                 raise ContentError(f"{key} must be a string without NUL")
             value.encode("utf-8")  # JSON escape sequences can produce isolated surrogate code points.
+            if key in _MOD_TEXT_METADATA:
+                content.validate_mod_metadata(key, value)
         elif key in {"name_locales", "description_locales"}:
             if not isinstance(value, dict):
                 raise ContentError(f"{key} must be an object mapping language codes to strings")
@@ -91,7 +94,8 @@ def _entry(mod_id: str, raw: Any) -> Declaration:
         if field in row:
             row[argument] = row.pop(field)
     suffix = f"/{row.get('part', 0)}" if kind == "armor" else ""
-    row.setdefault("content_key", f"{mod_id.lower()}:{kind}/{native_id}{suffix}")
+    if "content_key" not in row:
+        row["content_key"] = content.default_content_key(mod_id, f"{kind}/{native_id}{suffix}")
     return content.declaration(mod_id, ctype=kind, native_id=native_id, **row)
 
 
@@ -141,6 +145,10 @@ def _build(repo: RelinkRepo, spec: Path, root: Path) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix=".rmtool-content-", dir=str(parent)) as tmp:
         staged = content.write_mod(repo, Path(tmp), entries=entries, command="batch", **metadata)
         check = repo.run_tool("check", [str(staged)], capture=True)
+        # rmod_check prints the staged path; after publishing it no longer
+        # exists, so report diagnostics against the final output root instead.
+        check_stdout = _rewrite_staging_paths(check.stdout, tmp, root)
+        check_stderr = _rewrite_staging_paths(check.stderr, tmp, root)
         if check.returncode == 0:
             root.mkdir(parents=True, exist_ok=True)
             if os.path.lexists(out):
@@ -154,8 +162,31 @@ def _build(repo: RelinkRepo, spec: Path, root: Path) -> dict[str, Any]:
             {"type": e.ctype, "id": e.native_id, "content_key": e.key, **({"part": e.part} if e.part is not None else {})}
             for e in entries
         ],
-        "check": {"returncode": check.returncode, "stdout": check.stdout, "stderr": check.stderr},
+        "check": {"returncode": check.returncode, "stdout": check_stdout, "stderr": check_stderr},
     }
+
+
+def _rewrite_staging_paths(text: str | None, staging_root: str, root: Path) -> str | None:
+    """Replace the temporary staging directory in SDK output with *root*.
+
+    ``staged`` is always ``<staging_root>/<mod_id>``, so replacing the staging
+    root prefix turns both the target path and any nested file paths into the
+    final ``<root>/<mod_id>`` paths.  The resolved staging path is also
+    handled in case the checker normalizes symlinks; normal output is
+    returned unchanged.
+    """
+    if text is None or not staging_root:
+        return text
+    replacements = [(staging_root, str(root))]
+    try:
+        resolved = str(Path(staging_root).resolve())
+    except OSError:
+        resolved = staging_root
+    if resolved != staging_root:
+        replacements.append((resolved, str(root)))
+    for old, new in replacements:
+        text = text.replace(old, new)
+    return text
 
 
 def run(args: argparse.Namespace, relink: Callable[[argparse.Namespace], RelinkRepo]) -> int:

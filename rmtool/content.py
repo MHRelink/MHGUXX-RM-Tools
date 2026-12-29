@@ -106,6 +106,37 @@ def validate_mod_id(mod_id: str) -> None:
         raise ContentError("unsafe mod id for a cross-platform directory: " + mod_id)
 
 
+def validate_mod_metadata(field: str, value: object) -> str:
+    """Validate a ``mod.ini`` metadata value and return its single-line form.
+
+    ``field`` is the batch/CLI metadata name (``mod_name``, ``author`` or
+    ``mod_description``).  Upstream ``rmod_check``/the runtime parse each
+    ``mod.ini`` line as ``key = value`` and treat whitespace followed by ``#``
+    or ``;`` as an inline comment; a value containing that sequence (or a
+    control character/newline) would be silently truncated or rejected there.
+    Such values are rejected here before anything is written.  Valid values
+    keep the previous whitespace collapsing (runs become one space).
+    """
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ContentError(f"metadata {field} must be a string: {value!r}")
+    for ch in value:
+        code = ord(ch)
+        if code < 32 or 0x7F <= code <= 0x9F:
+            raise ContentError(
+                f"metadata {field} must be a single line without control characters or newlines "
+                f"(found U+{code:04X}) because mod.ini/rmod_check store metadata on one line: {value!r}"
+            )
+    text = " ".join(value.split())
+    if " #" in text or " ;" in text:
+        raise ContentError(
+            f"metadata {field} must not contain inline comment sequences ' #' or ' ;': "
+            f"mod.ini parsing would silently truncate the value at the comment: {value!r}"
+        )
+    return text
+
+
 @dataclass(frozen=True)
 class Declaration:
     ctype: str
@@ -358,9 +389,29 @@ def _weapon_levels(
 
 
 def _content_key(mod_id: str, ctype: str, value: str | None) -> str:
-    key = value.strip() if value is not None else f"{mod_id.lower()}:{ctype}"
+    if value is None:
+        return default_content_key(mod_id, ctype)
+    key = value.strip()
     if len(key) > 96 or not _KEY_RE.fullmatch(key):
         raise ContentError("--content-key must be non-empty and use lowercase namespace:path (up to 96 bytes, see lib/registry.lua)")
+    return key
+
+
+def default_content_key(mod_id: str, suffix: str) -> str:
+    """Return the default ``<mod-id-lower>:<suffix>`` content key.
+
+    Mod ids may start with ``.`` or ``-`` (valid portable folder names) but
+    content-key namespaces must start with ``[a-z0-9_]``.  In that edge case,
+    tell the caller to pass an explicit key instead of surfacing the generic
+    format error.
+    """
+    key = f"{mod_id.lower()}:{suffix}"
+    if len(key) > 96 or not _KEY_RE.fullmatch(key):
+        raise ContentError(
+            f"default content key {key!r} is invalid for mod id {mod_id!r}: content keys must start "
+            "with a lowercase letter, digit or '_' before ':'; pass --content-key explicitly "
+            "(or a content_key field in batch JSON) or choose a mod id starting with a letter, digit or '_'"
+        )
     return key
 
 
@@ -680,6 +731,9 @@ def write_mod(
 ) -> Path:
     """Write a new mod from validated declarations. The caller runs the SDK check."""
     validate_mod_id(mod_id)
+    mod_display = validate_mod_metadata("mod_name", mod_name) or mod_id
+    author_text = validate_mod_metadata("author", author)
+    description_text = validate_mod_metadata("mod_description", mod_description)
     lib_src = repo.sdk_dir / "lib"
     missing = [name for name in _REQUIRED_LIBS if not (lib_src / name).is_file()]
     if missing:
@@ -693,12 +747,11 @@ def write_mod(
     for lib in _REQUIRED_LIBS:
         shutil.copyfile(lib_src / lib, out / "lib" / lib)
 
-    mod_display = " ".join((mod_name or mod_id).split())
     ini = ["[mod]", f"id = {mod_id}", f"name = {mod_display}", "version = 1.0.0"]
-    if author:
-        ini.append("author = " + " ".join(author.split()))
-    if mod_description:
-        ini.append("description = " + " ".join(mod_description.split()))
+    if author_text:
+        ini.append("author = " + author_text)
+    if description_text:
+        ini.append("description = " + description_text)
     ini += ["kind = lua", "api = 1", "game = 1.4.0", "lua = main.lua"]
     (out / "mod.ini").write_bytes(("\n".join(ini) + "\n").encode("utf-8"))
 

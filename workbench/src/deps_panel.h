@@ -14,6 +14,12 @@ public:
     using Translator = const char* (*)(const char*, const char*);
     bool report(const BridgeOptions& bridge, const std::vector<std::string>& mods);
     bool self_test(const BridgeOptions& bridge, const std::vector<std::string>& mods);
+    // Counts from the last successful report()/self_test(), used by the
+    // `--self-test-authoring` summary line.
+    std::size_t mod_count() const;
+    std::size_t ready_count() const;
+    std::size_t edge_count() const;
+    std::size_t problem_count() const;
     void draw(const BridgeOptions& bridge, const std::vector<std::string>& mods, Translator tr);
     std::string log;
 
