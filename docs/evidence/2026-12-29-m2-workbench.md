@@ -102,3 +102,9 @@
   - 带 ports：`… pack=signed install=ok launch=ok api_matches=12 ports=6 ports_check=ok ports_render=ok`；
   - 中文 UI 截图更新为 9 标签（清单/检查/审计/体检/源码/打包/API 目录/移植工具/运行）：`docs/evidence/2026-12-29-m2-workbench-zh.png`。
 - 未实现：内置代码编辑器（只读预览+外部编辑器）、API 一键插入片段、Ports 构建/菜单/换图按钮（仍 CLI）、实时日志 tail/错误高亮、快捷键/主题细节。
+
+## 跨平台 CI（M2 后续 4 提交 `8c36c8f`）
+
+- 首次 CI 暴露：`rmod_pack keygen`/ed25519 签名依赖 Python `cryptography`（本机已装，CI runner 未装 → keygen failed）；已在 `workbench.yml` 增加 `python -m pip install cryptography`，并在 Workbench 日志中对缺失情况追加 `[hint] ... pip install cryptography`。
+- 临时个人镜像 `MEKCCK/rm-tools-ci`：`RM Workbench build` run **`52537554686`**：**ubuntu-latest + windows-latest 均 success**（构建 + `--self-test`：keygen + signed pack/verify `pack=signed`、install、detached launch、api）；`RM tools tests` run **`52537554808`**：6/6 jobs success（31 tests）。临时仓库已删除。
+- 本地 Linux：`--self-test`（`pack=signed install=ok launch=ok api_matches=12`；带 `--ports` 时 `ports=6 ports_check=ok ports_render=ok`）通过；中文 UI 9 标签截图已更新；`.work/` 清理；`/tmp` 无我方文件。
