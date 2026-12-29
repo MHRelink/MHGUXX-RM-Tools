@@ -136,3 +136,8 @@
   - 离屏截图：深色 `2026-12-29-m2-workbench-zh.png`、浅色 `2026-12-29-m2-workbench-light.png` 均正常；
   - 未在真实桌面交互测试内置编辑器保存/主题按钮（编译+离屏渲染+自检覆盖其余链路）。
 - 未实现：API 一键插入片段、Ports 图形化表单、语法高亮/撤销、M3 内容/参数构建器。
+
+## 跨平台 CI（M2 后续 6 提交 `38fabb8`）
+
+- 临时个人镜像 `MEKCCK/rm-tools-ci`：`RM Workbench build` run **`52540222112`**：**ubuntu-latest + windows-latest 均 success**（构建 + `--self-test`）；`RM tools tests` run **`52540222274`**：6/6 jobs success（31 tests）。临时仓库已删除。
+- 本地 Linux：`--self-test` 通过；深/浅主题离屏截图通过；`.work/` 清理；`/tmp` 无我方文件。
