@@ -24,6 +24,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install Python cryptography (ed25519 keygen/sign self-test)
+        run: python -m pip install --disable-pip-version-check cryptography
       - name: Install SDL3 build dependencies (Linux)
         if: runner.os == 'Linux'
         run: |

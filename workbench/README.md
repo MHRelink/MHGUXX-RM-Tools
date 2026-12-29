@@ -10,7 +10,7 @@
 - **Audit 标签页**：运行 `rmtool audit --json`，显示风险等级（high/medium/low）、errors/warnings、按严重度/类别分组的命中位置（`file:line`）与文件列表；只读、不阻止加载。
 - **Inspect 标签页**：运行 `rmtool inspect --json`，显示 Lua 入口、WASM imports/exports（含未知导入）、Native 格式/符号检查、AOT 提示与错误/警告。
 - **源码（Files）标签页**：列出 mod 目录内 `.lua/.ini/.json/.md/.c/.h/.rs/.toml/.txt` 等文件（深度≤2；跳过 target/build/data 等），只读预览（≤96KB）；可选外部编辑器（`--editor` / `RM_WORKBENCH_EDITOR`，留空则用系统默认程序打开）；`Refresh files` / `Open folder`。
-- **Pack 标签页**：设置输出 `.rmod` 路径（默认 `rmtool-out/<mod-id>.rmod`）；**Pack** 调 `rmtool pack pack ... -o ... [--ed25519-key KEY]`，**Verify** 调 `pack verify ... [--ed25519-pub PUB]`；可选 **Keygen (ed25519)**（`rmtool pack keygen --out DIR`，自动填入 `ed25519.key`/`ed25519.pub`，并提示备份私钥）；显示输出/退出码。未设私钥时为未签名归档；仅点击 Pack/Keygen 才写文件。
+- **Pack 标签页**：设置输出 `.rmod` 路径（默认 `rmtool-out/<mod-id>.rmod`）；**Pack** 调 `rmtool pack pack ... -o ... [--ed25519-key KEY]`，**Verify** 调 `pack verify ... [--ed25519-pub PUB]`；可选 **Keygen (ed25519)**（`rmtool pack keygen --out DIR`，自动填入 `ed25519.key`/`ed25519.pub`，并提示备份私钥）；显示输出/退出码。未设私钥时为未签名归档；仅点击 Pack/Keygen 才写文件。**ed25519 keygen/签名依赖上游 `rmod_pack.py` 所需的 Python `cryptography` 包**（`python -m pip install cryptography`；缺失时日志给提示，未签名打包不受影响）。
 - **API Catalog 标签页**：搜索/过滤 `rmtool catalog`（hooks/events/exports/wasm_imports/lua_api/manifest/content_fields）；选择条目后可 **Copy**（Ctrl+点击也可复制）或 **Search docs**（`rmtool api --json` 在 Relink 文档/SDK/示例中定位说明，显示 `file:line text`）。
 - **Ports 标签页**：填写 `MHGUXX-Monster-Ports` 检出路径并 **Load ports**（`rmtool ports list --json`），以表格只读显示 registry 模块；支持 **Check registry**（`ports check [--mods DIR]`）与 **Render hunts.tsv**（`ports render --out FILE`，可填本地 runtime_mods 与输出路径；输出显示在页内）；构建/菜单/换图仍用 `rmtool ports build/menu/map-port`。
 - **Run 标签页（本地运行回路）**：
@@ -21,7 +21,7 @@
 - **文件夹选择**：Relink / Workspace / Ports / Game root 路径旁 `...` 调 SDL3 原生目录选择；Relink exe 用原生文件选择（取消/不可用不影响已有路径）。
 - **中文 UI**：自动探测系统 CJK 字体（Linux Noto CJK/WQY；Windows 微软雅黑/黑体/宋体/等线；macOS PingFang/STHeiti）并切换中文界面；无 CJK 字体时回落英文UI。可用 `--cjk-font PATH` 指定字体，`--no-cjk-font` 强制英文/默认字体。
 - **日志条**：显示命令结果/错误；`Reload` 重新扫描 Workspace 并刷新 catalog。
-- **`--self-test`**：无窗口自检（catalog + inspect + check + audit + api 检索 + keygen + **signed pack/verify** + install 到假游戏根 + detached launch/日志捕获；传 `--ports` 时另测 ports list + check + render hunts.tsv；临时文件全部在 `.work/workbench-selftest/` 后清理，不写 `/tmp`），供 CI/无桌面环境使用。
+- **`--self-test`**：无窗口自检（catalog + inspect + check + audit + api 检索 + keygen + **signed pack/verify**（需要 `cryptography`）+ install 到假游戏根 + detached launch/日志捕获；传 `--ports` 时另测 ports list + check + render hunts.tsv；临时文件全部在 `.work/workbench-selftest/` 后清理，不写 `/tmp`），供 CI/无桌面环境使用。
 - **`--screenshot PATH`**：保存首个可用帧 BMP（隐含 `--frames 3`；用于文档/回归截图；不写 `/tmp`）。
 
 ## 构建

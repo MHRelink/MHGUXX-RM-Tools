@@ -593,7 +593,11 @@ void run_keygen(AppState& state) {
         append_log(state, "[keygen] " + output + "\n[keygen] private key: " + state.pack_key + " (back it up; do not share)");
     } else {
         state.status = "keygen failed";
-        append_log(state, "[keygen] rc=" + std::to_string(code) + "\n" + clip_output(output, 800));
+        std::string hint;
+        if (output.find("cryptography") != std::string::npos || error.find("cryptography") != std::string::npos) {
+            hint = "\n[hint] ed25519 keygen/sign needs the Python 'cryptography' package: python -m pip install cryptography";
+        }
+        append_log(state, "[keygen] rc=" + std::to_string(code) + "\n" + clip_output(output, 800) + hint);
     }
 }
 
@@ -688,7 +692,11 @@ void run_pack(AppState& state, bool verify_only) {
     state.pack_output = output;
     state.pack_ran = true;
     state.status = code == 0 ? (verify_only ? "verify OK" : "pack OK") : "pack/verify failed";
-    append_log(state, std::string("[pack") + (verify_only ? " verify" : "") + "] rc=" + std::to_string(code) + "\n" + clip_output(output, 800));
+    std::string hint;
+    if (code != 0 && (output.find("cryptography") != std::string::npos || error.find("cryptography") != std::string::npos)) {
+        hint = "\n[hint] ed25519 signing/verify needs the Python 'cryptography' package: python -m pip install cryptography";
+    }
+    append_log(state, std::string("[pack") + (verify_only ? " verify" : "") + "] rc=" + std::to_string(code) + "\n" + clip_output(output, 800) + hint);
 }
 
 void save_manifest(AppState& state) {
