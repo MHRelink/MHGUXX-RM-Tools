@@ -387,7 +387,7 @@ class BatchStyleTests(unittest.TestCase):
         self.assertNotIn("native =", main)
         for forbidden in ("mhgu.item(", "mhgu.equipment(", "mhgu.weapon("):
             self.assertNotIn(forbidden, main)
-        files = sorted(str(path.relative_to(out)) for path in out.rglob("*") if path.is_file())
+        files = sorted(path.relative_to(out).as_posix() for path in out.rglob("*") if path.is_file())
         self.assertEqual(files, ["README.md", "lib/content.lua", "lib/mhgu.lua", "lib/registry.lua", "main.lua", "mod.ini"])
         readme = (out / "README.md").read_text(encoding="utf-8")
         self.assertIn("- style `kit:style/1` (no native ID)", readme)
