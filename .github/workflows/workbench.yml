@@ -29,7 +29,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev libxrender-dev libxinerama-dev \
             libwayland-dev libxkbcommon-dev libdbus-1-dev libudev-dev libasound2-dev libpulse-dev \
             libpipewire-0.3-dev libvulkan-dev
       - name: Clone public MHGUXX-Relink for self-test fixtures
