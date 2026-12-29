@@ -14,7 +14,7 @@
   - `api`：跨 `docs/RUNTIME-MODS-*.md`、`sdk/runtime-mod/` 头文件/Lua 库/示例的只读检索。
   - `ports`：复用 Monster-Ports 现成工具（`info`、`list`、`check`、`render`、`reserve`、`build`、`menu`、`map-port`、`run TOOL`）；运行 cwd 为 Monster-Ports 根；不搬代码、不改 Monster-Ports。
 - **Linux + Windows 跨平台**：`rmtool` 纯 Python 标准库、无 POSIX shell 依赖；路径/编码兼容 Windows（含空格路径、UTF-8 子进程输出）；CI 矩阵 `ubuntu-latest` + `windows-latest`（Python 3.10/3.12/3.13）；`Makefile` 仅作为 Linux/macOS/MSYS2 便利入口，Windows 用 `py -3 -m ...`/`python -m ...`。
-- `make test` / `python -m unittest discover -s tests -v`：假 Relink + 假 Monster-Ports 单元测试（31 tests），不依赖游戏数据/网络；临时目录 `.work/tmp`（或 `RMTOOL_TEST_TMP`），不写系统 `/tmp`。
+- `make test` / `python -m unittest discover -s tests -v`：假 Relink + 假 Monster-Ports 单元测试（33 tests），不依赖游戏数据/网络；临时目录 `.work/tmp`（或 `RMTOOL_TEST_TMP`），不写系统 `/tmp`。
 - 真仓库联调：当前 Relink + Monster-Ports `doctor/info/api/ports list/check/render/new/check/audit/pack/verify` 通过；见 `docs/evidence/2026-12-29-m0.md`。
 
 ## M1 — RM API 目录、模板与诊断增强（首版已完成，2026-12-29）
@@ -27,7 +27,7 @@
 - `rmtool inspect [--json]`：静态体检（不执行 mod）：`mod.ini`/Lua 入口；WASM 二进制 imports/exports 解析、要求导出 `rmod_init`、与 catalog 的 181 个已知导入交叉核对（未知导入 warning）；Native PE/ELF/Mach-O 识别 + 可选 `llvm-nm`/`nm` 检查 `rmod_init`；AOT 文件缺失 warning。
 - `rmtool check --json`：包装 `rmod_check.py` 文本输出为按目标分组的 `results[].errors/warnings` + `stdout/stderr`，保留退出码；有效/无效 mod 均已实测。
 - `rmtool ports list --json`：包装 Monster-Ports `registry.py list` 为结构化 modules（module/state/maintainer/species/quest_id/era/map/rem）。
-- 测试：**31 tests**（含 8 个模板、inspect WASM/Lua/Native、check JSON、ports list JSON）。
+- 测试：**33 tests**（含 8 个模板、inspect WASM/Lua/Native、check JSON、ports list JSON）。
 
 **M1 后续（未完成）**：
 
@@ -69,13 +69,17 @@
   - API 一键插入代码片段；Monster-Ports 图形化构建表单（目前通用命令输入框+check/render）；代码编辑器语法高亮/撤销；M3 内容/参数构建器。
 - 非目标：不做 3D 资产预览/编辑、不做 Forge 插件开发。
 
-## M3 — 创作加速与本地测试回路
+## M3 — 创作加速与本地测试回路（首版进行中）
 
-- **内容/参数构建器**：武器/防具/道具/护石/任务/地图/怪物/风格/控制器/UI 的表单化或批量 JSON/Lua 生成（底层仍输出 RM API 原生清单/批次，便于审查和 diff）。
-- **本地测试辅助**：`rmtool test`/Workbench 一键把 mod 放到运行时目录、启动 Relink（需用户配置游戏路径）、采集日志/错误/`rmod_list` 状态；不修改存档；提供最小无头/模拟检查。
-- **多语言/本地化**：7 语言文案的校验与批量填充（上游 8 语言列表、RM 文案键）。
-- **依赖/预设**：依赖图/版本范围/冲突预检；预设/示例库；`rmod_new` 模板画廊。
-- **调试**：常见失败（bad-game/bad-api/bad-version/bad-range/bad-lua/bad-wasm/缺失导出/内容拒绝）的定位提示；冲突/审计摘要；与 Monster-Ports 的 `registry check` 联动。
+- **内容/参数构建器（首版已完成，2026-12-29）**：
+  - `rmtool content new MOD_ID --type item|armor|weapon ...`：校验参数（ID 范围/部位/武器种类等），复制上游 `lib/{mhgu,content,registry}.lua`，生成 `mod.ini` + `main.lua`（`mhgu.item`/`mhgu.equipment`/`mhgu.weapon` 声明 + `mhgu.finalize()`）+ README，并自动 `rmod_check`。
+  - Workbench **构建（Builder）** 标签页：按类型显示字段 → `Generate content mod`（调 `rmtool content new`）→ 输出/打开目录；`--self-test` 增加 `builder=ok`。
+  - 真实 Relink 验证：item/armor/weapon 三个生成模组均 `rmod_check 0/0`、`inspect ok=true`；**未在游戏内加载/验证数值/图标/工房行为**（需要游戏与合法存档；生成器仅保证清单/API 名称/文件结构通过上游静态检查）。
+  - **M3 后续**：风格/控制器/任务/地图/怪物/护石/预设构建器；内容批次 JSON/Lua 输出；模板画廊；图形化表单扩展（目前 item/armor/weapon）。
+- **本地测试辅助（已由 M2 Run 页覆盖首版）**：安装到 `runtime_mods`、detached 启动 Relink、stdout/stderr 日志捕获/自动刷新/错误高亮；工作区自检；不修改存档；进一步可做无头/模拟检查与实时 tail 过滤。
+- **多语言/本地化**：7 语言文案的校验与批量填充（上游 8 语言列表、RM 文案键）——待做。
+- **依赖/预设**：依赖图/版本范围/冲突预检；预设/示例库；`rmod_new` 模板画廊——待做。
+- **调试**：常见失败（bad-game/bad-api/bad-version/bad-range/bad-lua/bad-wasm/缺失导出/内容拒绝）的定位提示；冲突/审计摘要；与 Monster-Ports 的 `registry check` 联动——待做（当前 `check --json`/`inspect`/`audit` 已提供原始诊断）。
 
 ## M4 — 分发、审核与文档
 

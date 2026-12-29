@@ -54,17 +54,18 @@ py -3 -m unittest discover -s tests -v
   - `api`：只读检索 Relink 的 RM API 文档、SDK 头文件/Lua 库/示例（`--json` 可用）。
   - `catalog`：**机器可读 RM API 目录**（M1）：从 Relink 权威来源提取 `hooks`、`events`、`exports`、`wasm_imports`、`lua_api`、`manifest`、`content_fields`；支持 `--json` 与按 section 过滤。当前真实 Relink 计数：21 hooks / 23 events / 59 exports / 181 WASM imports / 182 `rm.*` / 20 manifest keys / 15 content fields。
   - `new --template`（M1）：`lua`/`lua-hello`、`native`/`native-c`、`wasm`/`wasm-c` 走 `rmod_new.py`；`wasm-rust` 从上游示例生成并经 `build.py` 跨平台重建（Linux/Windows；无需 POSIX shell）；另有上游 Lua 示例模板：`lua-f1`、`lua-f1-page`、`lua-ui`、`lua-events`、`lua-hit-logger`、`lua-content`（注册/内容示例）、`lua-weapon`（武器示例）——复制并改写 `mod.ini`/README 后自动 `rmod_check`。
+  - `content new`（M3 首版）：`item`/`armor`/`weapon` 内容构建器，生成完整 Lua 内容模组（`mod.ini`、`main.lua` 基于 `lib/mhgu.lua`、复制 `lib/{mhgu,content,registry}.lua`、README）并自动 `rmod_check`；Workbench 提供 **构建（Builder）** 标签页。
   - `inspect [--json]`（M1）：静态体检 mod 目录（不执行 mod 代码）：解析 `mod.ini`、检查 Lua 入口；WASM 解析二进制 imports/exports，要求导出 `rmod_init`，并与 `catalog` 的 181 个已知导入交叉核对（未知导入仅警告）；Native 识别 PE/ELF/Mach-O 并在有 `llvm-nm`/`nm` 时检查 `rmod_init` 符号；AOT 文件缺失警告。
   - `check --json`（M1）：包装 `rmod_check.py` 输出，返回按目标分组的 `errors`/`warnings`/`stdout`（保留原退出码）。
   - `ports`：复用 Monster-Ports 现成工具——`info`、`list`（`--json` 结构化模块清单）、`check`、`render`、`reserve`、`build`、`menu`、`map-port`，以及通用 `run TOOL`。
-- **RM Workbench（M2 首版）**：`workbench/` 下的 C++17 + Dear ImGui 1.92.8 + SDL3 桌面工作台（SDL_Renderer3，Linux + Windows 跨平台；CMake + FetchContent 固定 SDL3 3.4.18 / 可选用系统 SDL3；ImGui/nlohmann 已 vendor）。功能：Workspace Mod 列表、`mod.ini` 编辑/保存、Check/Audit/Inspect 诊断、源码内置编辑/预览+外部编辑器、深/浅主题、Pack/Verify+ed25519 签名/keygen、API Catalog 搜索/过滤/条目文档检索/复制、Ports 只读列表+check/render、**Run 页（安装 mod 到 `runtime_mods`、启动 Relink、日志捕获到 `.work/workbench-logs/`、自动刷新+错误高亮、打开目录）**、**Ports 自定义命令**（build/menu/map-port 等透传）、快捷键（F5/Ctrl+S/Ctrl+T/Ctrl+Enter…）、原生文件/目录选择、日志；**中文 UI**（自动探测系统 CJK 字体，无则回落英文；`--cjk-font`/`--no-cjk-font`）；`--self-test` 无窗口自检（catalog/check/audit/inspect/keygen+signed pack/verify/install/launch+日志；带 `--ports` 时 ports list/check/render；临时文件写 `.work/` 后清理）、`--screenshot` 截图；不写 `imgui.ini`/不写 `/tmp`/不执行 mod 代码。中文截图见 `docs/evidence/2026-12-29-m2-workbench-zh.png`。
-- 测试：`make test` 或 `python -m unittest discover -s tests -v`（31 tests；假 Relink + 假 Monster-Ports，无游戏数据；临时目录走 `.work/tmp` 或 `RMTOOL_TEST_TMP`，不写系统临时目录）；Workbench 自检/构建见 `workbench/README.md`。
+- **RM Workbench（M2 首版）**：`workbench/` 下的 C++17 + Dear ImGui 1.92.8 + SDL3 桌面工作台（SDL_Renderer3，Linux + Windows 跨平台；CMake + FetchContent 固定 SDL3 3.4.18 / 可选用系统 SDL3；ImGui/nlohmann 已 vendor）。功能：Workspace Mod 列表、`mod.ini` 编辑/保存、Check/Audit/Inspect 诊断、源码内置编辑/预览+外部编辑器、深/浅主题、**内容构建器（Builder: item/armor/weapon → Lua 内容模组）**、Pack/Verify+ed25519 签名/keygen、API Catalog 搜索/过滤/条目文档检索/复制、Ports 只读列表+check/render、**Run 页（安装 mod 到 `runtime_mods`、启动 Relink、日志捕获到 `.work/workbench-logs/`、自动刷新+错误高亮、打开目录）**、**Ports 自定义命令**（build/menu/map-port 等透传）、快捷键（F5/Ctrl+S/Ctrl+T/Ctrl+Enter…）、原生文件/目录选择、日志；**中文 UI**（自动探测系统 CJK 字体，无则回落英文；`--cjk-font`/`--no-cjk-font`）；`--self-test` 无窗口自检（catalog/check/audit/inspect/keygen+signed pack/verify/install/launch+日志；带 `--ports` 时 ports list/check/render；临时文件写 `.work/` 后清理）、`--screenshot` 截图；不写 `imgui.ini`/不写 `/tmp`/不执行 mod 代码。中文截图见 `docs/evidence/2026-12-29-m2-workbench-zh.png`。
+- 测试：`make test` 或 `python -m unittest discover -s tests -v`（33 tests；假 Relink + 假 Monster-Ports，无游戏数据；临时目录走 `.work/tmp` 或 `RMTOOL_TEST_TMP`，不写系统临时目录）；Workbench 自检/构建见 `workbench/README.md`。
 - 真机/真仓库联调：
   - M0：当前 `MHGUXX-Relink`（`1.0-preview-8-g3fe0704b`）与 `MHGUXX-Monster-Ports` 跑通 `doctor/info/api/ports info/list/check/render/new/check/audit/pack/verify`，见 [`docs/evidence/2026-12-29-m0.md`](docs/evidence/2026-12-29-m0.md)。
-  - M2 首版 + 后续：Linux 构建（系统 SDL3 + FetchContent SDL3 两条路径）成功；`--self-test` 通过（19 mods、hello-f1、catalog 21/23/59/181/182/20/15、check+inspect+audit=medium、pack=signed（keygen+ed25519）、install=ok、launch=ok、api_matches=12；带 `--ports` 时 ports=6 + ports_check=ok + ports_render=ok + ports_cmd=ok）；离屏/真实显示 GUI 冒烟通过；中文 UI 截图 `docs/evidence/2026-12-29-m2-workbench-zh.png`（英文版 `2026-12-29-m2-workbench.png`）；见 [`docs/evidence/2026-12-29-m2-workbench.md`](docs/evidence/2026-12-29-m2-workbench.md)。
+  - M2 首版 + 后续：Linux 构建（系统 SDL3 + FetchContent SDL3 两条路径）成功；`--self-test` 通过（19 mods、hello-f1、catalog 21/23/59/181/182/20/15、check+inspect+audit=medium、pack=signed（keygen+ed25519）、install=ok、launch=ok、builder=ok、api_matches=12；带 `--ports` 时 ports=6 + ports_check=ok + ports_render=ok + ports_cmd=ok）；离屏/真实显示 GUI 冒烟通过；中文 UI 截图 `docs/evidence/2026-12-29-m2-workbench-zh.png`（英文版 `2026-12-29-m2-workbench.png`）；见 [`docs/evidence/2026-12-29-m2-workbench.md`](docs/evidence/2026-12-29-m2-workbench.md)。
   - M1 首版 + 补充：`catalog` 真实计数（21/23/59/181/182/20/15）；8 个模板（`lua-f1`/`lua-f1-page`/`lua-ui`/`lua-events`/`lua-hit-logger`/`lua-content`/`lua-weapon`/`wasm-rust`）全部生成并通过 `rmod_check 0/0`（`wasm-rust` 另经 `python build.py` 实际编出 wasm）；`inspect` 对 `wasm-rust` 模板识别 8 imports/4 exports（`rmod_init` 在列）、未知导入/缺 `rmod_init`/坏 magic/缺文件均按预期报错或警告；`check --json` 有效/无效 mod 正确解析；`ports list --json` 真实输出 6 个模块。见 [`docs/evidence/2026-12-29-m1.md`](docs/evidence/2026-12-29-m1.md)。
 
-后续计划：M1 剩余（更多内容/控制器模板、错误解释、`audit` JSON 等）、**M2 后续**（Audit/Pack、文件对话框、Relink 启动/日志采集、API 详情/插入、Ports 面板、中文 UI 等）、创作加速与本地测试回路（M3）、分发/审核/文档（M4）。详见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
+后续计划：**M3 后续**（更多内容/参数构建器：风格/控制器/任务/地图/怪物/护石/预设；本地化/依赖/预设；错误解释与冲突摘要）、M2 小项（API 一键插入片段、Ports 图形化表单）、分发/审核/文档（M4）。详见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
 
 ## 快速开始
 
@@ -139,6 +140,7 @@ rmtool/                   rmtool CLI 包（Python 标准库）
   catalog.py              M1：机器可读 API 目录提取（只读；不执行上游 Python）
   templates.py            M1：模板（rmod_new 类、上游示例类、wasm-rust 跨平台）
   inspect.py              M1：静态体检（manifest、WASM imports/exports、Native 格式/符号）
+  content.py              M3：内容构建器（item/armor/weapon → Lua 内容模组 + rmod_check）
 workbench/               M2：RM Workbench（C++17 + ImGui 1.92.8 + SDL3，CMake；Linux+Windows）
 third_party/             vendored ImGui 1.92.8（MIT）与 nlohmann/json 3.11.3（MIT）
 tests/test_rmtool.py      无游戏数据单元测试（假 Relink + 假 Monster-Ports；Windows/Linux 路径兼容）

@@ -116,6 +116,25 @@ struct AppState {
     std::string ports_mods;
     std::string ports_hunts_out;
     std::string ports_command;
+    std::string builder_type = "item";
+    std::string builder_mod_id = "my-item";
+    std::string builder_native_id = "5301";
+    std::string builder_name = "My Item";
+    std::string builder_description;
+    std::string builder_dest = "rmtool-out";
+    std::string builder_content_key;
+    std::string builder_icon_type = "20";
+    std::string builder_rarity = "1";
+    std::string builder_sell_price = "1";
+    std::string builder_max_carry = "10";
+    std::string builder_part = "0";
+    std::string builder_model_id = "1";
+    std::string builder_price = "180";
+    std::string builder_defense = "12";
+    std::string builder_weapon_kind = "gs";
+    std::string builder_attack = "82";
+    std::string builder_kire_type = "1";
+    std::string builder_output;
     bool auto_refresh_log = true;
     double last_log_refresh = 0.0;
     std::string pack_key;
@@ -761,6 +780,48 @@ void run_ports_custom(AppState& state) {
     append_log(state, "[ports cmd] rc=" + std::to_string(code) + "\n" + clip_output(output, 1200));
 }
 
+void run_content_builder(AppState& state) {
+    if (state.bridge.relink.empty()) {
+        state.status = "relink path not set";
+        append_log(state, "[builder] set the Relink path first");
+        return;
+    }
+    if (state.builder_mod_id.empty() || state.builder_native_id.empty() || state.builder_name.empty()) {
+        state.status = "builder fields missing";
+        append_log(state, "[builder] mod id, native id and name are required");
+        return;
+    }
+    std::vector<std::string> args = {"--relink", state.bridge.relink, "content", "new", state.builder_mod_id,
+                                     "--type", state.builder_type, "--id", state.builder_native_id,
+                                     "--name", state.builder_name, "--dest", abs_from_cwd(state.builder_dest).string(),
+                                     "--icon-type", state.builder_icon_type, "--rarity", state.builder_rarity,
+                                     "--sell-price", state.builder_sell_price, "--max-carry", state.builder_max_carry,
+                                     "--part", state.builder_part, "--model-id", state.builder_model_id,
+                                     "--price", state.builder_price, "--defense", state.builder_defense,
+                                     "--weapon-kind", state.builder_weapon_kind, "--attack", state.builder_attack,
+                                     "--kire-type", state.builder_kire_type};
+    if (!state.builder_description.empty()) {
+        args.push_back("--description");
+        args.push_back(state.builder_description);
+    }
+    if (!state.builder_content_key.empty()) {
+        args.push_back("--content-key");
+        args.push_back(state.builder_content_key);
+    }
+    std::string output;
+    int code = -1;
+    std::string error;
+    if (!rmwb::run_rmtool(state.bridge, args, output, code, error)) {
+        state.status = "builder failed to start";
+        state.builder_output = error;
+        append_log(state, "[builder] " + error);
+        return;
+    }
+    state.builder_output = output;
+    state.status = code == 0 ? "content builder OK" : "content builder failed";
+    append_log(state, "[builder] rc=" + std::to_string(code) + "\n" + clip_output(output, 1200));
+}
+
 void run_pack(AppState& state, bool verify_only) {
     if (state.selected < 0) {
         state.status = "no mod selected";
@@ -1080,6 +1141,25 @@ int self_test(AppState& state) {
         std::fprintf(stderr, "self-test: detached launch produced no log output\n");
         return 1;
     }
+    // Content builder check: generate an item mod under .work and validate output (then clean up).
+    state.builder_type = "item";
+    state.builder_mod_id = "builder-item";
+    state.builder_native_id = "5301";
+    state.builder_name = "Builder Item";
+    state.builder_description = "self-test item";
+    state.builder_dest = (selftest_dir / "builder").string();
+    state.builder_content_key.clear();
+    state.builder_icon_type = "20";
+    state.builder_rarity = "2";
+    state.builder_sell_price = "3";
+    state.builder_max_carry = "10";
+    run_content_builder(state);
+    if (state.status != "content builder OK" || !fs::is_regular_file(selftest_dir / "builder" / "builder-item" / "main.lua", ec) ||
+        !fs::is_regular_file(selftest_dir / "builder" / "builder-item" / "lib" / "mhgu.lua", ec)) {
+        std::fprintf(stderr, "self-test: content builder failed: %s\n", state.status.c_str());
+        return 1;
+    }
+    fs::remove_all(selftest_dir / "builder", ec);
     size_t ports_count = 0;
     if (!state.bridge.ports.empty()) {
         run_ports_list(state);
@@ -1113,7 +1193,7 @@ int self_test(AppState& state) {
         ? std::string()
         : (" ports=" + std::to_string(ports_count) + " ports_check=ok ports_render=ok ports_cmd=ok");
     std::printf(
-        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok api_matches=%zu%s\n",
+        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok builder=ok api_matches=%zu%s\n",
         state.mods.size(),
         relative_label(state, state.mods[chosen]).c_str(),
         state.catalog["hooks"].size(),
@@ -1686,6 +1766,111 @@ void draw_run_tab(AppState& state) {
     ImGui::EndChild();
 }
 
+void draw_builder_tab(AppState& state) {
+    ImGui::TextDisabled("%s", tr("M3 content builder: generate a Lua content mod (item/armor/weapon) via rmtool content new + rmod_check.",
+                                 "M3 内容构建器：通过 rmtool content new 生成 Lua 内容模组（item/armor/weapon）并自动 rmod_check。"));
+    ImGui::Separator();
+    const char* types[] = {"item", "armor", "weapon"};
+    int type_index = 0;
+    for (int i = 0; i < 3; ++i) if (state.builder_type == types[i]) type_index = i;
+    ImGui::SetNextItemWidth(160);
+    if (ImGui::Combo(tr("Type", "类型"), &type_index, types, 3)) {
+        state.builder_type = types[type_index];
+        if (state.builder_type == "item") {
+            state.builder_native_id = "5301";
+            state.builder_name = "My Item";
+        } else if (state.builder_type == "armor") {
+            state.builder_native_id = "1401";
+            state.builder_name = "My Armor";
+        } else {
+            state.builder_native_id = "31001";
+            state.builder_name = "My Weapon";
+        }
+    }
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(180);
+    ImGui::InputText(tr("Mod ID", "模组 ID"), &state.builder_mod_id);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(140);
+    ImGui::InputText(tr("Native ID", "游戏原生 ID"), &state.builder_native_id);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(260);
+    ImGui::InputText(tr("Display name", "显示名称"), &state.builder_name);
+
+    ImGui::SetNextItemWidth(520);
+    ImGui::InputTextWithHint("##builder-desc", tr("Description (optional)", "描述（可选）"), &state.builder_description);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(240);
+    ImGui::InputTextWithHint("##builder-key", tr("Content key (optional)", "内容键（可选）"), &state.builder_content_key);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(240);
+    ImGui::InputTextWithHint("##builder-dest", tr("Destination root", "输出目录"), &state.builder_dest);
+
+    ImGui::SeparatorText(tr("Per-type fields", "按类型参数"));
+    if (state.builder_type == "item") {
+        ImGui::SetNextItemWidth(120);
+        ImGui::InputText(tr("Icon type", "图标类型"), &state.builder_icon_type);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(100);
+        ImGui::InputText(tr("Rarity", "稀有度"), &state.builder_rarity);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(120);
+        ImGui::InputText(tr("Sell price", "售价"), &state.builder_sell_price);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(120);
+        ImGui::InputText(tr("Max carry", "最大携带"), &state.builder_max_carry);
+    } else if (state.builder_type == "armor") {
+        ImGui::SetNextItemWidth(120);
+        ImGui::InputText(tr("Part (0..4)", "部位 (0..4)"), &state.builder_part);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(120);
+        ImGui::InputText(tr("Model ID", "模型 ID"), &state.builder_model_id);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(120);
+        ImGui::InputText(tr("Price", "价格"), &state.builder_price);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(120);
+        ImGui::InputText(tr("Defense", "防御"), &state.builder_defense);
+    } else {
+        static const char* weapon_kinds[] = {"gs", "ls", "sns", "db", "hammer", "hh", "lance", "gl", "sa", "cb", "ig", "lbg", "hbg", "bow"};
+        int kind_index = 0;
+        for (int i = 0; i < 14; ++i) if (state.builder_weapon_kind == weapon_kinds[i]) kind_index = i;
+        ImGui::SetNextItemWidth(120);
+        if (ImGui::Combo(tr("Weapon kind", "武器种类"), &kind_index, weapon_kinds, 14)) state.builder_weapon_kind = weapon_kinds[kind_index];
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(120);
+        ImGui::InputText(tr("Attack", "攻击"), &state.builder_attack);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(120);
+        ImGui::InputText(tr("Kire type", "斩味类型"), &state.builder_kire_type);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(110);
+        ImGui::InputText(tr("Model ID", "模型 ID"), &state.builder_model_id);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(110);
+        ImGui::InputText(tr("Price", "价格"), &state.builder_price);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(90);
+        ImGui::InputText(tr("Rarity", "稀有度"), &state.builder_rarity);
+    }
+    ImGui::Separator();
+    if (ImGui::Button(tr("Generate content mod", "生成内容模组"))) run_content_builder(state);
+    ImGui::SameLine();
+    if (ImGui::Button(tr("Open output folder", "打开输出目录"))) open_path(state, abs_from_cwd(state.builder_dest), "output folder");
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s", tr("native IDs must not collide with vanilla/other mods; back up saves before testing",
+                                 "原生 ID 不得与原版/其他模组冲突；测试前备份存档"));
+    ImGui::Separator();
+    ImGui::BeginChild("builder-output", ImVec2(0, 0), true);
+    if (state.builder_output.empty()) {
+        ImGui::TextDisabled("%s", tr("Fill fields and press Generate. Output: <dest>/<mod-id>/ with mod.ini, main.lua, lib/ and README.",
+                                     "填写参数后点击“生成内容模组”。输出：<dest>/<mod-id>/（mod.ini、main.lua、lib/、README）。"));
+    } else {
+        ImGui::TextUnformatted(state.builder_output.c_str());
+    }
+    ImGui::EndChild();
+}
+
 void apply_theme(AppState& state) {
     ImGuiStyle& style = ImGui::GetStyle();
     if (state.light_theme) {
@@ -1811,23 +1996,28 @@ void draw_ui(AppState& state) {
             draw_files_tab(state);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem(tr("Pack", "打包"))) {
+        if (ImGui::BeginTabItem(tr("Builder", "构建"))) {
             state.active_tab = 5;
+            draw_builder_tab(state);
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem(tr("Pack", "打包"))) {
+            state.active_tab = 6;
             draw_pack_tab(state);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem(tr("API Catalog", "API 目录"))) {
-            state.active_tab = 6;
+            state.active_tab = 7;
             draw_catalog_items(state);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem(tr("Ports", "移植工具"))) {
-            state.active_tab = 7;
+            state.active_tab = 8;
             draw_ports_tab(state);
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem(tr("Run", "运行"))) {
-            state.active_tab = 8;
+            state.active_tab = 9;
             draw_run_tab(state);
             ImGui::EndTabItem();
         }

@@ -53,6 +53,10 @@ class RMtoolTest(unittest.TestCase):
         )
         (docs / "RUNTIME-MODS-GUIDE.md").write_text("Tutorial: use rm.hook in main.lua\n", encoding="utf-8")
         (sdk / "README.md").write_text("SDK README\n", encoding="utf-8")
+        lib = sdk / "lib"
+        lib.mkdir()
+        for name in ("mhgu.lua", "content.lua", "registry.lua"):
+            (lib / name).write_text("-- fake " + name + "\n", encoding="utf-8")
         (docs / "RUNTIME-MODS-API.md").write_text(
             "# RM API\n\n## Hooks\n\nrm.hook(address, phase, callback) registers a hook\n"
             "rm.event(name, prio, callback)\n\n## Events\n\nrm.hook examples\n\n"
@@ -648,6 +652,87 @@ class RMtoolTest(unittest.TestCase):
         self.assertEqual(mod["era"], "mh.modern")
         self.assertEqual(mod["map"], 17)
         self.assertEqual(mod["rem"], 91180)
+
+    # ------------------------------------------------------------------ tests: M3 content builder
+
+    def test_content_builder_item_armor_weapon(self) -> None:
+        dest = self.tmp / "content-mods"
+        proc = self.run_tool(
+            "content", "new", "demo-item", "--type", "item", "--id", "5301", "--name", "Workshop Seal",
+            "--description", "A sample seal", "--icon-type", "20", "--rarity", "2", "--sell-price", "3",
+            "--max-carry", "10", "--dest", str(dest), "--mod-name", "Demo Items", "--author", "A",
+            "--mod-description", "D", "--relink", str(self.relink),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("STUB_CHECK", proc.stdout)
+        out = dest / "demo-item"
+        for relative in ("mod.ini", "main.lua", "README.md", "lib/mhgu.lua", "lib/content.lua", "lib/registry.lua"):
+            self.assertTrue((out / relative).is_file(), relative)
+        ini = (out / "mod.ini").read_text(encoding="utf-8")
+        self.assertIn("id = demo-item", ini)
+        self.assertIn("name = Demo Items", ini)
+        self.assertIn("author = A", ini)
+        self.assertIn("description = D", ini)
+        self.assertIn("kind = lua", ini)
+        main = (out / "main.lua").read_text(encoding="utf-8")
+        self.assertIn("rm.asset_read('lib/mhgu.lua')", main)
+        self.assertIn('mhgu.item("demo-item:item"', main)
+        self.assertIn("id = 5301", main)
+        self.assertIn("rarity = 2", main)
+        self.assertIn("icon_type = 20", main)
+        self.assertIn("sell_price = 3", main)
+        self.assertIn("max_carry = 10", main)
+        self.assertIn("mhgu.finalize()", main)
+
+        proc = self.run_tool(
+            "content", "new", "demo-armor", "--type", "armor", "--id", "1401", "--name", "Workshop Helm",
+            "--part", "0", "--model-id", "2", "--price", "180", "--defense", "15", "--dest", str(dest),
+            "--relink", str(self.relink),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        main = (dest / "demo-armor" / "main.lua").read_text(encoding="utf-8")
+        self.assertIn('mhgu.equipment("demo-armor:armor"', main)
+        self.assertIn("id = 1401, part = 0, model_id = 2", main)
+        self.assertIn("price = 180, shop = true", main)
+        self.assertIn("defense = 15", main)
+
+        proc = self.run_tool(
+            "content", "new", "demo-weapon", "--type", "weapon", "--id", "31001", "--name", "Workshop Edge",
+            "--weapon-kind", "ls", "--attack", "300", "--kire-type", "2", "--rarity", "3", "--price", "500",
+            "--model-id", "7", "--dest", str(dest), "--relink", str(self.relink),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        main = (dest / "demo-weapon" / "main.lua").read_text(encoding="utf-8")
+        self.assertIn('mhgu.weapon("demo-weapon:weapon"', main)
+        self.assertIn('kind = "ls", data_id = 31001, native = true', main)
+        self.assertIn("price = 500, model_id = 7, rarity = 3", main)
+        self.assertIn("attack = 300, kire_type = 2", main)
+
+    def test_content_builder_validation(self) -> None:
+        dest = self.tmp / "content-mods"
+        cases = [
+            (["content", "new", "bad-item", "--type", "item", "--id", "10", "--name", "x", "--dest", str(dest)], "out of range"),
+            (["content", "new", "bad-armor", "--type", "armor", "--id", "1401", "--name", "x", "--part", "9", "--dest", str(dest)], "out of range"),
+            (["content", "new", "bad-kind", "--type", "weapon", "--id", "31001", "--name", "x", "--weapon-kind", "banana", "--dest", str(dest)], "invalid choice"),
+            (["content", "new", "Bad ID", "--type", "item", "--id", "5301", "--name", "x", "--dest", str(dest)], "must match"),
+        ]
+        for args, needle in cases:
+            proc = self.run_tool(*args, "--relink", str(self.relink))
+            self.assertEqual(proc.returncode, 2, (args, proc.stdout, proc.stderr))
+            self.assertIn(needle, proc.stderr)
+
+        proc = self.run_tool("content", "new", "dup-mod", "--type", "item", "--id", "5301", "--name", "x", "--dest", str(dest), "--relink", str(self.relink))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        proc = self.run_tool("content", "new", "dup-mod", "--type", "item", "--id", "5301", "--name", "x", "--dest", str(dest), "--relink", str(self.relink))
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("already exists", proc.stderr)
+
+        no_lib = self.tmp / "NoLibRelink"
+        (no_lib / "sdk" / "runtime-mod").mkdir(parents=True)
+        (no_lib / "sdk" / "runtime-mod" / "rmod_check.py").write_text("import sys\nprint('STUB_CHECK', *sys.argv[1:])\n", encoding="utf-8")
+        proc = self.run_tool("content", "new", "nolib-mod", "--type", "item", "--id", "5301", "--name", "x", "--dest", str(dest), "--relink", str(no_lib))
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("missing lib", proc.stderr)
 
     def test_paths_with_spaces(self) -> None:
         """Windows paths often contain spaces; keep argv/path handling intact."""

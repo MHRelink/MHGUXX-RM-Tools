@@ -14,6 +14,7 @@ from pathlib import Path
 from . import __version__
 from . import apiindex
 from . import catalog as catalog_mod
+from . import content as content_mod
 from . import inspect as inspect_mod
 from . import templates
 from .ports import PORTS_SCRIPTS, PortsError, PortsRepo, discover_ports
@@ -415,6 +416,42 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     return 0 if data.get("ok") else 1
 
 
+# --------------------------------------------------------------------------- content builder (M3)
+
+
+def cmd_content_new(args: argparse.Namespace) -> int:
+    try:
+        repo = _relink(args)
+        return content_mod.create_content_mod(
+            repo,
+            args.mod_id,
+            ctype=args.type,
+            native_id=args.native_id,
+            name=args.name,
+            description=args.description,
+            content_key=args.content_key,
+            dest=args.dest,
+            mod_name=args.mod_name,
+            author=args.author,
+            mod_description=args.mod_description,
+            icon_type=args.icon_type,
+            rarity=args.rarity,
+            sell_price=args.sell_price,
+            max_carry=args.max_carry,
+            part=args.part,
+            model_id=args.model_id,
+            price=args.price,
+            defense=args.defense,
+            shop=args.shop,
+            weapon_kind=args.weapon_kind,
+            attack=args.attack,
+            kire_type=args.kire_type,
+        )
+    except content_mod.ContentError as exc:
+        _print_error(str(exc))
+        return 2
+
+
 # --------------------------------------------------------------------------- Monster-Ports commands
 
 
@@ -616,6 +653,36 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="machine-readable report")
     p.add_argument("target", metavar="MOD_DIR", help="mod directory (or its mod.ini)")
     p.set_defaults(func=cmd_inspect)
+
+    content = sub.add_parser("content", help="M3 content/parameter builder (generates a Lua content mod via mhgu helpers)")
+    _add_common_relink(content)
+    csub = content.add_subparsers(dest="content_command", metavar="ACTION")
+    p = csub.add_parser("new", help="create a Lua content mod for item/armor/weapon and run rmod_check")
+    _add_common_relink(p)
+    p.add_argument("mod_id", metavar="MOD_ID", help="mod id (directory name / [mod] id)")
+    p.add_argument("--type", choices=content_mod.TYPES, required=True, help="content type")
+    p.add_argument("--id", dest="native_id", type=int, required=True, metavar="NATIVE_ID",
+                   help="native game ID (item 2991..65534, armor 1287..65535, weapon data_id 256..65535)")
+    p.add_argument("--name", required=True, help="display name of the item/armor/weapon")
+    p.add_argument("--description", default="", help="item/equipment description")
+    p.add_argument("--content-key", metavar="KEY", help="content key (default: <mod-id>:<type>)")
+    p.add_argument("--dest", metavar="DIR", help="destination root (default: current directory)")
+    p.add_argument("--mod-name", help="mod display name (default: mod id)")
+    p.add_argument("--author", default="", help="mod author metadata")
+    p.add_argument("--mod-description", default="", help="mod description metadata")
+    p.add_argument("--icon-type", type=int, default=20, help="item icon_type (default 20)")
+    p.add_argument("--rarity", type=int, default=1, help="rarity (default 1)")
+    p.add_argument("--sell-price", type=int, default=1, help="item sell_price (default 1)")
+    p.add_argument("--max-carry", type=int, default=10, help="item max_carry (default 10)")
+    p.add_argument("--part", type=int, default=0, help="armor part 0..4 (default 0)")
+    p.add_argument("--model-id", type=int, default=1, help="model id (default 1)")
+    p.add_argument("--price", type=int, default=180, help="shop price (default 180)")
+    p.add_argument("--defense", type=int, default=12, help="armor defense (default 12)")
+    p.add_argument("--shop", action=argparse.BooleanOptionalAction, default=True, help="armor shop flag (default on)")
+    p.add_argument("--weapon-kind", choices=content_mod.WEAPON_KINDS, default="gs", help="weapon kind (default gs)")
+    p.add_argument("--attack", type=int, default=82, help="weapon attack (default 82)")
+    p.add_argument("--kire-type", type=int, default=1, help="weapon kire_type (default 1)")
+    p.set_defaults(func=cmd_content_new)
 
     # Monster-Ports existing tools (vertical builders stay in MHGUXX-Monster-Ports).
     ports = sub.add_parser("ports", help="reuse existing MHGUXX-Monster-Ports tools (registry/builders)")
