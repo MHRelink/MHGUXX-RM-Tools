@@ -28,6 +28,31 @@ TMP_ROOT = Path(os.environ.get("RMTOOL_TEST_TMP") or os.environ.get("TMPDIR") or
 TMP_ROOT.mkdir(parents=True, exist_ok=True)
 HAS_GIT = shutil.which("git") is not None
 
+
+def _find_bash() -> str | None:
+    """Locate Git Bash on Windows (plain ``bash`` may be the WSL stub)."""
+    if os.name != "nt":
+        return shutil.which("bash")
+    candidates: list[Path] = []
+    for env_name in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"):
+        base = os.environ.get(env_name)
+        if base:
+            candidates.append(Path(base) / "Git" / "bin" / "bash.exe")
+            candidates.append(Path(base) / "Git" / "usr" / "bin" / "bash.exe")
+    git = shutil.which("git")
+    if git:
+        resolved = Path(git).resolve()
+        for parent in (resolved.parent, resolved.parent.parent):
+            candidates.append(parent / "bin" / "bash.exe")
+            candidates.append(parent / "usr" / "bin" / "bash.exe")
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+BASH = _find_bash()
+
 WORKFLOW_REL = Path(".github") / "workflows" / "rm-mod.yml"
 
 
@@ -551,7 +576,7 @@ class CiInitTest(unittest.TestCase):
             self.assertIn('"$MOD_PATH"', run_text)
             self.assertIn('"$MOD_PATH"', run_text)
 
-    @unittest.skipUnless(shutil.which("bash"), "bash is required to execute the staging step")
+    @unittest.skipUnless(BASH, "Git Bash is required to execute the staging step")
     def test_root_mod_staging_step(self) -> None:
         """The generated prepare step stages a root mod so rmod_check/pack see a clean folder."""
         repo = self.git_repo()
@@ -580,7 +605,7 @@ class CiInitTest(unittest.TestCase):
             env = os.environ.copy()
             env.update({"MOD_PATH": mod_path, "PYTHONUTF8": "1"})
             return subprocess.run(
-                ["bash", "-c", ci.PREPARE_MOD_SCRIPT],
+                [BASH, "-c", ci.PREPARE_MOD_SCRIPT],
                 cwd=str(repo),
                 env=env,
                 capture_output=True,
@@ -618,7 +643,7 @@ class CiInitTest(unittest.TestCase):
         env = os.environ.copy()
         env.update({"MOD_PATH": ".", "PYTHONUTF8": "1"})
         proc = subprocess.run(
-            ["bash", "-c", ci.PREPARE_MOD_SCRIPT], cwd=str(bad), env=env, capture_output=True, encoding="utf-8", errors="replace"
+            [BASH, "-c", ci.PREPARE_MOD_SCRIPT], cwd=str(bad), env=env, capture_output=True, encoding="utf-8", errors="replace"
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("invalid mod id", proc.stderr)
