@@ -2,7 +2,7 @@
 
 **MHGUXX-Relink Runtime Mods (RM API) 模组开发工具**
 
-面向 [MHGUXX-Relink](https://github.com/MHRelink/MHGUXX-Relink) **Runtime Mods（RM API）** 作者的开发工具仓库：项目脚手架、API 检索、静态校验/审核、打包/签名/安装、现成怪物移植工具的统一复用入口，以及 **RM Workbench 桌面工作台**（M2 首版）。
+面向 [MHGUXX-Relink](https://github.com/MHRelink/MHGUXX-Relink) **Runtime Mods（RM API）** 作者的开发工具仓库：项目脚手架、API 检索、静态校验/审核、打包/签名/安装、现成怪物移植工具的统一复用入口，以及 **RM Workbench 桌面工作台**（M2 + M3 首版）。
 
 > **范围（RM-only）**
 > - 只服务 **RM API** 模组：`runtime_mods/<id>/`、`mod.ini`、Lua `rm.*`、WASM（`rmod_wasm.h`）、Native（`RmHostApi` v17 / `mod_native*.h`）、内容注册/控制器/怪物/UI/事件/音频等。
@@ -45,7 +45,7 @@ py -3 -m rmtool --ports C:\path\to\MHGUXX-Monster-Ports ports list
 py -3 -m unittest discover -s tests -v
 ```
 
-## 当前进度（M0 + M1 首版 + M2 首版）
+## 当前进度（M0 + M1 + M2 + M3 首版）
 
 - 私有仓库 `MHRelink/MHGUXX-RM-Tools`；`rmtool` CLI（Python 3.9+ 标准库，无第三方依赖；Linux + Windows）：
   - `doctor`：检查 Python、Relink 检出/核心 SDK/文档、可选工具链（git/Rust/wasm32/clang/wamrc）、以及可选的 Monster-Ports 检出/工具。
@@ -57,18 +57,21 @@ py -3 -m unittest discover -s tests -v
   - `explain [QUERY...] | --list | --check MOD_DIR [--json]`（M3）：错误解释/诊断助手；内置约 18 个主题（bad-game/bad-api/bad-version/bad-id/bad-section/bad-manifest/bad-entry/bad-wasm/bad-native/bad-lua/lua-unknown-api/locale/deps/content/runtime-init/pack/audit-risk/not-found），把 `rmod_check` 原文映射到原因+修复+参考；`--check` 运行检查并逐条给出主题提示（退出码沿用 check）。
   - `locale report MOD_DIR [--ref en] [--langs en,zh,...] [--json]`（M3）：按上游 `rmod_check` 规则比较 `locales/*.ini`（语言 `en/es/zh/ko/ja/fr/de/ru`），报告缺失/多余/空值/重复键/解析错误/未知语言/缺失语言；有问题返回 1。
   - `locale fill MOD_DIR [--from en] [--to zh,ja,...] [--write] [--create] [--json]`（M3）：把参考语言缺失的键**追加**到目标语言（默认 dry-run；`--write` 才写；`--create` 创建缺失语言文件），追加值带 `# TODO translate` 标记；保留已有内容/注释。
-  - `content new`（M3 首版）：`item`/`armor`/`weapon` 内容构建器，生成完整 Lua 内容模组（`mod.ini`、`main.lua` 基于 `lib/mhgu.lua`、复制 `lib/{mhgu,content,registry}.lua`、README）并自动 `rmod_check`；Workbench 提供 **构建（Builder）** 标签页。
+  - `deps TARGET [--siblings DIR] [--json]`（M3）：依赖/版本范围/冲突/加载顺序分析（可传单个 mod 或 siblings 根目录）；输出模组、依赖边（OK/MISSING/UNSAT）、冲突、load_order、拓扑顺序、cycles、issues；exit 0/1/2；不依赖 Relink 检出。`rmod_check` 仍是运行时可加载性的最终权威（deps 按文档/runtime 范围语法，修复上游 range 兼容差异）。
+  - `preset list|show ID [--var k=v ...]|templates [--json]`（M3）：**27 个精选代码/命令预设**（hooks/events/F1 settings/UI/content/workflow/diagnostics）+ **14 个模板画廊**（覆盖 `rmtool new --template` 全部模板，含别名与注意事项）；纯只读、无网络/文件写入。
+  - `content new`（M3 首版 + 扩展）：`item`/`armor`/`weapon` 内容构建器，生成完整 Lua 内容模组（`mod.ini`、`main.lua` 基于 `lib/mhgu.lua`、复制 `lib/{mhgu,content,registry}.lua`、README）并自动 `rmod_check`；支持本地化名称/描述（`--name-locale LANG=TEXT`、`--description-locale`，en/es/zh/ko/ja/fr/de/ru）、多级武器（`--attack 82,92`、`--kire-type`、`--kire-level`、`--slots`、`--affinity`、`--defense` 逗号列表）、多级防具（`--defense 12,20`）；Workbench 提供 **构建（Builder）** 标签页。
   - `inspect [--json]`（M1）：静态体检 mod 目录（不执行 mod 代码）：解析 `mod.ini`、检查 Lua 入口；WASM 解析二进制 imports/exports，要求导出 `rmod_init`，并与 `catalog` 的 181 个已知导入交叉核对（未知导入仅警告）；Native 识别 PE/ELF/Mach-O 并在有 `llvm-nm`/`nm` 时检查 `rmod_init` 符号；AOT 文件缺失警告。
   - `check --json`（M1）：包装 `rmod_check.py` 输出，返回按目标分组的 `errors`/`warnings`/`stdout`（保留原退出码）。
   - `ports`：复用 Monster-Ports 现成工具——`info`、`list`（`--json` 结构化模块清单）、`check`、`render`、`reserve`、`build`、`menu`、`map-port`，以及通用 `run TOOL`。
-- **RM Workbench（M2 首版）**：`workbench/` 下的 C++17 + Dear ImGui 1.92.8 + SDL3 桌面工作台（SDL_Renderer3，Linux + Windows 跨平台；CMake + FetchContent 固定 SDL3 3.4.18 / 可选用系统 SDL3；ImGui/nlohmann 已 vendor）。功能：Workspace Mod 列表、`mod.ini` 编辑/保存、Check/Audit/Inspect 诊断、源码内置编辑/预览+外部编辑器、深/浅主题、**内容构建器（Builder: item/armor/weapon → Lua 内容模组）**、Pack/Verify+ed25519 签名/keygen、API Catalog 搜索/过滤/条目文档检索/复制、Ports 只读列表+check/render、**Run 页（安装 mod 到 `runtime_mods`、启动 Relink、日志捕获到 `.work/workbench-logs/`、自动刷新+错误高亮、打开目录）**、**Ports 自定义命令**（build/menu/map-port 等透传）、快捷键（F5/Ctrl+S/Ctrl+T/Ctrl+Enter…）、原生文件/目录选择、日志；**中文 UI**（自动探测系统 CJK 字体，无则回落英文；`--cjk-font`/`--no-cjk-font`）；`--self-test` 无窗口自检（catalog/check/audit/inspect/keygen+signed pack/verify/install/launch+日志；带 `--ports` 时 ports list/check/render；临时文件写 `.work/` 后清理）、`--screenshot` 截图；不写 `imgui.ini`/不写 `/tmp`/不执行 mod 代码。中文截图见 `docs/evidence/2026-12-29-m2-workbench-zh.png`。
-- 测试：`make test` 或 `python -m unittest discover -s tests -v`（37 tests；假 Relink + 假 Monster-Ports，无游戏数据；临时目录走 `.work/tmp` 或 `RMTOOL_TEST_TMP`，不写系统临时目录）；Workbench 自检/构建见 `workbench/README.md`。
+- **RM Workbench（M2 + M3）**：`workbench/` 下的 C++17 + Dear ImGui 1.92.8 + SDL3 桌面工作台（SDL_Renderer3，Linux + Windows 跨平台；CMake + FetchContent 固定 SDL3 3.4.18 / 可选用系统 SDL3；ImGui/nlohmann 已 vendor）。功能（11 个标签）：Workspace Mod 列表、`mod.ini` 编辑/保存、Check/Audit/Inspect、**诊断（Explain check / Locale report + fill / Deps）**、源码内置编辑/预览+外部编辑器、深/浅主题、**内容构建器（Builder: item/armor/weapon → Lua 内容模组）**、Pack/Verify+ed25519 签名/keygen、API Catalog 搜索/过滤/条目文档检索/复制 + **Copy snippet**、Ports 只读列表+check/render/自定义命令 + **Build port 表单**、**Run 页（安装 mod 到 `runtime_mods`、启动 Relink、日志捕获到 `.work/workbench-logs/`、自动刷新+错误高亮、打开目录）**、快捷键（F5/Ctrl+S/Ctrl+T/Ctrl+Enter…）、原生文件/目录选择、日志；**中文 UI**（自动探测系统 CJK 字体，无则回落英文；`--cjk-font`/`--no-cjk-font`）；`--self-test` 无窗口自检（catalog/check/audit/inspect/explain/locale/deps/keygen+signed pack/verify/install/launch+日志/builder；带 `--ports` 时 ports list/check/render/custom command；临时文件写 `.work/` 后清理）、`--screenshot`/`--tab`/`--select`；不写 `imgui.ini`/不写 `/tmp`/不执行 mod 代码（诊断页唯一写操作是显式 `Fill missing keys (write)`）。中文截图见 `docs/evidence/2026-12-29-m2-workbench-zh.png`；M3 诊断页截图见 `docs/evidence/2026-12-29-m3-diagnostics.png`。
+- 测试：`make test` 或 `python -m unittest discover -s tests -v`（**171 tests**：`test_rmtool.py` 40 + `test_deps.py` 31 + `test_presets.py` 74 + `test_content_extra.py` 26；假 Relink + 假 Monster-Ports，无游戏数据；临时目录走 `.work/tmp` 或 `RMTOOL_TEST_TMP`，不写系统临时目录）；Workbench 自检/构建见 `workbench/README.md`。
 - 真机/真仓库联调：
   - M0：当前 `MHGUXX-Relink`（`1.0-preview-8-g3fe0704b`）与 `MHGUXX-Monster-Ports` 跑通 `doctor/info/api/ports info/list/check/render/new/check/audit/pack/verify`，见 [`docs/evidence/2026-12-29-m0.md`](docs/evidence/2026-12-29-m0.md)。
-  - M2 首版 + 后续：Linux 构建（系统 SDL3 + FetchContent SDL3 两条路径）成功；`--self-test` 通过（19 mods、hello-f1、catalog 21/23/59/181/182/20/15、check+inspect+audit=medium、pack=signed（keygen+ed25519）、install=ok、launch=ok、builder=ok、api_matches=12；带 `--ports` 时 ports=6 + ports_check=ok + ports_render=ok + ports_cmd=ok）；离屏/真实显示 GUI 冒烟通过；中文 UI 截图 `docs/evidence/2026-12-29-m2-workbench-zh.png`（英文版 `2026-12-29-m2-workbench.png`）；见 [`docs/evidence/2026-12-29-m2-workbench.md`](docs/evidence/2026-12-29-m2-workbench.md)。
+  - M2 首版 + 后续：Linux 构建（系统 SDL3 + FetchContent SDL3 两条路径）成功；`--self-test` 通过（19 mods、hello-f1、catalog 21/23/59/181/182/20/15、check+inspect+audit=medium、pack=signed（keygen+ed25519）、install=ok、launch=ok、builder=ok、explain=ok、locale=ok、deps=ok、api_matches=12；带 `--ports` 时 ports=6 + ports_check=ok + ports_render=ok + ports_cmd=ok）；离屏/真实显示 GUI 冒烟通过；中文 UI 截图 `docs/evidence/2026-12-29-m2-workbench-zh.png`（英文版 `2026-12-29-m2-workbench.png`）；见 [`docs/evidence/2026-12-29-m2-workbench.md`](docs/evidence/2026-12-29-m2-workbench.md)。
+  - M3 批次（deps/presets/content 扩展/诊断页）：`deps` 在真实 `examples/` 根目录扫描 19 mods、`dep-user -> dep-lib` OK/顺序正确；`preset` 27 预设 + 14 模板；`content new` 本地化/多级武器/多级防具 + 真实 `rmod_check 0/0`；Workbench 诊断页 Explain/Locale/Deps 同屏（截图）；`--self-test` 含 `explain=ok locale=ok deps=ok`；见 [`docs/evidence/2026-12-29-m3-batch.md`](docs/evidence/2026-12-29-m3-batch.md)。
   - M1 首版 + 补充：`catalog` 真实计数（21/23/59/181/182/20/15）；8 个模板（`lua-f1`/`lua-f1-page`/`lua-ui`/`lua-events`/`lua-hit-logger`/`lua-content`/`lua-weapon`/`wasm-rust`）全部生成并通过 `rmod_check 0/0`（`wasm-rust` 另经 `python build.py` 实际编出 wasm）；`inspect` 对 `wasm-rust` 模板识别 8 imports/4 exports（`rmod_init` 在列）、未知导入/缺 `rmod_init`/坏 magic/缺文件均按预期报错或警告；`check --json` 有效/无效 mod 正确解析；`ports list --json` 真实输出 6 个模块。见 [`docs/evidence/2026-12-29-m1.md`](docs/evidence/2026-12-29-m1.md)。
 
-后续计划：**M3 后续**（更多内容/参数构建器：风格/控制器/任务/地图/怪物/护石/预设；依赖图/预设/模板画廊；Workbench 本地化/解释提示 UI；冲突摘要）、M2 小项（API 一键插入片段、Ports 图形化表单）、分发/审核/文档（M4）。详见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
+后续计划：**M3 收尾**（更多内容/参数构建器：风格/控制器/任务/地图/怪物/护石/预设；Workbench 构建表单暴露本地化/多级参数；API 片段直接插入文件；审计/冲突摘要聚合）、分发/审核/文档（M4）。详见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
 
 ## 快速开始
 
@@ -111,6 +114,20 @@ python3 -m rmtool --ports /path/to/MHGUXX-Monster-Ports ports build pink-rathian
     --sdk /path/to/MHGUXX-Relink/runtime --cc x86_64-w64-mingw32-gcc --ndk /path/to/ndk --out /abs/out/port
 python3 -m rmtool --ports /path/to/MHGUXX-Monster-Ports ports run build_port --help
 
+# 4b. M3：依赖/预设/本地化/错误解释/内容构建
+python3 -m rmtool deps runtime_mods --json --relink /path/to/MHGUXX-Relink
+python3 -m rmtool preset list
+python3 -m rmtool preset show hook-around --var mod_id=my-mod
+python3 -m rmtool preset templates
+python3 -m rmtool locale report runtime_mods/my-mod
+python3 -m rmtool locale fill runtime_mods/my-mod --to zh,ja --write
+python3 -m rmtool explain --check runtime_mods/my-mod --relink /path/to/MHGUXX-Relink
+python3 -m rmtool content new my-item --type item --id 5301 --name "Workshop Seal" \
+    --dest runtime_mods --relink /path/to/MHGUXX-Relink
+python3 -m rmtool content new my-weapon --type weapon --id 31005 --name "Demo Edge" --weapon-kind ls \
+    --name-locale zh="演示太刀" --attack 82,92 --kire-type 1,1 --kire-level 4,6 --slots 1,2 --affinity 0,10 \
+    --dest runtime_mods --relink /path/to/MHGUXX-Relink
+
 # 5. 构建/运行 RM Workbench（Linux/Windows；CMake + ImGui + SDL3）
 cmake -S workbench -B build-workbench -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build-workbench -j 8
@@ -143,12 +160,17 @@ rmtool/                   rmtool CLI 包（Python 标准库）
   catalog.py              M1：机器可读 API 目录提取（只读；不执行上游 Python）
   templates.py            M1：模板（rmod_new 类、上游示例类、wasm-rust 跨平台）
   inspect.py              M1：静态体检（manifest、WASM imports/exports、Native 格式/符号）
-  content.py              M3：内容构建器（item/armor/weapon → Lua 内容模组 + rmod_check）
+  content.py              M3：内容构建器（item/armor/weapon → Lua 内容模组 + rmod_check；本地化/多级/额外统计）
+  deps.py                 M3：依赖/版本范围/冲突/加载顺序分析（siblings、拓扑顺序、cycles）
+  presets.py              M3：27 个精选预设 + 14 模板画廊（只读文本）
   locale.py               M3：多语言报告/填充（locales/*.ini 对照参考语言，缺失键批量补齐）
   explain.py              M3：错误解释知识库（rmod_check/运行时/打包错误 → 原因/修复/参考）
-workbench/               M2：RM Workbench（C++17 + ImGui 1.92.8 + SDL3，CMake；Linux+Windows）
+workbench/               M2 + M3：RM Workbench（C++17 + ImGui 1.92.8 + SDL3，CMake；Linux+Windows；11 标签）
 third_party/             vendored ImGui 1.92.8（MIT）与 nlohmann/json 3.11.3（MIT）
-tests/test_rmtool.py      无游戏数据单元测试（假 Relink + 假 Monster-Ports；Windows/Linux 路径兼容）
+tests/test_rmtool.py      CLI 单元测试（假 Relink + 假 Monster-Ports；Windows/Linux 路径兼容）
+tests/test_deps.py        deps 模块/范围/图/循环/load_order 测试（31）
+tests/test_presets.py     预置片段/占位符/模板画廊测试（74）
+tests/test_content_extra.py 内容构建器扩展测试（本地化/多级/范围校验，26）
 pyproject.toml            可选 pip install -e .（提供 rmtool 命令）；无第三方依赖
 Makefile                  Linux/macOS/MSYS2 便利入口（test / doctor / api / ports-info / clean）
 .github/workflows/tests.yml  Linux + Windows CI 矩阵（Python/rmtool 无游戏数据测试）

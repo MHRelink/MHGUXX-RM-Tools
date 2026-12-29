@@ -660,6 +660,61 @@ class RMtoolTest(unittest.TestCase):
         self.assertEqual(mod["map"], 17)
         self.assertEqual(mod["rem"], 91180)
 
+    # ------------------------------------------------------------------ tests: M3 dependency analyzer
+
+    def _mod_ini(self, root: Path, name: str, *, version: str = "1.0.0", extra: str = "") -> Path:
+        mod = root / name
+        mod.mkdir(parents=True)
+        (mod / "mod.ini").write_text(
+            f"[mod]\nid = {name}\nname = {name}\nversion = {version}\nkind = lua\napi = 1\ngame = 1.4.0\nlua = main.lua\n" + extra,
+            encoding="utf-8",
+        )
+        (mod / "main.lua").write_text("-- test\n", encoding="utf-8")
+        return mod
+
+    def test_deps_cli(self) -> None:
+        root = self.tmp / "mods"
+        self._mod_ini(root, "lib", version="2.1.0")
+        app = self._mod_ini(root, "app", extra="[dependencies]\nlib = [2.0.0,3.0.0)\nbase = >=1.0.0\n")
+        proc = self.run_tool("deps", str(app), "--json")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["order"], ["lib", "app"])
+        mdeps = [e for e in report["edges"] if e["to"] == "lib"][0]
+        self.assertTrue(mdeps["installed"] and mdeps["satisfied"])
+        missing = [e for e in report["edges"] if e["to"] == "base"][0]
+        self.assertFalse(missing["installed"])
+        self.assertTrue(any(i["code"] == "missing-dependency" for i in report["issues"]))
+        proc = self.run_tool("deps", str(app))
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("MISSING", proc.stdout)
+        self.assertIn("result: FAIL", proc.stdout)
+
+        # add missing dep -> ok (exit 0) and root mode works
+        self._mod_ini(root, "base", version="1.2.0")
+        proc = self.run_tool("deps", str(root), "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        report = json.loads(proc.stdout)
+        self.assertTrue(report["ok"])
+        self.assertEqual(set(report["order"]), {"base", "lib", "app"})
+        self.assertLess(report["order"].index("lib"), report["order"].index("app"))
+
+        # conflict/cycle makes exit 1; fatal target exit 2
+        self._mod_ini(root, "cyc", extra="[dependencies]\ncyc2 = *\n")
+        self._mod_ini(root, "cyc2", extra="[dependencies]\ncyc = *\n")
+        proc = self.run_tool("deps", str(root), "--json")
+        self.assertEqual(proc.returncode, 1)
+        self.assertTrue(json.loads(proc.stdout)["cycles"])
+        proc = self.run_tool("deps", str(self.tmp / "does-not-exist"))
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("not found", proc.stderr)
+        empty = self.tmp / "empty-root"
+        empty.mkdir()
+        proc = self.run_tool("deps", str(empty))
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("no mods found", proc.stderr)
+
     # ------------------------------------------------------------------ tests: M3 error explanations
 
     def test_explain_topics(self) -> None:
@@ -718,6 +773,50 @@ class RMtoolTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("bad-game", proc.stdout)
         self.assertIn("修复:", proc.stdout)
+
+    # ------------------------------------------------------------------ tests: M3 presets / template gallery
+
+    def test_preset_cli(self) -> None:
+        proc = self.run_tool("preset", "list", "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["command"], "preset")
+        self.assertEqual(data["action"], "list")
+        self.assertGreaterEqual(data["count"], 12)
+        ids = [p["id"] for p in data["presets"]]
+        self.assertEqual(len(ids), len(set(ids)))
+        for expected in ("hook-around", "event-host-frame", "f1-setting-bool", "content-item-lua", "workflow-locale", "workflow-pack-sign", "workflow-explain", "workflow-deps"):
+            self.assertIn(expected, ids)
+
+        proc = self.run_tool("preset")
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("hook-around", proc.stdout)
+
+        proc = self.run_tool("preset", "show", "hook-around", "--var", "mod_id=demo-mod", "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        preset = json.loads(proc.stdout)["preset"]
+        self.assertIn("demo-mod", preset["body"])
+        self.assertNotIn("{{mod_id}}", preset["body"])
+
+        proc = self.run_tool("preset", "show", "hook-around")
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("rm.hook", proc.stdout)
+        self.assertIn("{{mod_id}}", proc.stdout)
+
+        proc = self.run_tool("preset", "templates", "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        templates = json.loads(proc.stdout)["templates"]
+        self.assertEqual(len(templates), 14)
+        self.assertEqual({t["name"] for t in templates}, {"lua", "lua-hello", "native", "native-c", "wasm", "wasm-c", "wasm-rust", "lua-f1", "lua-f1-page", "lua-ui", "lua-events", "lua-hit-logger", "lua-content", "lua-weapon"})
+        for entry in templates:
+            self.assertEqual(entry["command"], f"rmtool new --template {entry['name']} <mod-id> --dest runtime_mods")
+
+        proc = self.run_tool("preset", "show", "no-such-preset")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("unknown preset", proc.stderr)
+        proc = self.run_tool("preset", "show", "hook-around", "--var", "badformat")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("KEY=VALUE", proc.stderr)
 
     # ------------------------------------------------------------------ tests: M3 locale tool
 
@@ -891,6 +990,44 @@ class RMtoolTest(unittest.TestCase):
         self.assertIn('kind = "ls", data_id = 31001, native = true', main)
         self.assertIn("price = 500, model_id = 7, rarity = 3", main)
         self.assertIn("attack = 300, kire_type = 2", main)
+
+    def test_content_builder_localized_levels(self) -> None:
+        dest = self.tmp / "content-extra"
+        proc = self.run_tool(
+            "content", "new", "cli-weapon", "--type", "weapon", "--id", "31005", "--name", "CLI Weapon",
+            "--name-locale", "zh=命令行武器", "--description-locale", "zh=测试描述", "--weapon-kind", "ls",
+            "--attack", "82,92,102", "--kire-type", "1,1,2", "--kire-level", "4,6,8", "--slots", "1,2,3",
+            "--affinity", "0,10,20", "--defense", "5,8,10", "--dest", str(dest), "--relink", str(self.relink),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        main = (dest / "cli-weapon" / "main.lua").read_text(encoding="utf-8")
+        self.assertIn('name = { en = "CLI Weapon", zh = "命令行武器" }', main)
+        self.assertIn('description = { zh = "测试描述" }', main)
+        self.assertIn("{ attack = 82, kire_type = 1, kire_level = 4, slots = 1, affinity = 0, defense = 5 }", main)
+        self.assertIn("{ attack = 102, kire_type = 2, kire_level = 8, slots = 3, affinity = 20, defense = 10 }", main)
+
+        proc = self.run_tool(
+            "content", "new", "cli-armor", "--type", "armor", "--id", "1402", "--name", "CLI Helm",
+            "--defense", "12,20", "--dest", str(dest), "--relink", str(self.relink),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        main = (dest / "cli-armor" / "main.lua").read_text(encoding="utf-8")
+        self.assertIn("{ defense = 12 },", main)
+        self.assertIn("{ defense = 20 },", main)
+
+        # invalid locale key and mismatched level counts are rejected with exit 2
+        proc = self.run_tool(
+            "content", "new", "bad-loc", "--type", "item", "--id", "5301", "--name", "x",
+            "--name-locale", "xx=bad", "--dest", str(dest), "--relink", str(self.relink),
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("locale", proc.stderr)
+        proc = self.run_tool(
+            "content", "new", "bad-levels", "--type", "weapon", "--id", "31006", "--name", "x",
+            "--attack", "82,92", "--kire-type", "1,2,3", "--dest", str(dest), "--relink", str(self.relink),
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("length", proc.stderr.lower())
 
     def test_content_builder_validation(self) -> None:
         dest = self.tmp / "content-mods"

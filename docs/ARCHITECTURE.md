@@ -37,8 +37,10 @@ rmtool/
                 生成后跑 rmod_check
   inspect.py    inspect_target()：解析 mod.ini；WASM 二进制 sections（import/export）解析并与 catalog
                 已知导入交叉核对；Native magic 识别 + 可选 llvm-nm/nm 符号检查；Lua 入口检查；不执行 mod
-  content.py    create_content_mod()：M3 内容构建器（item/armor/weapon）；校验原生 ID/字段，复制 SDK lib/，
-                生成 mod.ini/main.lua（mhgu.item/equipment/weapon + finalize）/README，并调 upstream rmod_check
+  content.py    create_content_mod()：M3 内容构建器（item/armor/weapon；本地化名称/描述、多级武器/防具、可选统计）；
+                校验原生 ID/字段，复制 SDK lib/，生成 mod.ini/main.lua（mhgu.item/equipment/weapon + finalize）/README，并调 upstream rmod_check
+  deps.py       analyze()/format_text()：M3 依赖/版本/冲突/load_order 分析（siblings、范围语法、拓扑顺序、cycles、issues）
+  presets.py    list/get/render_preset() + list/get_template()：M3 27 预设 + 14 模板画廊（纯只读数据/占位符）
   explain.py    TOPICS/explain()/explain_messages()：M3 错误解释知识库（正则+关键词评分；--check 用强匹配优先）；
   locale.py     report()/fill()：M3 本地化；按上游 rmod_check 规则解析 locales/*.ini（LANGS=8 语言、默认/mod 段、
                 #/; 注释、行内注释），报告缺失/多余/空/重复/解析错误，dry-run/--write/--create 追加缺失键
@@ -68,6 +70,8 @@ Relink 与 Monster-Ports 采用同一优先级：
 - **`new --template`**（M1）：`wasm-rust` 生成 `build.py`（仅 Python + cargo；无 `sh`/POSIX 依赖），`Cargo.toml` 包名与 `mod.ini` id/name/wasm 改写为请求的 mod id；预构建 wasm 复制后自动 `rmod_check`。`--kind` 行为保持不变。
 - **`check --json`**（M1）：捕获 `rmod_check.py` 标准输出并解析每个目标的 `errors`/`warnings`；JSON 保留 `returncode`/`ok`/`stdout`/`stderr`；普通模式仍直接透传。
 - **`explain`**（M3）：`explain.py` 内置主题（id/title/patterns/cause/fix/see）；`explain(query)` 按精确 id、id/title 包含、正则 pattern、关键词评分（阈值 8）；`explain --check` 复用 `check` 的 `_parse_check_json`，每个消息优先 score≥30 的主题（最多 3 个）；JSON 输出 `results[].errors/warnings[].topics`；不依赖 Relink（`--check` 除外）。
+- **`deps`**（M3）：`deps.py` 解析 mod.ini 各段 + semver/range（文档/runtime 语法）；`analyze()` 输出报告，`format_text()` 人读；CLI `deps TARGET [--siblings] [--json]`，exit 0/1/2；不依赖 Relink。
+- **`preset`**（M3）：`presets.py` 27 个只读预设 + 模板画廊（覆盖 `templates.TEMPLATES`）；CLI `preset list|show|templates`，`--var KEY=VALUE` 替换 `{{key}}`；错误退出 2。
 - **`locale report/fill`**（M3）：`locale.py` 解析 `locales/<lang>.ini`（与 `rmod_check` 一致：默认 `[mod]` 段、`#`/`;` 注释、空白后行内注释）；`report` 对照 `--ref`（默认 en）输出 JSON/文本，问题退出 1；`fill` 只追加缺失键（不改已有键/空值；`--write` 才写、`--create` 才建文件，追加块带 `# TODO translate`）；不依赖 Relink 检出。
 - **`content new`**（M3）：生成完整 Lua 内容模组到 `<dest>/<mod-id>/`；`main.lua` 通过 `rm.asset_read('lib/mhgu.lua')` 加载上游 helper，声明内容后 `mhgu.finalize()`；原生 ID 校验（item 2991..65534、armor 1287..65535/part 0..4、weapon data_id 256..65535/kind 列表）；Workbench Builder 标签页通过 CLI 调用并显示输出；`--self-test` 生成 item 模组到 `.work/` 校验后清理。
 - **`inspect [--json]`**（M1）：只读静态体检；WASM 解析 import/export section（LEB128/名称/kind；未知 section 跳过），检查 `rmod_init` 导出并按 catalog 已知导入报告未知项；Native 识别 PE/ELF/Mach-O，可选符号工具检查 `rmod_init`；`ok=false` 返回 1。
@@ -103,7 +107,7 @@ Relink 与 Monster-Ports 采用同一优先级：
 
 ## 6. 测试与临时文件
 
-- `make test` 导出 `TMPDIR=$(CURDIR)/.work/tmp`，使用 `unittest` + 临时假 Relink/假 Monster-Ports 目录；不依赖网络/游戏数据/上游仓库。37 tests 覆盖 doctor（含 strict/optional ports）、info、new/list/check/audit/pack 透传与退出码、api 搜索/标题/JSON、ports info/list/check/render/reserve/build/menu/map-port/run 与未知工具错误、catalog 各 section/过滤/未知 section、模板（lua 别名、wasm-rust 跨平台生成、Lua 示例模板、冲突与缺失参数）、`check --json` 解析与退出码、`inspect`（WASM 正常/未知导入/缺 rmod_init/坏 magic/缺文件、Lua、Native 格式）、`ports list --json` 解析、content builder（item/armor/weapon 生成与参数校验）、locale report/fill（缺失/空值/重复/未知语言/创建/校验）、explain 主题匹配/--list/--check（强匹配与未命中）、含空格路径。
+- `make test` 导出 `TMPDIR=$(CURDIR)/.work/tmp`，使用 `unittest` + 临时假 Relink/假 Monster-Ports 目录；不依赖网络/游戏数据/上游仓库。171 tests 覆盖 doctor（含 strict/optional ports）、info、new/list/check/audit/pack 透传与退出码、api 搜索/标题/JSON、ports info/list/check/render/reserve/build/menu/map-port/run 与未知工具错误、catalog 各 section/过滤/未知 section、模板（lua 别名、wasm-rust 跨平台生成、Lua 示例模板、冲突与缺失参数）、`check --json` 解析与退出码、`inspect`（WASM 正常/未知导入/缺 rmod_init/坏 magic/缺文件、Lua、Native 格式）、`ports list --json` 解析、content builder（item/armor/weapon + 本地化/多级/校验，独立 26 tests）、deps 模块 31 tests、presets 74 tests、locale report/fill、explain 主题匹配/--list/--check、CLI deps/preset/content 新参数、含空格路径。
 - 仓库 `.work/` 为 gitignore 的本地工作目录（临时文件/日志），不提交。
 - 不用 `/tmp` 存构建/测试大文件；本地开发请把 `TMPDIR`/输出目录放在 `.work/` 下（`Makefile` 已设置）。
 
