@@ -19,3 +19,8 @@
   - `content new m3-weapon --type weapon --id 31001 ... --weapon-kind gs --attack 82 --kire-type 1 --price 200 --rarity 2 --model-id 1` → `rmod_check 0/0`；生成 `main.lua` 含 `kind = "gs", data_id = 31001, native = true`、`levels = { { attack = 82, kire_type = 1 } }`、`mhgu.finalize()`。
 - Workbench `--self-test --ports <Monster-Ports>`：`… pack=signed install=ok launch=ok builder=ok api_matches=12 ports=6 ports_check=ok ports_render=ok ports_cmd=ok`；离屏截图（10 标签）通过。
 - 未验证：生成模组在游戏内的实际注册/数值/图标/工房行为（需要游戏与合法存档；只做静态 `rmod_check`/`inspect`）；构建器仅覆盖 item/armor/weapon 基础字段（不含风格/控制器/任务/地图/怪物/护石/预设）。
+
+## 跨平台 CI（M3 首版提交 `92343f9`）
+
+- 临时个人镜像 `MEKCCK/rm-tools-ci`：`RM Workbench build` run **`52541900241`**：**ubuntu-latest + windows-latest 均 success**（构建 + `--self-test` 含 `builder=ok`：生成 item 内容模组到 `.work/` 校验后清理）；`RM tools tests` run **`52541900365`**：6/6 jobs success（33 tests）。临时仓库已删除。
+- 本地 Linux：33 tests OK；真实 Relink item/armor/weapon 生成 + `rmod_check 0/0`；`.work/` 清理；`/tmp` 无我方文件。
