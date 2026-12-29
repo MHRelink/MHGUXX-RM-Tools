@@ -112,7 +112,6 @@ constexpr auto table_flags = ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInne
 
 bool DepsPanel::report(const BridgeOptions& bridge, const std::vector<std::string>& mods) {
     paths = mods;
-    sdk = bridge.relink;
     rows.clear();
     disabled = 0;
     copied_until = 0;
@@ -124,7 +123,7 @@ bool DepsPanel::report(const BridgeOptions& bridge, const std::vector<std::strin
     }
     // Pass all scanned folders, including nested projects, without discovering
     // additional siblings. A preflight with problems still returns valid JSON.
-    std::vector<std::string> args = {"deps", "--json", "--"};
+    std::vector<std::string> args = {"load-plan", "--json", "--"};
     args.insert(args.end(), mods.begin(), mods.end());
     int code = -1;
     json result;
@@ -137,7 +136,7 @@ bool DepsPanel::report(const BridgeOptions& bridge, const std::vector<std::strin
             error = exc.what();
         }
     }
-    log += "[deps] " + std::to_string(mods.size()) + " mods (rc=" + std::to_string(code) + ")";
+    log += "[load-plan] " + std::to_string(mods.size()) + " mods (rc=" + std::to_string(code) + ")";
     if (!valid) {
         if (result.contains("error") && result.at("error").is_string()) error = field(result, "error");
         if (error.empty()) error = "Invalid dependency report from rmtool.";
@@ -222,9 +221,9 @@ void DepsPanel::draw_edges(float height, Translator tr) const {
 }
 
 void DepsPanel::draw(const BridgeOptions& bridge, const std::vector<std::string>& mods, Translator tr) {
-    if ((!data.is_null() || !error.empty()) && (paths != mods || sdk != bridge.relink))
+    if ((!data.is_null() || !error.empty()) && paths != mods)
         *this = DepsPanel{};
-    const bool unavailable = mods.empty() || bridge.relink.empty();
+    const bool unavailable = mods.empty();
     ImGui::BeginDisabled(unavailable);
     if (ImGui::Button(tr("Check workspace", "检查工作区"))) report(bridge, mods);
     if (ImGui::IsItemHovered())
@@ -232,8 +231,8 @@ void DepsPanel::draw(const BridgeOptions& bridge, const std::vector<std::string>
                                    "按已保存的 mod.ini 和 enabled.txt 静态预检，不运行模组代码。"));
     ImGui::EndDisabled();
     if (unavailable) {
-        ImGui::TextWrapped("%s", tr("Choose a trusted Relink checkout and load a workspace with mod.ini files.",
-                                   "请选择可信的 Relink 源码目录，并加载包含 mod.ini 的工作区。"));
+        ImGui::TextWrapped("%s", tr("Load a workspace with mod.ini files.",
+                                   "请加载包含 mod.ini 的工作区。"));
         return;
     }
     if (data.is_null()) {

@@ -1,9 +1,11 @@
 // RM Workbench - desktop authoring shell for MHGUXX-Relink Runtime Mods (RM API).
 //
-// M2 first slice: project/mod list, mod.ini editor, Check/Inspect diagnostics,
-// API catalog browser and command log.  All SDK/catalog logic is delegated to
-// the Python `rmtool` CLI (JSON); the workbench itself never copies game data
-// or executes mod code.
+// M2 first slice + M3: project/mod list, mod.ini editor, Check/Inspect/Audit
+// diagnostics, API catalog browser (with pasteable snippets), content builder,
+// pack/install/run loop, Monster-Ports helper (registry + build-port form) and
+// the Diagnostics tab (explain --check, locale report/fill, deps).  All
+// SDK/catalog logic is delegated to the Python `rmtool` CLI (JSON); the
+// workbench itself never copies game data or executes mod code.
 
 #include <algorithm>
 #include <cctype>
@@ -13,6 +15,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <mutex>
 #include <string>
@@ -101,9 +104,26 @@ struct AppState {
     bool ports_loaded = false;
     std::string ports_output;
     std::string catalog_selected;
+    std::string catalog_selected_section;
     json api_result;
     bool api_ran = false;
     std::string api_error;
+    json explain_result;
+    bool explain_ran = false;
+    std::string explain_error;
+    json locale_report;
+    bool locale_ran = false;
+    std::string locale_error;
+    json locale_fill_result;
+    bool locale_fill_ran = false;
+    bool locale_fill_write = false;
+    std::string locale_fill_error;
+    json deps_result;
+    bool deps_ran = false;
+    bool deps_available = true;
+    std::string deps_error;
+    std::map<std::string, json> explain_topic_cache;
+    std::string diag_mod;
     std::string relink_exe;
     std::string game_dir;
     bool overwrite_installed = false;
@@ -126,10 +146,17 @@ struct AppState {
     bool open_check = false;
     std::string open_builder;
     int active_tab = 0;
+    int pending_tab = -1;
     bool light_theme = false;
     std::string ports_mods;
     std::string ports_hunts_out;
     std::string ports_command;
+    std::string ports_build_module;
+    std::string ports_build_root;
+    std::string ports_build_sdk;
+    std::string ports_build_cc;
+    std::string ports_build_ndk;
+    std::string ports_build_out;
     std::string builder_type = "item";
     std::string builder_mod_id = "my-item";
     std::string builder_native_id = "5301";
@@ -163,6 +190,7 @@ const char* kCatalogSections[] = {"All", "hooks", "events", "exports", "wasm_imp
 
 void append_log(AppState& state, const std::string& text);
 std::string timestamp_now();
+void reset_diagnostics(AppState& state);
 
 enum class DialogTarget { Relink = 0, Workspace = 1, Ports = 2, Executable = 3, GameDir = 4, Editor = 5, PackKey = 6, PackPub = 7, BuilderDest, BatchSpec };
 SDL_Window* g_window = nullptr;
@@ -441,6 +469,7 @@ void save_file(AppState& state) {
     state.check_ran = false;
     if (state.selected_file == "mod.ini" || state.selected_file == "enabled.txt") state.deps = {};
     if (state.selected_file.rfind("locales/", 0) == 0) state.locale = {};
+    reset_diagnostics(state);
     state.status = "saved " + state.selected_file;
     append_log(state, "[save file] " + path.u8string());
 }
@@ -502,6 +531,7 @@ void load_manifest(AppState& state) {
     state.check_ran = false;
     state.audit_ran = false;
     state.pack_ran = false;
+    reset_diagnostics(state);
     state.inspect_result = json();
     state.check_result = json();
     state.audit_result = json();
@@ -665,6 +695,30 @@ void run_ports_list(AppState& state) {
     state.ports_result = result;
     state.ports_loaded = true;
     const size_t count = result.contains("modules") && result["modules"].is_array() ? result["modules"].size() : 0;
+    if (state.ports_build_module.empty() && result.contains("modules") && result["modules"].is_array()) {
+        std::string fallback;
+        std::error_code ec;
+        for (const auto& row : result["modules"]) {
+            if (!row.is_object()) continue;
+            const std::string name = row.value("module", "");
+            if (name.empty()) continue;
+            if (fallback.empty()) fallback = name;
+            // Prefer a module that Monster-Ports can actually build (tools/build_port.py
+            // discovers ports/<module>/recipe.py); registry-only entries would be rejected.
+            if (!state.bridge.ports.empty() && fs::is_regular_file(fs::u8path(state.bridge.ports) / "ports" / name / "recipe.py", ec)) {
+                state.ports_build_module = name;
+                break;
+            }
+        }
+        if (state.ports_build_module.empty()) state.ports_build_module = fallback;
+    }
+    if (state.ports_build_sdk.empty() && !state.bridge.relink.empty()) {
+        std::error_code ec;
+        const fs::path runtime = fs::u8path(state.bridge.relink) / "runtime";
+        if (fs::is_regular_file(runtime / "mod_native.h", ec)) {
+            state.ports_build_sdk = runtime.lexically_normal().u8string();
+        }
+    }
     state.status = "ports modules: " + std::to_string(count);
     append_log(state, "[ports] loaded " + std::to_string(count) + " module(s) from " + state.bridge.ports);
 }
@@ -687,6 +741,422 @@ void run_api_search(AppState& state, const std::string& query) {
     const size_t count = result.contains("matches") && result["matches"].is_array() ? result["matches"].size() : 0;
     state.status = "api matches: " + std::to_string(count);
     append_log(state, "[api] \"" + query + "\" -> " + std::to_string(count) + " match(es)");
+}
+
+// --------------------------------------------------------------------------- M3 diagnostics helpers (explain / locale / deps / snippet)
+
+std::string trim_copy(const std::string& value) {
+    size_t begin = 0;
+    size_t end = value.size();
+    while (begin < end && (value[begin] == ' ' || value[begin] == '\t' || value[begin] == '\r' || value[begin] == '\n')) ++begin;
+    while (end > begin && (value[end - 1] == ' ' || value[end - 1] == '\t' || value[end - 1] == '\r' || value[end - 1] == '\n')) --end;
+    return value.substr(begin, end - begin);
+}
+
+// The rmtool JSON contract occasionally uses null for absent optional strings
+// (e.g. deps edges[].issue / installed_version), so read strings/bools safely.
+std::string json_string(const json& object, const char* key, const std::string& fallback = std::string()) {
+    if (!object.is_object() || !object.contains(key)) return fallback;
+    const json& value = object[key];
+    return value.is_string() ? value.get<std::string>() : fallback;
+}
+
+bool json_bool(const json& object, const char* key, bool fallback) {
+    if (!object.is_object() || !object.contains(key)) return fallback;
+    const json& value = object[key];
+    return value.is_boolean() ? value.get<bool>() : fallback;
+}
+
+// run_rmtool_json() reports invalid JSON as "invalid JSON from ...: <exception>
+// --- output --- <merged stdout/stderr>"; for the UI show the CLI's own friendly
+// error line (e.g. "rmtool: error: argument COMMAND: invalid choice: 'deps'")
+// instead of the JSON parse exception.
+std::string cli_error_summary(const std::string& error) {
+    std::string text = error;
+    const std::string marker = "--- output ---";
+    const size_t marker_pos = text.find(marker);
+    if (marker_pos != std::string::npos) text = text.substr(marker_pos + marker.size());
+    std::vector<std::string> lines;
+    std::istringstream stream(text);
+    std::string line;
+    while (std::getline(stream, line)) {
+        const std::string trimmed = trim_copy(line);
+        if (!trimmed.empty()) lines.push_back(trimmed);
+    }
+    for (const std::string& item : lines) {
+        if (item.rfind("rmtool: error:", 0) == 0) return clip_output(item, 600);
+    }
+    for (const std::string& item : lines) {
+        if (item.rfind("rmtool:", 0) == 0) return clip_output(item, 600);
+    }
+    if (!lines.empty()) {
+        if (lines.front().rfind("Traceback", 0) == 0) return clip_output(lines.back(), 600);
+        if (lines.front().rfind("usage:", 0) != 0) return clip_output(lines.front(), 600);
+    }
+    return clip_output(trim_copy(error), 600);
+}
+
+// True when the CLI itself does not know the subcommand (e.g. `rmtool deps`
+// before it is wired); argparse exits 2 with usage + "invalid choice" on stderr.
+bool cli_command_missing(const std::string& error) {
+    return error.find("invalid choice") != std::string::npos || error.find("unrecognized arguments") != std::string::npos ||
+           error.find("No module named") != std::string::npos || error.find("unknown command") != std::string::npos;
+}
+
+// Quote one value for the workbench's custom ports command line so that
+// split_command_line() returns it unchanged (handles spaces, quotes and
+// Windows-style backslashes; paths with backslashes are single-quoted because
+// the splitter keeps backslashes literal inside single quotes).
+std::string quote_port_arg(const std::string& value) {
+    bool needs_quotes = false;
+    for (char c : value) {
+        if (c == ' ' || c == '\t' || c == '"' || c == '\'' || c == '\\') {
+            needs_quotes = true;
+            break;
+        }
+    }
+    if (!needs_quotes) return value;
+    if (value.find('\\') != std::string::npos && value.find('\'') == std::string::npos) {
+        return "'" + value + "'";
+    }
+    std::string out = "\"";
+    for (char c : value) {
+        if (c == '"' || c == '\\') out += '\\';
+        out += c;
+    }
+    out += '"';
+    return out;
+}
+
+// Build the `build <module> [--root ...]` command from the Ports form fields.
+// Only non-empty fields are appended; the command is placed in ports_command
+// for review/edit before Run build.  Flags match Monster-Ports tools/build_port.py:
+//   build MODULE --root DIR --sdk DIR --cc PATH --ndk DIR --out DIR
+bool build_ports_command(AppState& state) {
+    const std::string module = trim_copy(state.ports_build_module);
+    if (module.empty()) {
+        state.status = "build module required";
+        append_log(state, "[ports build] enter a module (e.g. pink-rathian); modules come from Monster-Ports ports/*/recipe.py");
+        return false;
+    }
+    std::string command = "build " + quote_port_arg(module);
+    auto append_field = [&](const char* flag, const std::string& raw) {
+        const std::string value = trim_copy(raw);
+        if (value.empty()) return;
+        command += " ";
+        command += flag;
+        command += " ";
+        command += quote_port_arg(value);
+    };
+    append_field("--root", state.ports_build_root);
+    append_field("--sdk", state.ports_build_sdk);
+    append_field("--cc", state.ports_build_cc);
+    append_field("--ndk", state.ports_build_ndk);
+    append_field("--out", state.ports_build_out);
+    state.ports_command = command;
+    return true;
+}
+
+// Build the pasteable snippet for the selected API catalog entry.  The section
+// is recorded when the entry is selected in the list; catalog list text that
+// combines fields (wasm declaration, manifest sample) is split back out.
+std::string catalog_snippet(const std::string& section, const std::string& selected) {
+    if (section == "hooks") {
+        return "rm.hook(\"" + selected + "\", rm.BEFORE, 0, function(call)\n  -- TODO\n  rm.call_next(call)\nend)";
+    }
+    if (section == "events") {
+        return "rm.event(\"" + selected + "\", 0, function(kind)\n  -- TODO\nend)";
+    }
+    if (section == "lua_api") {
+        if (selected.rfind("rm.", 0) == 0) return selected;
+        return "-- TODO: rm support for " + selected;
+    }
+    if (section == "wasm_imports") {
+        const std::string sep = "  -  ";
+        const size_t pos = selected.find(sep);
+        return pos == std::string::npos ? selected : selected.substr(pos + sep.size());
+    }
+    if (section == "manifest") {
+        const size_t pos = selected.find(" = ");
+        if (pos == std::string::npos) return selected;
+        std::string sample = selected.substr(pos + 3);
+        static const std::string required_suffix = "   (required)";
+        if (sample.size() > required_suffix.size() &&
+            sample.compare(sample.size() - required_suffix.size(), required_suffix.size(), required_suffix) == 0) {
+            sample.erase(sample.size() - required_suffix.size());
+        }
+        return sample;
+    }
+    return selected;  // exports, content_fields, and unknown/default sections
+}
+
+void reset_diagnostics(AppState& state) {
+    state.explain_ran = false;
+    state.explain_result = json();
+    state.explain_error.clear();
+    state.locale_ran = false;
+    state.locale_report = json();
+    state.locale_error.clear();
+    state.locale_fill_ran = false;
+    state.locale_fill_write = false;
+    state.locale_fill_result = json();
+    state.locale_fill_error.clear();
+    state.deps_ran = false;
+    state.deps_result = json();
+    state.deps_available = true;
+    state.deps_error.clear();
+    state.diag_mod.clear();
+}
+
+json fetch_explain_topic(AppState& state, const std::string& id) {
+    auto cached = state.explain_topic_cache.find(id);
+    if (cached != state.explain_topic_cache.end()) return cached->second;
+    json picked = nullptr;
+    if (!id.empty()) {
+        json result;
+        int code = 0;
+        std::string error;
+        if (rmwb::run_rmtool_json(state.bridge, {"explain", id, "--json"}, result, code, error) &&
+            result.is_object() && result.contains("matches") && result["matches"].is_array() && !result["matches"].empty()) {
+            picked = result["matches"][0];
+        } else {
+            append_log(state, "[explain] fallback lookup for topic '" + id + "' failed" + (error.empty() ? "" : ": " + clip_output(error, 300)));
+        }
+    }
+    state.explain_topic_cache[id] = picked;
+    return picked;
+}
+
+// explain --check normally includes cause/fix/see per topic; if a topic lacks
+// them, fall back to `rmtool explain <id> --json` and fill the missing fields.
+void enrich_explain_topics(AppState& state, json& result) {
+    if (!result.is_object() || !result.contains("results") || !result["results"].is_array()) return;
+    for (auto& entry : result["results"]) {
+        if (!entry.is_object()) continue;
+        for (const char* kind : {"errors", "warnings"}) {
+            if (!entry.contains(kind) || !entry[kind].is_array()) continue;
+            for (auto& item : entry[kind]) {
+                if (!item.is_object() || !item.contains("topics") || !item["topics"].is_array()) continue;
+                for (auto& topic : item["topics"]) {
+                    if (!topic.is_object()) continue;
+                    const bool has_cause = topic.contains("cause") && topic["cause"].is_string() && !topic["cause"].get<std::string>().empty();
+                    const bool has_fix = topic.contains("fix") && topic["fix"].is_string() && !topic["fix"].get<std::string>().empty();
+                    if (has_cause && has_fix) continue;
+                    const std::string id = topic.value("id", "");
+                    if (id.empty()) continue;
+                    const json detail = fetch_explain_topic(state, id);
+                    if (!detail.is_object()) continue;
+                    for (const char* field : {"title", "cause", "fix", "see"}) {
+                        const bool missing = !topic.contains(field) ||
+                                             (topic[field].is_string() && topic[field].get<std::string>().empty()) ||
+                                             (topic[field].is_array() && topic[field].empty());
+                        if (missing && detail.contains(field)) topic[field] = detail[field];
+                    }
+                }
+            }
+        }
+    }
+}
+
+// `rmtool explain --check MOD --json` returns exit 1 when errors are found but
+// still emits valid JSON.  rmwb::run_rmtool_json() returns true whenever stdout
+// parses as JSON (exit code is reported separately), so non-zero exits with
+// valid JSON are handled here rather than treated as failures.
+bool fetch_explain_check(AppState& state, const std::string& mod, json& result, int& exit_code, std::string& error) {
+    result = json();
+    error.clear();
+    exit_code = 0;
+    if (!rmwb::run_rmtool_json(state.bridge, {"explain", "--check", mod, "--json"}, result, exit_code, error)) {
+        result = json();
+        return false;
+    }
+    enrich_explain_topics(state, result);
+    return true;
+}
+
+bool run_explain_check(AppState& state) {
+    state.explain_ran = true;
+    state.explain_result = json();
+    state.explain_error.clear();
+    if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) {
+        state.explain_error = "no mod selected";
+        state.status = "no mod selected";
+        return false;
+    }
+    const std::string mod = state.mods[state.selected];
+    json result;
+    int code = 0;
+    std::string error;
+    if (!fetch_explain_check(state, mod, result, code, error)) {
+        state.explain_error = error;
+        state.status = "explain failed";
+        append_log(state, "[explain] " + error);
+        return false;
+    }
+    state.explain_result = result;
+    const bool ok = result.value("ok", false);
+    state.status = ok ? "explain check OK" : "explain reported errors";
+    append_log(state, "[explain] " + fs::u8path(mod).filename().u8string() + (ok ? ": OK" : ": errors (rc=" + std::to_string(code) + ")"));
+    return true;
+}
+
+bool fetch_locale_report(AppState& state, const std::string& mod, json& result, int& exit_code, std::string& error) {
+    result = json();
+    error.clear();
+    exit_code = 0;
+    if (!rmwb::run_rmtool_json(state.bridge, {"locale", "report", mod, "--json"}, result, exit_code, error)) {
+        result = json();
+        return false;
+    }
+    return true;
+}
+
+bool run_locale_report(AppState& state) {
+    state.locale_ran = true;
+    state.locale_report = json();
+    state.locale_error.clear();
+    if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) {
+        state.locale_error = "no mod selected";
+        state.status = "no mod selected";
+        return false;
+    }
+    const std::string mod = state.mods[state.selected];
+    json result;
+    int code = 0;
+    std::string error;
+    if (!fetch_locale_report(state, mod, result, code, error)) {
+        state.locale_error = error;
+        state.status = "locale report failed";
+        append_log(state, "[locale report] " + error);
+        return false;
+    }
+    state.locale_report = result;
+    const bool ok = result.value("ok", false);
+    state.status = ok ? "locale report OK" : "locale report found issues";
+    append_log(state, "[locale report] " + fs::u8path(mod).filename().u8string() + (ok ? ": OK" : ": issues (rc=" + std::to_string(code) + ")"));
+    return true;
+}
+
+bool fetch_locale_fill(AppState& state, const std::string& mod, bool write, json& result, int& exit_code, std::string& error) {
+    result = json();
+    error.clear();
+    exit_code = 0;
+    std::vector<std::string> args = {"locale", "fill", mod};
+    if (write) args.push_back("--write");
+    args.push_back("--json");
+    if (!rmwb::run_rmtool_json(state.bridge, args, result, exit_code, error) ||
+        exit_code != 0 || !result.is_object() || !result.value("ok", false) ||
+        result["write"] != write || !result["changes"].is_object()) {
+        if (error.empty()) error = result.contains("errors") ? result["errors"].dump() : result.dump();
+        result = json();
+        return false;
+    }
+    return true;
+}
+
+size_t diagnostic_additions(const AppState& state) {
+    const auto& plan = state.locale_fill_result;
+    if (state.locale_fill_write || !plan.is_object() || !plan.contains("changes")) return 0;
+    size_t count = 0;
+    for (const auto& change : plan.at("changes")) {
+        if (change.contains("added")) count += change.at("added").size();
+    }
+    return count;
+}
+
+bool run_locale_fill(AppState& state, bool write) {
+    if (write) {
+        if (!diagnostic_additions(state) ||
+            (state.file_modified && state.selected_file.rfind("locales/", 0) == 0)) return false;
+        const auto approved = state.locale_fill_result;
+        if (!run_locale_fill(state, false)) return false;
+        if (approved != state.locale_fill_result) {
+            state.status = tr("Preview changed. Review before writing.", "预览已变化，请重新核对后再写入。");
+            append_log(state, "[locale fill] " + state.status);
+            return false;
+        }
+    }
+    state.locale_fill_ran = true;
+    state.locale_fill_write = write;
+    state.locale_fill_result = json();
+    state.locale_fill_error.clear();
+    if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) {
+        state.locale_fill_error = "no mod selected";
+        state.status = "no mod selected";
+        return false;
+    }
+    const std::string mod = state.mods[state.selected];
+    json result;
+    int code = 0;
+    std::string error;
+    if (!fetch_locale_fill(state, mod, write, result, code, error)) {
+        state.locale_fill_error = error;
+        state.status = write ? "locale fill (write) failed" : "locale fill (dry-run) failed";
+        append_log(state, std::string("[locale fill ") + (write ? "write" : "dry-run") + "] " + error);
+        return false;
+    }
+    state.locale_fill_result = result;
+    const bool changed = result.value("changed", false);
+    append_log(state, std::string("[locale fill ") + (write ? "write" : "dry-run") + "] " + fs::u8path(mod).filename().u8string() +
+                           (changed ? ": files updated" : (write ? ": nothing to do" : ": dry-run, nothing written")));
+    if (write) {
+        state.locale = {};
+        scan_mod_files(state, true);
+        state.check_ran = state.audit_ran = state.inspect_ran = state.pack_ran = false;
+        const bool refreshed = run_locale_report(state);
+        if (refreshed) {
+            state.status = changed ? "locale filled; report refreshed" : "locale fill: nothing to do; report refreshed";
+            append_log(state, "[locale fill] report re-run after write");
+        }
+    } else {
+        state.status = "locale fill dry-run complete";
+    }
+    return true;
+}
+
+bool run_deps_check(AppState& state) {
+    state.deps_ran = true;
+    state.deps_result = json();
+    state.deps_error.clear();
+    state.deps_available = true;
+    if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) {
+        state.deps_error = "no mod selected";
+        state.deps_available = false;
+        state.status = "no mod selected";
+        return false;
+    }
+    const std::string mod = state.mods[state.selected];
+    json result;
+    int code = 0;
+    std::string error;
+    // `rmtool deps MOD --json`: exit 0 when ok, 1 when dependency issues are
+    // found, still valid JSON; exit 2 / stderr when the command is unavailable.
+    if (!rmwb::run_rmtool_json(state.bridge, {"deps", mod, "--json"}, result, code, error)) {
+        state.deps_available = !cli_command_missing(error);
+        state.deps_error = error;
+        state.status = state.deps_available ? "deps failed" : "deps unavailable";
+        append_log(state, "[deps] " + error);
+        return false;
+    }
+    state.deps_result = result;
+    const bool ok = result.value("ok", false);
+    state.status = ok ? "deps OK" : "deps reported issues";
+    append_log(state, "[deps] " + fs::u8path(mod).filename().u8string() + (ok ? ": OK" : ": issues (rc=" + std::to_string(code) + ")"));
+    return true;
+}
+
+void run_all_diagnostics(AppState& state) {
+    reset_diagnostics(state);
+    if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) {
+        state.status = "no mod selected";
+        return;
+    }
+    state.diag_mod = state.mods[state.selected];
+    run_explain_check(state);
+    run_locale_report(state);
+    run_deps_check(state);
+    state.status = "diagnostics refreshed";
+    append_log(state, "[diagnostics] refreshed for " + fs::u8path(state.mods[state.selected]).filename().u8string());
 }
 
 void run_keygen(AppState& state) {
@@ -1095,6 +1565,14 @@ int self_test(AppState& state) {
     }
     if (fs::is_regular_file(fs::u8path(state.mods[chosen]) / "locales" / "en.ini") &&
         !state.locale.self_test(state.bridge, state.mods[chosen])) return 1;
+    // Scratch space for self-test artifacts (always under .work; never /tmp).
+    std::error_code ec;
+    const fs::path selftest_dir = fs::current_path(ec) / ".work" / "workbench-selftest";
+    if (ec) {
+        std::fprintf(stderr, "self-test: cannot resolve cwd for scratch output\n");
+        return 1;
+    }
+    fs::create_directories(selftest_dir, ec);
     run_inspect(state);
     if (!state.inspect_ran || !state.inspect_result.is_object() || !state.inspect_result.value("ok", false)) {
         std::fprintf(stderr, "self-test: inspect failed for %s\n", state.mods[chosen].c_str());
@@ -1116,16 +1594,195 @@ int self_test(AppState& state) {
         std::fprintf(stderr, "self-test: api search failed%s\n", state.api_error.empty() ? "" : (": " + state.api_error).c_str());
         return 1;
     }
+    // M3 helpers: pasteable catalog snippets + Ports build-form command (pure, no subprocess).
+    {
+        struct SnippetCase {
+            const char* section;
+            const char* selected;
+            const char* expected;
+        };
+        const SnippetCase snippet_cases[] = {
+            {"hooks", "game.actor.draw",
+             "rm.hook(\"game.actor.draw\", rm.BEFORE, 0, function(call)\n  -- TODO\n  rm.call_next(call)\nend)"},
+            {"events", "game.actor.draw", "rm.event(\"game.actor.draw\", 0, function(kind)\n  -- TODO\nend)"},
+            {"lua_api", "AFTER", "-- TODO: rm support for AFTER"},
+            {"lua_api", "rm.call_next", "rm.call_next"},
+            {"wasm_imports", "rm_log  -  extern void rm_log(int level, const char *msg, int len)",
+             "extern void rm_log(int level, const char *msg, int len)"},
+            {"manifest", "[mod] id = my-mod   (required)", "my-mod"},
+            {"manifest", "[mod] name = My Mod", "My Mod"},
+            {"exports", "runtime_mods_init", "runtime_mods_init"},
+            {"content_fields", "items", "items"},
+            {"", "fallback text", "fallback text"},
+        };
+        for (const SnippetCase& item : snippet_cases) {
+            const std::string actual = catalog_snippet(item.section, item.selected);
+            if (actual != item.expected) {
+                std::fprintf(stderr, "self-test: catalog snippet mismatch for [%s] %s: got '%s'\n", item.section, item.selected, actual.c_str());
+                return 1;
+            }
+        }
+        state.ports_build_module = "pink-rathian";
+        state.ports_build_root = "/assets";
+        state.ports_build_sdk = "/relink/runtime";
+        state.ports_build_cc = "x86_64-w64-mingw32-gcc";
+        state.ports_build_ndk = "/ndk";
+        state.ports_build_out = "/out/pink";
+        if (!build_ports_command(state) ||
+            state.ports_command != "build pink-rathian --root /assets --sdk /relink/runtime --cc x86_64-w64-mingw32-gcc --ndk /ndk --out /out/pink") {
+            std::fprintf(stderr, "self-test: ports build form command mismatch: %s\n", state.ports_command.c_str());
+            return 1;
+        }
+        state.ports_build_root = "C:\\assets root";
+        state.ports_build_sdk.clear();
+        state.ports_build_cc.clear();
+        state.ports_build_ndk.clear();
+        state.ports_build_out.clear();
+        if (!build_ports_command(state) || state.ports_command != "build pink-rathian --root 'C:\\assets root'") {
+            std::fprintf(stderr, "self-test: ports build form quoting mismatch: %s\n", state.ports_command.c_str());
+            return 1;
+        }
+        state.ports_build_module.clear();
+        state.ports_build_root.clear();
+        state.ports_command = "sentinel";
+        if (build_ports_command(state) || state.ports_command != "sentinel") {
+            std::fprintf(stderr, "self-test: ports build form accepted an empty module or clobbered the command\n");
+            return 1;
+        }
+        state.ports_command.clear();
+    }
+    // Explain: clean check (hello-f1) + error path with non-zero exit and valid JSON.
+    run_explain_check(state);
+    if (!state.explain_ran || !state.explain_result.is_object() || !state.explain_result.value("ok", false) ||
+        !state.explain_result.contains("results") || !state.explain_result["results"].is_array() ||
+        state.explain_result["results"].empty()) {
+        std::fprintf(stderr, "self-test: explain check failed: %s\n", state.explain_error.empty() ? "unexpected result" : state.explain_error.c_str());
+        return 1;
+    }
+    {
+        const fs::path bad_mod = selftest_dir / "explain-bad";
+        fs::remove_all(bad_mod, ec);
+        fs::create_directories(bad_mod, ec);
+        write_text_file(bad_mod / "mod.ini",
+                        "[mod]\nid = wrong-name\nname = Broken\nversion = 1.0.0\nkind = lua\napi = 1\ngame = 1.4.0\nlua = main.lua\n");
+        write_text_file(bad_mod / "main.lua", "-- broken\n");
+        json bad_result;
+        int bad_code = 0;
+        std::string bad_error;
+        const bool fetched = fetch_explain_check(state, bad_mod.u8string(), bad_result, bad_code, bad_error);
+        fs::remove_all(bad_mod, ec);
+        if (!fetched) {
+            std::fprintf(stderr, "self-test: explain --check error path failed: %s\n", bad_error.c_str());
+            return 1;
+        }
+        if (bad_result.value("ok", true) || bad_code == 0) {
+            std::fprintf(stderr, "self-test: explain --check error path did not report errors (rc=%d)\n", bad_code);
+            return 1;
+        }
+        bool saw_topic = false;
+        if (bad_result.contains("results") && bad_result["results"].is_array()) {
+            for (const auto& entry : bad_result["results"]) {
+                if (!entry.is_object()) continue;
+                for (const char* kind : {"errors", "warnings"}) {
+                    if (!entry.contains(kind) || !entry[kind].is_array()) continue;
+                    for (const auto& item : entry[kind]) {
+                        if (!item.is_object() || !item.contains("topics") || !item["topics"].is_array()) continue;
+                        for (const auto& topic : item["topics"]) {
+                            if (topic.is_object() && !topic.value("id", "").empty() && !topic.value("cause", "").empty() &&
+                                !topic.value("fix", "").empty()) {
+                                saw_topic = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!saw_topic) {
+            std::fprintf(stderr, "self-test: explain --check error path produced no topic with cause/fix\n");
+            return 1;
+        }
+    }
+    // Locale: report on the selected example (hello-f1 ships en/zh) + report/fill
+    // ((dry-run) and explicit write) against a temporary copy so upstream is untouched.
+    run_locale_report(state);
+    if (fs::is_directory(fs::u8path(state.mods[chosen]) / "locales", ec)) {
+        if (!state.locale_ran || !state.locale_report.is_object() || !state.locale_report.value("ok", false) ||
+            state.locale_report.value("key_count", 0) <= 0) {
+            std::fprintf(stderr, "self-test: locale report failed: %s\n", state.locale_error.empty() ? "unexpected result" : state.locale_error.c_str());
+            return 1;
+        }
+    }
+    {
+        const fs::path loc_mod = selftest_dir / "locale-mod";
+        fs::remove_all(loc_mod, ec);
+        fs::create_directories(loc_mod / "locales", ec);
+        write_text_file(loc_mod / "mod.ini",
+                        "[mod]\nid = locale-mod\nname = Locale Test\nversion = 1.0.0\nkind = lua\napi = 1\ngame = 1.4.0\nlua = main.lua\n");
+        write_text_file(loc_mod / "main.lua", "-- locale test\n");
+        write_text_file(loc_mod / "locales" / "en.ini", "name = Locale Test\nlabel.hello = Hello\nhelp.hello = Says hello\n");
+        write_text_file(loc_mod / "locales" / "zh.ini", "name = Locale Test ZH\nlabel.hello = Hello ZH\n");
+        const fs::path zh_path = loc_mod / "locales" / "zh.ini";
+        const std::string before = read_text_file(zh_path);
+        json bad_report;
+        int bad_code = 0;
+        std::string bad_error;
+        if (!fetch_locale_report(state, loc_mod.u8string(), bad_report, bad_code, bad_error) ||
+            bad_report.value("ok", true) || bad_code == 0) {
+            std::fprintf(stderr, "self-test: locale report error path failed (rc=%d): %s\n", bad_code, bad_error.c_str());
+            return 1;
+        }
+        json dry;
+        int dry_code = 0;
+        std::string dry_error;
+        const bool dry_ok = fetch_locale_fill(state, loc_mod.u8string(), false, dry, dry_code, dry_error);
+        const std::string after_dry = read_text_file(zh_path);
+        if (!dry_ok || !dry.value("ok", false) || dry.value("changed", true) || dry.value("write", true) ||
+            after_dry != before || !dry.contains("changes") || !dry["changes"].is_object() || !dry["changes"].contains("zh") ||
+            dry["changes"]["zh"].value("status", "") != "would-update" || !dry["changes"]["zh"].contains("added") ||
+            !dry["changes"]["zh"]["added"].is_array() || dry["changes"]["zh"]["added"].empty()) {
+            std::fprintf(stderr, "self-test: locale fill dry-run failed: %s\n", dry_error.c_str());
+            return 1;
+        }
+        json written;
+        int write_code = 0;
+        std::string write_error;
+        const bool write_ok = fetch_locale_fill(state, loc_mod.u8string(), true, written, write_code, write_error);
+        const std::string after_write = read_text_file(zh_path);
+        if (!write_ok || !written.value("ok", false) || !written.value("changed", false) ||
+            after_write == before || after_write.find("help.hello") == std::string::npos) {
+            std::fprintf(stderr, "self-test: locale fill --write failed: %s\n", write_error.c_str());
+            return 1;
+        }
+        json fixed;
+        int fixed_code = 0;
+        std::string fixed_error;
+        const bool fixed_ok = fetch_locale_report(state, loc_mod.u8string(), fixed, fixed_code, fixed_error);
+        fs::remove_all(loc_mod, ec);
+        if (!fixed_ok || !fixed.value("ok", false)) {
+            std::fprintf(stderr, "self-test: locale report after fill failed: %s\n", fixed_error.c_str());
+            return 1;
+        }
+    }
+    // Deps: wired by the CLI in parallel; when absent report deps=pending (do not
+    // fail), once present require a clean report for the selected mod.
+    run_deps_check(state);
+    std::string deps_token = "deps=pending";
+    if (state.deps_result.is_object()) {
+        if (!state.deps_result.value("ok", false)) {
+            std::fprintf(stderr, "self-test: deps reported issues for %s (`rmtool deps %s --json`)\n", state.mods[chosen].c_str(),
+                         state.mods[chosen].c_str());
+            return 1;
+        }
+        deps_token = "deps=ok";
+    } else if (cli_command_missing(state.deps_error)) {
+        std::fprintf(stderr, "self-test: note: `rmtool deps` is not wired in this CLI yet; reporting deps=pending\n");
+    } else {
+        std::fprintf(stderr, "self-test: deps failed: %s\n", cli_error_summary(state.deps_error).c_str());
+        return 1;
+    }
     const std::string id = state.audit_result[0].value("id", fs::u8path(state.mods[chosen]).filename().u8string());
     const std::string risk = state.audit_result[0].value("risk", "?");
     // Keygen + signed pack/verify through the Workbench bridge into .work (never /tmp).
-    std::error_code ec;
-    const fs::path selftest_dir = fs::current_path(ec) / ".work" / "workbench-selftest";
-    if (ec) {
-        std::fprintf(stderr, "self-test: cannot resolve cwd for pack output\n");
-        return 1;
-    }
-    fs::create_directories(selftest_dir, ec);
     state.pack_keygen_dir = (selftest_dir / "keys").u8string();
     run_keygen(state);
     if (state.status != "keygen OK" || !fs::is_regular_file(selftest_dir / "keys" / "ed25519.key", ec) ||
@@ -1236,7 +1893,7 @@ int self_test(AppState& state) {
         ? std::string()
         : (" ports=" + std::to_string(ports_count) + " ports_check=ok ports_render=ok ports_cmd=ok");
     std::printf(
-        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok builder=ok api_matches=%zu%s\n",
+        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok builder=ok api_matches=%zu explain=ok locale=ok %s%s\n",
         state.mods.size(),
         relative_label(state, state.mods[chosen]).c_str(),
         state.catalog["hooks"].size(),
@@ -1248,6 +1905,7 @@ int self_test(AppState& state) {
         state.catalog["content_fields"].size(),
         risk.c_str(),
         state.api_result["matches"].size(),
+        deps_token.c_str(),
         ports_suffix.c_str());
     return 0;
 }
@@ -1305,6 +1963,7 @@ void draw_catalog_items(AppState& state) {
                 ImGui::PushID(shown);
                 if (ImGui::Selectable(text.c_str(), state.catalog_selected == text)) {
                     state.catalog_selected = text;
+                    state.catalog_selected_section = name;
                     state.api_ran = false;
                     state.api_result = json();
                     state.api_error.clear();
@@ -1321,13 +1980,34 @@ void draw_catalog_items(AppState& state) {
 
     ImGui::Separator();
     if (state.catalog_selected.empty()) {
-        ImGui::TextDisabled("%s", tr("Select a catalog entry to inspect/copy it, then press Search docs to locate its documentation.",
-                                     "选择一条目录条目后可复制；点“检索文档”在 RM API 文档/SDK/示例中查找说明。"));
+        ImGui::TextDisabled("%s", tr("Select a catalog entry to copy it or its pasteable snippet, then press Search docs to locate its documentation.",
+                                     "选择一条目录条目后可复制条目或可粘贴片段；点“检索文档”在 RM API 文档/SDK/示例中查找说明。"));
         return;
     }
     ImGui::TextWrapped("%s", state.catalog_selected.c_str());
+    if (ImGui::SmallButton(tr("Copy", "复制"))) {
+        ImGui::SetClipboardText(state.catalog_selected.c_str());
+        append_log(state, "[catalog] copied raw entry: " + clip_output(state.catalog_selected, 160));
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Copy the raw catalog entry", "复制原始目录条目"));
     ImGui::SameLine();
-    if (ImGui::SmallButton(tr("Copy", "复制"))) ImGui::SetClipboardText(state.catalog_selected.c_str());
+    if (ImGui::SmallButton(tr("Copy snippet", "复制片段"))) {
+        const std::string snippet = catalog_snippet(state.catalog_selected_section, state.catalog_selected);
+        ImGui::SetClipboardText(snippet.c_str());
+        std::string flat = snippet;
+        std::replace(flat.begin(), flat.end(), '\n', ' ');
+        append_log(state, "[catalog] copied snippet [" + (state.catalog_selected_section.empty() ? std::string("raw") : state.catalog_selected_section) +
+                               "]: " + clip_output(flat, 200));
+        state.status = "snippet copied";
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s",
+                          tr("Copy a pasteable snippet for the selected catalog section: hooks/events -> rm.hook/rm.event template; "
+                             "lua_api -> TODO comment (or raw entry if it starts with rm.); wasm_imports -> declaration; manifest -> sample; "
+                             "exports/content_fields -> raw entry",
+                             "按所选分节复制可粘贴片段：hooks/events 生成 rm.hook/rm.event 模板；lua_api 生成 TODO 注释（rm.* 开头则原样）；"
+                             "wasm_imports 复制声明；manifest 复制样例；exports/content_fields 原样复制"));
+    }
     ImGui::SameLine();
     if (ImGui::SmallButton(tr("Search docs", "检索文档"))) {
         // Use the leading identifier/name for documentation lookup (declarations/samples contain extra text).
@@ -1339,6 +2019,7 @@ void draw_catalog_items(AppState& state) {
     ImGui::SameLine();
     if (ImGui::SmallButton(tr("Clear", "清除"))) {
         state.catalog_selected.clear();
+        state.catalog_selected_section.clear();
         state.api_ran = false;
         state.api_result = json();
         state.api_error.clear();
@@ -1365,7 +2046,7 @@ void draw_ports_tab(AppState& state) {
     ImGui::SameLine();
     if (ImGui::Button(tr("Load ports (registry list --json)", "加载移植列表 (registry list --json)"))) run_ports_list(state);
     ImGui::SameLine();
-    ImGui::TextDisabled("%s", tr("read-only reuse via rmtool --ports; vertical tools stay in Monster-Ports", "通过 rmtool --ports 只读复用；垂直构建器仍留在 Monster-Ports"));
+    ImGui::TextDisabled("%s", tr("delegates to Monster-Ports via rmtool --ports", "通过 rmtool --ports 委托 Monster-Ports"));
 
     ImGui::SetNextItemWidth(300);
     ImGui::InputTextWithHint("##ports-mods", tr("runtime_mods for check --mods (optional)", "check --mods 的 runtime_mods（可选）"), &state.ports_mods);
@@ -1376,6 +2057,114 @@ void draw_ports_tab(AppState& state) {
     ImGui::InputTextWithHint("##ports-out", tr("hunts.tsv output path", "hunts.tsv 输出路径"), &state.ports_hunts_out);
     ImGui::SameLine();
     if (ImGui::Button(tr("Render hunts.tsv", "生成 hunts.tsv"))) run_ports_action(state, "render");
+
+    ImGui::SeparatorText(tr("Build port (form)", "构建移植（表单）"));
+    {
+        // Optional pick list from the loaded registry (module can always be typed).
+        std::vector<std::string> module_names;
+        std::vector<std::string> module_labels;
+        if (state.ports_result.is_object() && state.ports_result.contains("modules") && state.ports_result["modules"].is_array()) {
+            for (const auto& row : state.ports_result["modules"]) {
+                if (!row.is_object()) continue;
+                const std::string name = row.value("module", "");
+                if (name.empty()) continue;
+                module_names.push_back(name);
+                std::error_code ec;
+                const bool buildable = state.bridge.ports.empty() ||
+                                       fs::is_regular_file(fs::u8path(state.bridge.ports) / "ports" / name / "recipe.py", ec);
+                module_labels.push_back(buildable ? name : name + tr(" (no recipe)", "（无 recipe.py）"));
+            }
+        }
+        if (ImGui::BeginTable("ports-build-form", 4, ImGuiTableFlags_SizingStretchProp)) {
+            ImGui::TableSetupColumn("##build-label-1", ImGuiTableColumnFlags_WidthFixed, 86.0f);
+            ImGui::TableSetupColumn("##build-input-1", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+            ImGui::TableSetupColumn("##build-label-2", ImGuiTableColumnFlags_WidthFixed, 86.0f);
+            ImGui::TableSetupColumn("##build-input-2", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+            auto label_cell = [&](const char* text) {
+                ImGui::TableNextColumn();
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted(text);
+            };
+            ImGui::TableNextRow();
+            label_cell(tr("Module", "模块"));
+            ImGui::TableNextColumn();
+            ImGui::SetNextItemWidth(module_names.empty() ? -1.0f : 150.0f);
+            ImGui::InputTextWithHint("##ports-build-module", tr("e.g. pink-rathian", "如 pink-rathian"), &state.ports_build_module);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s", tr("Module directory under Monster-Ports ports/<module>/; build_port.py only accepts modules that have a recipe.py",
+                                           "Monster-Ports ports/<module>/ 下的模块目录名；build_port.py 只接受带 recipe.py 的模块"));
+            }
+            if (!module_names.empty()) {
+                int pick_index = -1;
+                for (size_t i = 0; i < module_names.size(); ++i) {
+                    if (module_names[i] == trim_copy(state.ports_build_module)) {
+                        pick_index = static_cast<int>(i);
+                        break;
+                    }
+                }
+                std::vector<const char*> items;
+                items.reserve(module_labels.size());
+                for (const std::string& label : module_labels) items.push_back(label.c_str());
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(150.0f);
+                if (ImGui::Combo("##ports-build-module-pick", &pick_index, items.data(), static_cast<int>(items.size()))) {
+                    if (pick_index >= 0 && pick_index < static_cast<int>(module_names.size())) {
+                        state.ports_build_module = module_names[static_cast<size_t>(pick_index)];
+                    }
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("%s", tr("Pick a registry module; entries marked (no recipe) have no ports/<module>/recipe.py and cannot be built by build_port.py",
+                                               "从登记列表选择模块；标注（无 recipe.py）的仅登记模块没有 ports/<module>/recipe.py，无法由 build_port.py 构建"));
+                }
+            }
+            label_cell(tr("Root", "资源根"));
+            ImGui::TableNextColumn();
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::InputTextWithHint("##ports-build-root", tr("--root: parent of 04_assets", "--root：04_assets 的父目录"), &state.ports_build_root);
+
+            ImGui::TableNextRow();
+            label_cell("SDK");
+            ImGui::TableNextColumn();
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::InputTextWithHint("##ports-build-sdk", tr("--sdk: Relink runtime dir with mod_native.h", "--sdk：含 mod_native.h 的 Relink runtime 目录"), &state.ports_build_sdk);
+            label_cell(tr("CC", "编译器"));
+            ImGui::TableNextColumn();
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::InputTextWithHint("##ports-build-cc", tr("--cc: MinGW-w64 x86_64 GCC path or command", "--cc：MinGW-w64 x86_64 GCC 路径或命令"), &state.ports_build_cc);
+
+            ImGui::TableNextRow();
+            label_cell("NDK");
+            ImGui::TableNextColumn();
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::InputTextWithHint("##ports-build-ndk", tr("--ndk: Android NDK root (r27c recommended)", "--ndk：Android NDK 根目录（建议 r27c）"), &state.ports_build_ndk);
+            label_cell(tr("Out", "输出"));
+            ImGui::TableNextColumn();
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::InputTextWithHint("##ports-build-out", tr("--out: new output directory", "--out：新的输出目录"), &state.ports_build_out);
+            ImGui::EndTable();
+        }
+        if (ImGui::Button(tr("Fill build command", "生成构建命令"))) {
+            if (build_ports_command(state)) {
+                state.status = "build command filled";
+                append_log(state, "[ports build] command ready (review/edit, then Run build): " + state.ports_command);
+            }
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s", tr("Fill `build <module> [--root ... --sdk ... --cc ... --ndk ... --out ...]` into the custom command box below without running it (only non-empty fields are appended)",
+                                       "根据表单生成 `build <module> [--root ... --sdk ... --cc ... --ndk ... --out ...]` 并填入下方自定义命令框，不执行（仅追加非空字段）"));
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(tr("Run build", "运行构建"))) {
+            if (build_ports_command(state)) run_ports_custom(state);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s", tr("Fill the command and execute it via rmtool ports build (Monster-Ports tools/build_port.py); needs local assets/toolchain",
+                                       "生成命令并通过 rmtool ports build 执行（Monster-Ports tools/build_port.py）；需要本地资源与工具链"));
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", tr("flags match tools/build_port.py; empty fields skipped; menu/map-port: custom command below",
+                                     "参数与 tools/build_port.py 一致；空字段跳过；menu/map-port 用下方自定义命令"));
+    }
 
     ImGui::SetNextItemWidth(620);
     ImGui::InputTextWithHint("##ports-cmd", tr("custom ports command: build pink-rathian --root ... --sdk ... --cc ... --ndk ... --out ... | menu ... | map-port ...",
@@ -1392,8 +2181,8 @@ void draw_ports_tab(AppState& state) {
     }
     ImGui::Separator();
     if (!state.ports_loaded) {
-        ImGui::TextDisabled("%s", tr("Set the MHGUXX-Monster-Ports checkout path and press Load. Shows registry modules (not building).",
-                                     "填写 MHGUXX-Monster-Ports 检出路径后点击“加载移植列表”，显示登记模块（不执行构建）。"));
+        ImGui::TextDisabled("%s", tr("Set the MHGUXX-Monster-Ports checkout path and press Load to list registry modules (and populate the module pick list). Use the form above or the custom command to build.",
+                                     "填写 MHGUXX-Monster-Ports 检出路径后点击“加载移植列表”显示登记模块（并填充模块下拉列表）；构建请用上方表单或自定义命令。"));
         return;
     }
     if (!state.ports_result.is_object() || !state.ports_result.contains("modules") || !state.ports_result["modules"].is_array()) {
@@ -1433,8 +2222,8 @@ void draw_ports_tab(AppState& state) {
         }
         ImGui::EndTable();
     }
-    ImGui::TextDisabled("%s", tr("Build port/menu/map-port remain CLI commands (rmtool ports build/menu/map-port); this page runs read-only registry check/render.",
-                                 "构建/菜单/换图仍用 CLI（rmtool ports build/menu/map-port）；本页只做只读 registry 检查与 hunts.tsv 生成。"));
+    ImGui::TextDisabled("%s", tr("Build port uses the form above (fills/runs the custom command); menu/map-port remain custom commands; registry check/render stay read-only.",
+                                 "构建移植使用上方表单（生成/执行自定义命令）；menu/map-port 仍用自定义命令；registry 检查与 hunts.tsv 生成为只读。"));
 }
 
 
@@ -1925,6 +2714,440 @@ void draw_builder_tab(AppState& state) {
     ImGui::EndChild();
 }
 
+// --------------------------------------------------------------------------- diagnostics tab UI
+
+ImVec4 diag_ok_color(const AppState& state) {
+    return state.light_theme ? ImVec4(0.08f, 0.46f, 0.18f, 1.0f) : ImVec4(0.45f, 0.90f, 0.50f, 1.0f);
+}
+
+ImVec4 diag_error_color(const AppState& state) {
+    return state.light_theme ? ImVec4(0.72f, 0.12f, 0.10f, 1.0f) : ImVec4(1.0f, 0.50f, 0.45f, 1.0f);
+}
+
+ImVec4 diag_warn_color(const AppState& state) {
+    return state.light_theme ? ImVec4(0.58f, 0.38f, 0.02f, 1.0f) : ImVec4(1.0f, 0.82f, 0.40f, 1.0f);
+}
+
+ImVec4 diag_info_color(const AppState& state) {
+    return state.light_theme ? ImVec4(0.08f, 0.30f, 0.55f, 1.0f) : ImVec4(0.60f, 0.84f, 1.0f, 1.0f);
+}
+
+std::string join_string_array(const json& value, const std::string& sep) {
+    std::string out;
+    if (!value.is_array()) return out;
+    for (const auto& item : value) {
+        if (!item.is_string()) continue;
+        if (!out.empty()) out += sep;
+        out += item.get<std::string>();
+    }
+    return out;
+}
+
+std::string fill_status_label(const std::string& status) {
+    if (status == "clean") return tr("clean", "无缺失");
+    if (status == "skipped-missing") return tr("skipped (missing file; CLI --create can create it)", "跳过（文件不存在；CLI 可用 --create 创建）");
+    if (status == "would-update") return tr("would update", "将更新");
+    if (status == "would-create") return tr("would create", "将创建");
+    if (status == "updated") return tr("updated", "已更新");
+    if (status == "created") return tr("created", "已创建");
+    return status;
+}
+
+void draw_explain_topic(AppState& state, const json& topic) {
+    const std::string id = topic.value("id", "");
+    const std::string title = topic.value("title", "");
+    if (id.empty() && title.empty()) return;
+    ImGui::TextColored(diag_info_color(state), "%s [%s] %s", tr("topic", "主题"), id.c_str(), title.c_str());
+    ImGui::Indent(14.0f);
+    const std::string cause = topic.contains("cause") && topic["cause"].is_string() ? topic["cause"].get<std::string>() : std::string();
+    const std::string fix = topic.contains("fix") && topic["fix"].is_string() ? topic["fix"].get<std::string>() : std::string();
+    if (!cause.empty()) ImGui::TextWrapped("%s: %s", tr("cause", "原因"), cause.c_str());
+    if (!fix.empty()) ImGui::TextWrapped("%s: %s", tr("fix", "修复"), fix.c_str());
+    if (cause.empty() && fix.empty()) {
+        ImGui::TextDisabled("%s", tr("(cause/fix unavailable; run `rmtool explain <id>`)", "（无 cause/fix 详情；可运行 rmtool explain <id>）"));
+    }
+    if (topic.contains("see") && topic["see"].is_array() && !topic["see"].empty()) {
+        const std::string see = join_string_array(topic["see"], " | ");
+        if (!see.empty()) ImGui::TextDisabled("%s: %s", tr("see", "参考"), see.c_str());
+    }
+    ImGui::Unindent(14.0f);
+}
+
+void draw_explain_message(AppState& state, const char* kind, const json& entry) {
+    const bool is_error = std::string(kind) == "errors";
+    const std::string message = entry.contains("message") && entry["message"].is_string() ? entry["message"].get<std::string>() : std::string();
+    ImGui::PushStyleColor(ImGuiCol_Text, is_error ? diag_error_color(state) : diag_warn_color(state));
+    ImGui::TextWrapped("%s: %s", is_error ? tr("error", "错误") : tr("warning", "警告"), message.c_str());
+    ImGui::PopStyleColor();
+    ImGui::Indent(14.0f);
+    if (entry.contains("topics") && entry["topics"].is_array() && !entry["topics"].empty()) {
+        for (const auto& topic : entry["topics"]) {
+            if (topic.is_object()) draw_explain_topic(state, topic);
+        }
+    } else {
+        ImGui::TextDisabled("%s", tr("(no topic match)", "（未匹配到主题）"));
+    }
+    ImGui::Unindent(14.0f);
+}
+
+void draw_diagnostics_tab(AppState& state) {
+    if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) {
+        ImGui::TextWrapped("%s", tr("Select a mod in the left panel to run diagnostics.", "请先在左侧选择一个模组，再运行诊断。"));
+        return;
+    }
+    const std::string mod = state.mods[state.selected];
+    // Clear + refresh on selection: load_manifest() resets the diagnostics state,
+    // so opening/reopening this tab for a mod runs all three sections once.
+    if (state.diag_mod != mod) run_all_diagnostics(state);
+
+    if (ImGui::Button(tr("Refresh all diagnostics", "刷新全部诊断"))) run_all_diagnostics(state);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", tr("Re-run explain --check, locale report and deps for this mod (read-only; only the locale write button writes files)",
+                                   "重新运行当前模组的 explain --check、locale report 与 deps（只读；只有本地化写入按钮会写文件）"));
+    }
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s", tr("read-only except Fill missing keys (write)", "除“补全缺失键（写入）”外均为只读"));
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("%s: %s", tr("selected mod", "当前模组"), mod.c_str());
+    ImGui::PopStyleColor();
+    ImGui::Separator();
+    ImGui::BeginChild("diag-scroll", ImVec2(0, 0), false);
+
+    // ---- Explain check -----------------------------------------------------
+    ImGui::SeparatorText(tr("Explain check (rmtool explain --check)", "错误解释（explain --check）"));
+    if (ImGui::Button(tr("Run explain check", "运行错误解释"))) run_explain_check(state);
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s", tr("rmod_check errors/warnings -> topics with cause/fix/see", "rmod_check 错误/警告 -> 主题（cause/fix/see）"));
+    if (!state.explain_ran) {
+        ImGui::TextDisabled("%s", tr("Not run yet.", "尚未运行。"));
+    } else if (!state.explain_result.is_object()) {
+        ImGui::TextColored(diag_error_color(state), "%s", tr("explain failed to run; see log.", "explain 运行失败，见日志。"));
+        if (!state.explain_error.empty()) ImGui::TextWrapped("%s", cli_error_summary(state.explain_error).c_str());
+    } else {
+        const bool ok = state.explain_result.value("ok", false);
+        const int rc = state.explain_result.value("returncode", 0);
+        ImGui::TextColored(ok ? diag_ok_color(state) : diag_error_color(state), "%s",
+                           ok ? tr("explain check: OK (no errors)", "explain 检查：通过（无错误）") : tr("explain check: errors found", "explain 检查：发现错误"));
+        ImGui::SameLine();
+        ImGui::TextDisabled("returncode=%d", rc);
+        if (state.explain_result.contains("results") && state.explain_result["results"].is_array()) {
+            for (const auto& entry : state.explain_result["results"]) {
+                if (!entry.is_object()) continue;
+                ImGui::TextDisabled("%s: %s", tr("target", "目标"), entry.value("target", "").c_str());
+                int n_errors = 0;
+                int n_warnings = 0;
+                for (const char* kind : {"errors", "warnings"}) {
+                    if (!entry.contains(kind) || !entry[kind].is_array()) continue;
+                    if (std::string(kind) == "errors") n_errors = static_cast<int>(entry[kind].size());
+                    else n_warnings = static_cast<int>(entry[kind].size());
+                    for (const auto& item : entry[kind]) {
+                        if (item.is_object()) draw_explain_message(state, kind, item);
+                    }
+                }
+                if (n_errors == 0 && n_warnings == 0) ImGui::TextDisabled("%s", tr("0 errors, 0 warnings", "0 个错误，0 个警告"));
+            }
+        }
+    }
+
+    // ---- Locale report + explicit fill ------------------------------------
+    ImGui::SeparatorText(tr("Locale report (rmtool locale report / fill)", "本地化报告（locale report / fill）"));
+    if (ImGui::Button(tr("Run locale report", "运行本地化报告"))) run_locale_report(state);
+    ImGui::SameLine();
+    if (ImGui::Button(tr("Fill dry-run", "补全预览（dry-run）"))) run_locale_fill(state, false);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Plan missing locale keys from the reference language; writes nothing", "预览从参考语言补齐缺失键的计划；不写文件"));
+    ImGui::SameLine();
+    const size_t additions = diagnostic_additions(state);
+    const bool dirty = state.file_modified && state.selected_file.rfind("locales/", 0) == 0;
+    const char* popup = tr("Confirm missing keys", "确认补全缺失键");
+    ImGui::BeginDisabled(!additions || dirty);
+    if (ImGui::Button(tr("Fill missing keys (write)", "补全缺失键（写入）"))) ImGui::OpenPopup(popup);
+    ImGui::EndDisabled();
+    if (ImGui::BeginPopupModal(popup, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::PushTextWrapPos(460);
+        ImGui::TextWrapped("%s", mod.c_str());
+        ImGui::TextWrapped(tr("Copy %zu missing value(s) from en.ini to existing languages? Review and translate them afterwards.",
+                              "从 en.ini 向现有语言文件补齐 %zu 个值。写入后仍需翻译。"), additions);
+        ImGui::PopTextWrapPos();
+        if (ImGui::Button(tr("Cancel", "取消"))) ImGui::CloseCurrentPopup();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!additions || dirty);
+        if (ImGui::Button(tr("Write files", "确认写入"))) {
+            run_locale_fill(state, true);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndDisabled();
+        ImGui::EndPopup();
+    }
+    ImGui::TextWrapped("%s", dirty
+        ? tr("Save or reload your locale edits in Files first.", "请先在源码页保存或重读语言文件。")
+        : tr("Preview before writing. Use Locales for other reference languages or new files.",
+             "请先预览后再确认写入。切换参考语言或新建语言文件请使用本地化页。"));
+    if (state.locale_fill_ran) {
+        if (!state.locale_fill_result.is_object()) {
+            ImGui::TextColored(diag_error_color(state), "%s", state.locale_fill_write ? tr("locale fill (write) failed; see log.", "本地化补全（写入）失败，见日志。")
+                                                                                    : tr("locale fill (dry-run) failed; see log.", "本地化补全预览失败，见日志。"));
+            if (!state.locale_fill_error.empty()) ImGui::TextWrapped("%s", cli_error_summary(state.locale_fill_error).c_str());
+        } else {
+            const bool write = state.locale_fill_write;
+            const bool changed = state.locale_fill_result.value("changed", false);
+            const char* summary = write
+                ? (changed ? tr("locale fill (write): files updated", "本地化补全（写入）：文件已更新")
+                           : tr("locale fill (write): nothing to write", "本地化补全（写入）：没有需要写入的键"))
+                : tr("locale fill (dry-run): planned additions, nothing written", "本地化补全（dry-run）：仅预览，未写入");
+            ImGui::TextColored(write ? (changed ? diag_ok_color(state) : diag_warn_color(state)) : diag_info_color(state), "%s", summary);
+            const json* changes = state.locale_fill_result.contains("changes") && state.locale_fill_result["changes"].is_object()
+                                      ? &state.locale_fill_result["changes"]
+                                      : nullptr;
+            if (state.locale_fill_result.contains("targets") && state.locale_fill_result["targets"].is_array()) {
+                for (const auto& lang_value : state.locale_fill_result["targets"]) {
+                    if (!lang_value.is_string()) continue;
+                    const std::string lang = lang_value.get<std::string>();
+                    std::string line = lang + ".ini: ";
+                    if (changes && changes->contains(lang) && (*changes)[lang].is_object()) {
+                        const json& change = (*changes)[lang];
+                        const std::string status = change.value("status", "");
+                        const std::string added = change.contains("added") ? join_string_array(change["added"], ", ") : std::string();
+                        line += fill_status_label(status);
+                        if (!added.empty()) line += " (+" + added + ")";
+                    } else {
+                        line += tr("(no change info)", "（无变更信息）");
+                    }
+                    ImGui::TextWrapped("%s", line.c_str());
+                }
+            }
+        }
+    }
+    if (!state.locale_ran) {
+        ImGui::TextDisabled("%s", tr("Not run yet.", "尚未运行。"));
+    } else if (!state.locale_report.is_object()) {
+        ImGui::TextColored(diag_error_color(state), "%s",
+                           tr("locale report failed (no locales/ directory or CLI error); see log.", "本地化报告失败（缺少 locales/ 目录或 CLI 错误），见日志。"));
+        if (!state.locale_error.empty()) ImGui::TextWrapped("%s", cli_error_summary(state.locale_error).c_str());
+    } else {
+        const bool ok = state.locale_report.value("ok", false);
+        ImGui::TextColored(ok ? diag_ok_color(state) : diag_error_color(state), "%s", ok ? tr("locale report: OK", "本地化报告：通过") : tr("locale report: issues found", "本地化报告：发现问题"));
+        const std::string reference = state.locale_report.value("reference", "en");
+        const std::string langs = state.locale_report.contains("languages") ? join_string_array(state.locale_report["languages"], ", ") : std::string();
+        ImGui::TextWrapped("%s: %s | %s: %s | %s: %lld", tr("reference", "参考语言"), reference.c_str(),
+                           tr("languages", "已存在语言"), langs.empty() ? tr("(none)", "（无）") : langs.c_str(),
+                           tr("keys", "键数"), state.locale_report.value("key_count", 0LL));
+        if (state.locale_report.contains("files") && state.locale_report["files"].is_object()) {
+            const json& files = state.locale_report["files"];
+            std::vector<std::string> order;
+            if (state.locale_report.contains("languages") && state.locale_report["languages"].is_array()) {
+                for (const auto& lang : state.locale_report["languages"]) {
+                    if (lang.is_string()) order.push_back(lang.get<std::string>());
+                }
+            }
+            for (auto it = files.begin(); it != files.end(); ++it) {
+                if (std::find(order.begin(), order.end(), it.key()) == order.end()) order.push_back(it.key());
+            }
+            for (const std::string& lang : order) {
+                if (!files.contains(lang) || !files[lang].is_object()) continue;
+                const json& info = files[lang];
+                auto has_list = [&](const char* key) {
+                    return info.contains(key) && info[key].is_array() && !info[key].empty();
+                };
+                const bool issues_here = has_list("missing") || has_list("extra") || has_list("empty") || has_list("duplicates") || has_list("parse_errors");
+                ImGui::TextColored(issues_here ? diag_warn_color(state) : diag_ok_color(state), "%s.ini: %lld %s%s", lang.c_str(), info.value("keys", 0LL),
+                                   tr("keys", "键"), issues_here ? "" : tr(" (clean)", "（无问题）"));
+                auto list_field = [&](const char* key, const char* en_label, const char* zh_label) {
+                    if (!has_list(key)) return;
+                    ImGui::TextWrapped("%s.ini %s (%zu): %s", lang.c_str(), tr(en_label, zh_label), info[key].size(),
+                                       join_string_array(info[key], ", ").c_str());
+                };
+                list_field("missing", "missing", "缺失");
+                list_field("extra", "extra", "多余");
+                list_field("empty", "empty", "空值");
+                list_field("duplicates", "duplicates", "重复键");
+                list_field("parse_errors", "parse errors", "解析错误");
+            }
+        }
+        if (state.locale_report.contains("missing_languages") && state.locale_report["missing_languages"].is_array() && !state.locale_report["missing_languages"].empty()) {
+            ImGui::TextWrapped("%s: %s", tr("missing expected language files", "缺失的预期语言文件"), join_string_array(state.locale_report["missing_languages"], ", ").c_str());
+        }
+        if (state.locale_report.contains("errors") && state.locale_report["errors"].is_array()) {
+            for (const auto& item : state.locale_report["errors"]) {
+                if (!item.is_string()) continue;
+                ImGui::PushStyleColor(ImGuiCol_Text, diag_error_color(state));
+                ImGui::TextWrapped("%s: %s", tr("error", "错误"), item.get<std::string>().c_str());
+                ImGui::PopStyleColor();
+            }
+        }
+        if (state.locale_report.contains("warnings") && state.locale_report["warnings"].is_array()) {
+            for (const auto& item : state.locale_report["warnings"]) {
+                if (!item.is_string()) continue;
+                ImGui::PushStyleColor(ImGuiCol_Text, diag_warn_color(state));
+                ImGui::TextWrapped("%s: %s", tr("warning", "警告"), item.get<std::string>().c_str());
+                ImGui::PopStyleColor();
+            }
+        }
+    }
+
+    // ---- Deps --------------------------------------------------------------
+    ImGui::SeparatorText(tr("Dependencies (rmtool deps)", "依赖分析（deps）"));
+    if (ImGui::Button(tr("Run deps", "运行依赖分析"))) run_deps_check(state);
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s", tr("mods, load order, edges, conflicts, issues (rmtool deps MOD --json)", "模组、加载顺序、依赖边、冲突、问题（rmtool deps MOD --json）"));
+    if (!state.deps_ran) {
+        ImGui::TextDisabled("%s", tr("Not run yet.", "尚未运行。"));
+    } else if (!state.deps_result.is_object()) {
+        ImGui::TextColored(diag_error_color(state), "%s",
+                           state.deps_available ? tr("deps failed; see log.", "deps 运行失败，见日志。")
+                                                : tr("deps command unavailable (rmtool deps is not wired in this CLI yet); see log.",
+                                                     "deps 命令不可用（本 CLI 尚未接入 rmtool deps）；见日志。"));
+        if (!state.deps_error.empty()) ImGui::TextWrapped("%s", cli_error_summary(state.deps_error).c_str());
+    } else {
+        const json& deps = state.deps_result;
+        const bool ok = json_bool(deps, "ok", false);
+        ImGui::TextColored(ok ? diag_ok_color(state) : diag_error_color(state), "%s", ok ? tr("deps: OK", "依赖：通过") : tr("deps: issues found", "依赖：发现问题"));
+        const std::string target = json_string(deps, "target");
+        if (!target.empty()) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("%s: %s", tr("target", "目标"), target.c_str());
+        }
+        if (deps.contains("mods") && deps["mods"].is_array()) {
+            std::string mod_list;
+            for (const auto& mod_entry : deps["mods"]) {
+                if (!mod_entry.is_object()) continue;
+                const std::string mod_id = json_string(mod_entry, "id");
+                if (mod_id.empty()) continue;
+                const std::string version = json_string(mod_entry, "version");
+                if (!mod_list.empty()) mod_list += ", ";
+                mod_list += mod_id;
+                if (!version.empty()) mod_list += "@" + version;
+            }
+            if (!mod_list.empty()) ImGui::TextWrapped("%s (%zu): %s", tr("mods", "模组"), deps["mods"].size(), mod_list.c_str());
+        }
+        const std::string order = deps.contains("order") ? join_string_array(deps["order"], " -> ") : std::string();
+        ImGui::TextWrapped("%s: %s", tr("load order", "加载顺序"), order.empty() ? tr("(none)", "（无）") : order.c_str());
+        if (deps.contains("load_order") && deps["load_order"].is_array() && !deps["load_order"].empty()) {
+            std::string constraints;
+            for (const auto& entry : deps["load_order"]) {
+                if (!entry.is_object()) continue;
+                const std::string mod_id = json_string(entry, "mod");
+                if (mod_id.empty()) continue;
+                const std::string after = entry.contains("after") ? join_string_array(entry["after"], ", ") : std::string();
+                const std::string before = entry.contains("before") ? join_string_array(entry["before"], ", ") : std::string();
+                if (!constraints.empty()) constraints += "; ";
+                constraints += mod_id;
+                if (!after.empty()) constraints += " " + std::string(tr("after", "后于")) + " " + after;
+                if (!before.empty()) constraints += " " + std::string(tr("before", "先于")) + " " + before;
+            }
+            if (!constraints.empty()) ImGui::TextWrapped("%s: %s", tr("order constraints", "顺序约束"), constraints.c_str());
+        }
+        const bool no_edges = !deps.contains("edges") || !deps["edges"].is_array() || deps["edges"].empty();
+        const bool no_conflicts = !deps.contains("conflicts") || !deps["conflicts"].is_array() || deps["conflicts"].empty();
+        const bool no_issues = !deps.contains("issues") || !deps["issues"].is_array() || deps["issues"].empty();
+        const bool no_errors = !deps.contains("errors") || !deps["errors"].is_array() || deps["errors"].empty();
+        const bool no_warnings = !deps.contains("warnings") || !deps["warnings"].is_array() || deps["warnings"].empty();
+        const bool no_cycles = !deps.contains("cycles") || !deps["cycles"].is_array() || deps["cycles"].empty();
+        std::string empty_bits;
+        auto add_empty_bit = [&](const char* en_text, const char* zh_text) {
+            if (!empty_bits.empty()) empty_bits += " | ";
+            empty_bits += tr(en_text, zh_text);
+        };
+        if (no_edges) add_empty_bit("edges: none", "依赖边：无");
+        if (no_conflicts) add_empty_bit("conflicts: none", "冲突：无");
+        if (no_issues && no_errors && no_warnings && no_cycles) add_empty_bit("issues: none", "问题：无");
+        if (!empty_bits.empty()) ImGui::TextDisabled("%s", empty_bits.c_str());
+        if (!no_edges) {
+            ImGui::TextDisabled("%s:", tr("edges", "依赖边"));
+            for (const auto& edge : deps["edges"]) {
+                if (!edge.is_object()) continue;
+                const std::string from = json_string(edge, "from");
+                const std::string to = json_string(edge, "to");
+                const std::string range = json_string(edge, "range");
+                const bool optional = json_bool(edge, "optional", false);
+                const bool installed = json_bool(edge, "installed", true);
+                const bool satisfied = json_bool(edge, "satisfied", installed);
+                const std::string installed_version = json_string(edge, "installed_version");
+                const std::string issue = json_string(edge, "issue");
+                const std::string tag = !installed ? "MISSING" : (satisfied ? "OK" : "UNSAT");
+                const ImVec4 color = tag == "OK" ? diag_ok_color(state) : ((optional && tag == "MISSING") ? diag_warn_color(state) : diag_error_color(state));
+                std::string line = "  " + from + " -> " + to;
+                if (!range.empty()) line += " [" + range + "]";
+                line += " " + tag;
+                if (optional) line += tr(" (optional)", "（可选）");
+                if (!installed_version.empty()) line += " @" + installed_version;
+                if (!issue.empty()) line += " - " + issue;
+                ImGui::PushStyleColor(ImGuiCol_Text, color);
+                ImGui::TextWrapped("%s", line.c_str());
+                ImGui::PopStyleColor();
+            }
+        }
+        if (!no_conflicts) {
+            ImGui::TextDisabled("%s:", tr("conflicts", "冲突"));
+            for (const auto& conflict : deps["conflicts"]) {
+                if (!conflict.is_object()) continue;
+                const std::string from = json_string(conflict, "from");
+                const std::string to = json_string(conflict, "to");
+                const std::string range = json_string(conflict, "range");
+                const bool installed = json_bool(conflict, "installed", false);
+                const bool is_conflict = json_bool(conflict, "conflict", installed);
+                std::string line = "  " + from + " vs " + to;
+                if (!range.empty()) line += " [" + range + "]";
+                line += is_conflict ? tr(" CONFLICT", " 冲突") : tr(" (not installed)", "（未安装）");
+                if (installed) {
+                    const std::string version = json_string(conflict, "installed_version");
+                    if (!version.empty()) line += " @" + version;
+                }
+                ImGui::PushStyleColor(ImGuiCol_Text, is_conflict ? diag_error_color(state) : diag_warn_color(state));
+                ImGui::TextWrapped("%s", line.c_str());
+                ImGui::PopStyleColor();
+            }
+        }
+        if (!no_issues) {
+            ImGui::TextDisabled("%s:", tr("issues", "问题"));
+            for (const auto& issue : deps["issues"]) {
+                if (!issue.is_object()) continue;
+                const std::string severity = json_string(issue, "severity", "error");
+                const std::string code = json_string(issue, "code");
+                const std::string message = json_string(issue, "message");
+                const bool is_error = severity == "error";
+                std::string line = "  [" + severity + "] ";
+                if (!code.empty()) line += code + ": ";
+                line += message;
+                const std::string mod_field = json_string(issue, "mod");
+                const std::string peer_field = json_string(issue, "peer");
+                if (!mod_field.empty() && message.find(mod_field) == std::string::npos) line += " (mod=" + mod_field + ")";
+                if (!peer_field.empty() && message.find(peer_field) == std::string::npos) line += " (peer=" + peer_field + ")";
+                ImGui::PushStyleColor(ImGuiCol_Text, is_error ? diag_error_color(state) : diag_warn_color(state));
+                ImGui::TextWrapped("%s", line.c_str());
+                ImGui::PopStyleColor();
+            }
+        }
+        if (!no_cycles) {
+            for (const auto& cycle : deps["cycles"]) {
+                std::string path;
+                if (cycle.is_array()) path = join_string_array(cycle, " -> ");
+                else if (cycle.is_string()) path = cycle.get<std::string>();
+                if (path.empty()) continue;
+                ImGui::PushStyleColor(ImGuiCol_Text, diag_error_color(state));
+                ImGui::TextWrapped("%s: %s", tr("cycle", "循环依赖"), path.c_str());
+                ImGui::PopStyleColor();
+            }
+        }
+        // errors/warnings summary strings are derived from issues[] when present;
+        // only fall back to them when the report has no structured issues.
+        auto show_messages = [&](const char* key, const char* en_label, const char* zh_label, const ImVec4& color) {
+            if (deps.contains("issues") && deps["issues"].is_array() && !deps["issues"].empty()) return;
+            if (!deps.contains(key) || !deps[key].is_array() || deps[key].empty()) return;
+            for (const auto& item : deps[key]) {
+                if (!item.is_string()) continue;
+                const std::string text = item.get<std::string>();
+                ImGui::PushStyleColor(ImGuiCol_Text, color);
+                ImGui::TextWrapped("%s: %s", tr(en_label, zh_label), text.c_str());
+                ImGui::PopStyleColor();
+            }
+        };
+        show_messages("errors", "error", "错误", diag_error_color(state));
+        show_messages("warnings", "warning", "警告", diag_warn_color(state));
+    }
+
+    ImGui::EndChild();
+}
+
 void apply_theme(AppState& state) {
     ImGuiStyle& style = ImGui::GetStyle();
     if (state.light_theme) {
@@ -2056,18 +3279,20 @@ void draw_ui(AppState& state) {
 
     ImGui::BeginChild("detail", ImVec2(0, mid_h), true);
     if (ImGui::BeginTabBar("detail-tabs")) {
-        if (ImGui::BeginTabItem(tr("Manifest", "清单"))) {
+        auto tab_flags = [&](int index) -> ImGuiTabItemFlags {
+            return state.pending_tab == index ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
+        };
+        if (ImGui::BeginTabItem(tr("Manifest", "清单"), nullptr, tab_flags(0))) {
             state.active_tab = 0;
             draw_manifest_tab(state);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem(tr("Check", "检查"), nullptr, state.open_check ? ImGuiTabItemFlags_SetSelected : 0)) {
-            state.open_check = false;
+        if (ImGui::BeginTabItem(tr("Check", "检查"), nullptr, tab_flags(1))) {
             state.active_tab = 1;
             draw_check_tab(state);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem(tr("Dependencies", "依赖"), nullptr, state.open_deps ? ImGuiTabItemFlags_SetSelected : 0)) {
+        if (ImGui::BeginTabItem(tr("Load plan", "加载计划"), nullptr, tab_flags(11))) {
             state.open_deps = false;
             state.active_tab = 11;
             state.deps.draw(state.bridge, state.mods, tr);
@@ -2077,30 +3302,30 @@ void draw_ui(AppState& state) {
             }
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem(tr("Audit", "审计"))) {
+        if (ImGui::BeginTabItem(tr("Audit", "审计"), nullptr, tab_flags(2))) {
             state.active_tab = 2;
             draw_audit_tab(state);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem(tr("Inspect", "体检"))) {
+        if (ImGui::BeginTabItem(tr("Inspect", "体检"), nullptr, tab_flags(3))) {
             state.active_tab = 3;
             draw_inspect_tab(state);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem(tr("Files", "源码"))) {
+        if (ImGui::BeginTabItem(tr("Files", "源码"), nullptr, tab_flags(4))) {
             state.active_tab = 4;
             draw_files_tab(state);
             ImGui::EndTabItem();
         }
-        const auto locale_flags = state.open_locale ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
-        if (ImGui::BeginTabItem(tr("Locales", "本地化"), nullptr, locale_flags)) {
-            state.active_tab = 10;
+        if (ImGui::BeginTabItem(tr("Locales", "本地化"), nullptr, tab_flags(12))) {
+            state.active_tab = 12;
             state.open_locale = false;
             if (state.selected < 0) {
                 ImGui::TextWrapped("%s", tr("Select a mod first.", "请先选择一个模组。"));
             } else {
                 const bool dirty = state.file_modified && state.selected_file.rfind("locales/", 0) == 0;
                 if (state.locale.draw(state.bridge, state.mods[state.selected], dirty, tr)) {
+                    reset_diagnostics(state);
                     scan_mod_files(state, true);
                     state.check_ran = state.audit_ran = state.inspect_ran = state.pack_ran = false;
                     state.status = tr("Languages updated", "语言文件已更新");
@@ -2112,32 +3337,38 @@ void draw_ui(AppState& state) {
             }
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem(tr("Builder", "构建"), nullptr, state.open_builder.empty() ? 0 : ImGuiTabItemFlags_SetSelected)) {
+        if (ImGui::BeginTabItem(tr("Builder", "构建"), nullptr, tab_flags(5))) {
             state.active_tab = 5;
             draw_creation_pages(state);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem(tr("Pack", "打包"))) {
+        if (ImGui::BeginTabItem(tr("Pack", "打包"), nullptr, tab_flags(6))) {
             state.active_tab = 6;
             draw_pack_tab(state);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem(tr("API Catalog", "API 目录"))) {
+        if (ImGui::BeginTabItem(tr("API Catalog", "API 目录"), nullptr, tab_flags(7))) {
             state.active_tab = 7;
             draw_catalog_items(state);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem(tr("Ports", "移植工具"))) {
+        if (ImGui::BeginTabItem(tr("Ports", "移植工具"), nullptr, tab_flags(8))) {
             state.active_tab = 8;
             draw_ports_tab(state);
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem(tr("Run", "运行"))) {
+        if (ImGui::BeginTabItem(tr("Run", "运行"), nullptr, tab_flags(9))) {
             state.active_tab = 9;
             draw_run_tab(state);
             ImGui::EndTabItem();
         }
+        if (ImGui::BeginTabItem(tr("Diagnostics", "诊断"), nullptr, tab_flags(10))) {
+            state.active_tab = 10;
+            draw_diagnostics_tab(state);
+            ImGui::EndTabItem();
+        }
         ImGui::EndTabBar();
+        state.pending_tab = -1;
     }
     ImGui::EndChild();
 
@@ -2176,17 +3407,19 @@ void print_usage() {
         "  --theme dark|light   UI theme (default dark; Ctrl+T toggles)\n"
         "  --cjk-font PATH      TTF/OTF font for CJK glyphs (default: auto-detect Noto CJK / MS YaHei)\n"
         "  --no-cjk-font        keep the default ASCII font (English UI labels)\n"
-        "  --self-test          headless check of catalog + inspect + check (no window; for CI)\n"
+        "  --select MOD|N       start with the given mod (directory name or 0-based index)\n"
+        "  --tab NAME|N         start on a detail tab: manifest check audit inspect files builder pack catalog ports run diagnostics load-plan locales (or 0..12)\n"
+        "  --self-test          headless check of catalog + checks + audit + diagnostics (explain/locale/deps) + pack/install/launch/builder (no window; for CI)\n"
         "  --self-test-authoring  read-only template and dependency checks\n"
-        "  --deps-report        open Dependencies and check the scanned workspace\n"
-        "  --check-report       open Check and validate the first mod\n"
+        "  --load-plan          check all scanned mods (alias: --deps-report)\n"
+        "  --check-report       open Check and validate the selected mod\n"
         "  --templates          open the template gallery\n"
         "  --batch SPEC         preview a batch specification without writing a mod\n"
         "  --self-test-locale   headless read-only locale report + preview (requires locales/en.ini)\n"
         "  --self-test-install  exercise install guards and rollback in an isolated .work fixture\n"
         "  --locale-report      open Locales and run a read-only report on startup\n"
         "  --frames N           render N frames then exit (0 = until closed)\n"
-        "  --screenshot PATH    save the first rendered frame as BMP (implies --frames 1 unless set)\n"
+        "  --screenshot PATH    save the last rendered frame as BMP (implies --frames 3 unless set)\n"
         "  --help               show this help\n");
 }
 
@@ -2225,6 +3458,7 @@ int main(int argc, char** argv) {
     bool no_cjk_font = false;
     int frames = 0;
     std::string screenshot_path;
+    std::string initial_select;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         auto next = [&](std::string& target) {
@@ -2242,14 +3476,18 @@ int main(int argc, char** argv) {
             self_test_mode = true;
         } else if (arg == "--self-test-authoring") {
             test_authoring = true;
-        } else if (arg == "--deps-report") {
+        } else if (arg == "--deps-report" || arg == "--load-plan") {
             state.open_deps = true;
+            state.pending_tab = 11;
         } else if (arg == "--check-report") {
             state.open_check = true;
+            state.pending_tab = 1;
         } else if (arg == "--templates") {
+            state.pending_tab = 5;
             state.open_builder = "templates";
         } else if (arg == "--batch") {
             if (!next(state.create.spec)) return 2;
+            state.pending_tab = 5;
             state.open_builder = "batch";
         } else if (arg == "--self-test-locale") {
             test_locale = true;
@@ -2257,6 +3495,7 @@ int main(int argc, char** argv) {
             test_install = true;
         } else if (arg == "--locale-report") {
             state.open_locale = true;
+            state.pending_tab = 12;
         } else if (arg == "--relink") {
             if (!next(state.bridge.relink)) return 2;
         } else if (arg == "--ports") {
@@ -2286,6 +3525,37 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "rmworkbench: --theme must be dark or light\n");
                 return 2;
             }
+        } else if (arg == "--select") {
+            if (!next(initial_select)) return 2;
+        } else if (arg == "--tab") {
+            std::string value;
+            if (!next(value)) return 2;
+            const std::string key = lower(value);
+            int index = -1;
+            if (key == "manifest" || key == "清单") index = 0;
+            else if (key == "check" || key == "检查") index = 1;
+            else if (key == "audit" || key == "审计") index = 2;
+            else if (key == "inspect" || key == "体检") index = 3;
+            else if (key == "files" || key == "源码") index = 4;
+            else if (key == "builder" || key == "build" || key == "构建") index = 5;
+            else if (key == "pack" || key == "打包") index = 6;
+            else if (key == "catalog" || key == "api" || key == "api-catalog" || key == "api 目录" || key == "api目录") index = 7;
+            else if (key == "ports" || key == "移植工具") index = 8;
+            else if (key == "run" || key == "运行") index = 9;
+            else if (key == "diagnostics" || key == "diag" || key == "诊断") index = 10;
+            else if (key == "load-plan" || key == "dependencies" || key == "加载计划") index = 11;
+            else if (key == "locales" || key == "locale" || key == "本地化") index = 12;
+            else if (!key.empty() && std::all_of(key.begin(), key.end(), [](unsigned char c) { return std::isdigit(c); })) {
+                const int parsed = std::atoi(key.c_str());
+                if (parsed >= 0 && parsed <= 12) index = parsed;
+            }
+            if (index < 0) {
+                std::fprintf(stderr,
+                             "rmworkbench: --tab expects 0..12 or manifest/check/audit/inspect/files/builder/pack/catalog/ports/run/diagnostics/load-plan/locales\n");
+                return 2;
+            }
+            state.active_tab = index;
+            state.pending_tab = index;
         } else if (arg == "--frames") {
             std::string value;
             if (!next(value)) return 2;
@@ -2375,6 +3645,28 @@ int main(int argc, char** argv) {
     }
 
     scan_mods(state);
+    if (!initial_select.empty()) {
+        int match = -1;
+        const bool numeric = std::all_of(initial_select.begin(), initial_select.end(), [](unsigned char c) { return std::isdigit(c); });
+        if (numeric) {
+            const int parsed = std::atoi(initial_select.c_str());
+            if (parsed >= 0 && parsed < static_cast<int>(state.mods.size())) match = parsed;
+        }
+        if (match < 0) {
+            for (int i = 0; i < static_cast<int>(state.mods.size()); ++i) {
+                if (fs::u8path(state.mods[i]).filename().u8string() == initial_select || relative_label(state, state.mods[i]) == initial_select) {
+                    match = i;
+                    break;
+                }
+            }
+        }
+        if (match >= 0) {
+            state.selected = match;
+            load_manifest(state);
+        } else {
+            std::fprintf(stderr, "rmworkbench: --select '%s' did not match a mod\n", initial_select.c_str());
+        }
+    }
     if (!state.bridge.relink.empty()) {
         std::error_code ec;
         if (fs::is_directory(fs::u8path(state.bridge.relink), ec)) ensure_catalog(state);
@@ -2382,8 +3674,12 @@ int main(int argc, char** argv) {
     if (state.open_deps) state.deps.report(state.bridge, state.mods);
     if (state.open_check && state.selected >= 0) run_check(state);
     if (state.open_locale && state.selected >= 0) {
-        select_locale_mod(state);
+        if (initial_select.empty()) select_locale_mod(state);
         state.locale.report(state.bridge, state.mods[state.selected]);
+    }
+    if (!state.bridge.ports.empty()) {
+        std::error_code ec;
+        if (fs::is_directory(fs::u8path(state.bridge.ports), ec)) run_ports_list(state);
     }
 
     bool done = false;

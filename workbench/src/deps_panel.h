@@ -20,7 +20,7 @@ public:
 private:
     nlohmann::json data;
     std::vector<std::string> paths;
-    std::string sdk, error, filter;
+    std::string error, filter;
     std::vector<std::size_t> rows;
     std::size_t disabled = 0;
     double copied_until = 0.0;

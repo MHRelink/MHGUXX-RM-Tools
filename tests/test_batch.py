@@ -99,6 +99,37 @@ class BatchTests(unittest.TestCase):
         self.assertFalse(self.out.parent.exists())
         self.assertEqual(list(self.dir.glob(".rmtool-content-*")), [])
 
+    def test_batch_localization_and_per_level_values(self) -> None:
+        self.write_spec(
+            {"type": "item", "id": 5301, "name_locales": {"zh": "印章"}},
+            {**ARMOR, "defense": [12, 20]},
+            {**WEAPON, "name_locales": {"zh": "利刃"}, "description_locales": {"ja": "説明"},
+             "attack": [80, 92], "kire_type": 2, "kire_level": [4, 8], "slots": 1,
+             "affinity": [-10, 10], "defense": 12},
+        )
+        result = self.cli("--json")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        lua = (self.out / "Kit" / "main.lua").read_text(encoding="utf-8")
+        self.assertIn('name = { zh = "印章" }', lua)
+        self.assertIn('name = { en = "Edge", zh = "利刃" }', lua)
+        self.assertIn('description = { ja = "説明" }', lua)
+        self.assertIn("{ defense = 20 },", lua)
+        self.assertIn("{ attack = 92, kire_type = 2, kire_level = 8, slots = 1, affinity = 10, defense = 12 }", lua)
+
+    def test_invalid_level_arrays_or_locales_rejected_before_staging(self) -> None:
+        for row in (
+            {**ITEM, "name_locales": {"unknown": "text"}},
+            {**ITEM, "description_locales": {"zh": "bad\x00value"}},
+            {**ARMOR, "defense": [8, 7]}, {**ARMOR, "defense": [1] * 22},
+            {**ARMOR, "defense": [0, 256]}, {**WEAPON, "attack": [80, 90], "kire_level": [3]},
+            {**WEAPON, "attack": [True]}, {**WEAPON, "attack": []}, {**WEAPON, "kire_level": 13},
+            {**WEAPON, "attack": [100] * 256},
+        ):
+            with self.subTest(row=row):
+                self.write_spec(row)
+                with self.assertRaisesRegex(content.ContentError, r"entries\[0\]"):
+                    batch.read_spec(self.spec)
+
     def test_no_overwrite_before_or_after_check(self) -> None:
         self.write_spec(ITEM)
         out = self.out / "Kit"

@@ -15,11 +15,16 @@ from .content import ContentError, Declaration
 from .relink import RelinkError, RelinkRepo
 
 _METADATA = {"mod_id", "mod_name", "author", "mod_description"}
-_COMMON = {"type", "id", "name", "description", "content_key"}
+_COMMON = {"type", "id", "name", "description", "name_locales", "description_locales", "content_key"}
+# The JSON field names follow the CLI. Reuse its scalar broadcast and per-level validation.
+_LEVEL_FIELDS = {
+    "attack": "attacks", "defense": "defenses", "kire_type": "kire_types",
+    "kire_level": "kire_levels", "slots": "slots", "affinity": "affinities",
+}
 _FIELDS = {
     "item": {"icon_type", "rarity", "sell_price", "max_carry"},
     "armor": {"part", "model_id", "price", "defense", "shop"},
-    "weapon": {"weapon_kind", "model_id", "price", "rarity", "attack", "kire_type"},
+    "weapon": {"weapon_kind", "model_id", "price", "rarity"} | set(_LEVEL_FIELDS),
 }
 
 
@@ -55,6 +60,16 @@ def _validate_fields(obj: dict[str, Any], allowed: set[str], required: set[str])
             if not isinstance(value, str) or "\x00" in value:
                 raise ContentError(f"{key} must be a string without NUL")
             value.encode("utf-8")  # JSON escape sequences can produce isolated surrogate code points.
+        elif key in {"name_locales", "description_locales"}:
+            if not isinstance(value, dict):
+                raise ContentError(f"{key} must be an object mapping language codes to strings")
+            for text in value.values():
+                if not isinstance(text, str) or "\x00" in text:
+                    raise ContentError(f"{key} values must be strings without NUL")
+                text.encode("utf-8")
+        elif key in _LEVEL_FIELDS and isinstance(value, list):
+            if not value or any(type(number) is not int for number in value):
+                raise ContentError(f"{key} must be an integer or a nonempty integer array")
         elif key == "shop":
             if not isinstance(value, bool):
                 raise ContentError("shop must be a boolean")
@@ -69,9 +84,12 @@ def _entry(mod_id: str, raw: Any) -> Declaration:
     kind = row.get("type")
     if kind not in content.TYPES:
         raise ContentError("type must be one of: " + ", ".join(content.TYPES))
-    _validate_fields(row, _COMMON | _FIELDS[kind], {"type", "id", "name"})
+    _validate_fields(row, _COMMON | _FIELDS[kind], {"type", "id"})
     row.pop("type")
     native_id = row.pop("id")
+    for field, argument in _LEVEL_FIELDS.items():
+        if field in row:
+            row[argument] = row.pop(field)
     suffix = f"/{row.get('part', 0)}" if kind == "armor" else ""
     row.setdefault("content_key", f"{mod_id.lower()}:{kind}/{native_id}{suffix}")
     return content.declaration(mod_id, ctype=kind, native_id=native_id, **row)

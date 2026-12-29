@@ -14,7 +14,7 @@
   - `api`：跨 `docs/RUNTIME-MODS-*.md`、`sdk/runtime-mod/` 头文件/Lua 库/示例的只读检索。
   - `ports`：复用 Monster-Ports 现成工具（`info`、`list`、`check`、`render`、`reserve`、`build`、`menu`、`map-port`、`run TOOL`）；运行 cwd 为 Monster-Ports 根；不搬代码、不改 Monster-Ports。
 - **Linux + Windows 跨平台**：`rmtool` 纯 Python 标准库、无 POSIX shell 依赖；路径/编码兼容 Windows（含空格路径、UTF-8 子进程输出）；CI 矩阵 `ubuntu-latest` + `windows-latest`（Python 3.10/3.12/3.13）；`Makefile` 仅作为 Linux/macOS/MSYS2 便利入口，Windows 用 `py -3 -m ...`/`python -m ...`。
-- `make test` / `python -m unittest discover -s tests -v`：假 Relink + 假 Monster-Ports 单元测试（37 tests），不依赖游戏数据/网络；临时目录 `.work/tmp`（或 `RMTOOL_TEST_TMP`），不写系统 `/tmp`。
+- `make test` / `python -m unittest discover -s tests -v`：假 Relink + 假 Monster-Ports 单元测试，不依赖游戏数据/网络；临时目录 `.work/tmp`（或 `RMTOOL_TEST_TMP`），不写系统 `/tmp`。
 - 真仓库联调：当前 Relink + Monster-Ports `doctor/info/api/ports list/check/render/new/check/audit/pack/verify` 通过；见 `docs/evidence/2026-12-29-m0.md`。
 
 ## M1 — RM API 目录、模板与诊断增强（首版已完成，2026-12-29）
@@ -27,7 +27,7 @@
 - `rmtool inspect [--json]`：静态体检（不执行 mod）：`mod.ini`/Lua 入口；WASM 二进制 imports/exports 解析、要求导出 `rmod_init`、与 catalog 的 181 个已知导入交叉核对（未知导入 warning）；Native PE/ELF/Mach-O 识别 + 可选 `llvm-nm`/`nm` 检查 `rmod_init`；AOT 文件缺失 warning。
 - `rmtool check --json`：包装 `rmod_check.py` 文本输出为按目标分组的 `results[].errors/warnings` + `stdout/stderr`，保留退出码；有效/无效 mod 均已实测。
 - `rmtool ports list --json`：包装 Monster-Ports `registry.py list` 为结构化 modules（module/state/maintainer/species/quest_id/era/map/rem）。
-- 测试：**37 tests**（含 8 个模板、inspect WASM/Lua/Native、check JSON、ports list JSON）。
+- 测试：单元测试（含 8 个模板、inspect WASM/Lua/Native、check JSON、ports list JSON、content 扩展、deps、presets、locale、explain）。
 
 **M1 后续（未完成）**：
 
@@ -66,24 +66,36 @@
   - 诊断面板：运行 `rmod_check`/`rmod_audit`，按文件/行聚合错误与警告，点击跳转。
   - 构建/打包/运行：调用 `rmod_pack.py` 与 Monster-Ports 的 `build_menu.py`/`build_port.py`；可选启动本地 Relink + 该 mod，抓取 `log.txt`/RM 错误并回显（需要用户自备游戏与 Relink）。
 - 与 `rmtool` 的关系：Workbench 通过 `rmtool` 的 JSON/CLI 或共享 Python 侧逻辑复用同一套定位/检查/检索/`ports` 调用；不重复实现 SDK/移植构建器规则。
-  - API 一键插入代码片段；Monster-Ports 图形化构建表单（目前通用命令输入框+check/render）；代码编辑器语法高亮/撤销。
+  - API 片段直接插入文件/编辑器（目前 Copy snippet 到剪贴板）；Monster-Ports 的 menu/map-port 图形化表单（build 已有表单，其余用自定义命令）；代码编辑器语法高亮/撤销；M3 内容/参数构建器（Builder 表单仅基础 item/armor/weapon）。
 - 非目标：不做 3D 资产预览/编辑、不做 Forge 插件开发。
 
-## M3 — 创作加速与本地测试回路（首版进行中）
+## M3 — 创作加速与本地测试回路（首版完成，2026-12-29）
 
 - **内容/参数构建器（首版已完成，2026-12-29）**：
   - `rmtool content new MOD_ID --type item|armor|weapon ...`：校验参数（ID 范围/部位/武器种类等），复制上游 `lib/{mhgu,content,registry}.lua`，生成 `mod.ini` + `main.lua`（`mhgu.item`/`mhgu.equipment`/`mhgu.weapon` 声明 + `mhgu.finalize()`）+ README，并自动 `rmod_check`。
   - Workbench **构建（Builder）** 标签页：按类型显示字段 → `Generate content mod`（调 `rmtool content new`）→ 输出/打开目录；`--self-test` 增加 `builder=ok`。
   - 真实 Relink 验证：item/armor/weapon 三个生成模组均 `rmod_check 0/0`、`inspect ok=true`；**未在游戏内加载/验证数值/图标/工房行为**（需要游戏与合法存档；生成器仅保证清单/API 名称/文件结构通过上游静态检查）。
-  - **M3 后续**：风格/控制器/任务/地图/怪物/护石/预设构建器；图形化表单扩展（目前 item/armor/weapon）。
+  - **扩展（2026-12-29 批次）**：本地化名称/描述（8 语言表，`--name-locale`/`--description-locale`）、多级武器/防具（`--attack/--kire-type/--kire-level/--slots/--affinity/--defense` 逗号列表，可选统计随 level 输出）、额外统计校验；真实 `mhgu.lua` 校验 + 真实 `rmod_check 0/0`；上游 GU 数值上限（如 kire_level ≤12、rarity 1..11、armor level ≤21）已在文档/README 注记但未硬拒绝（保持约定范围）。
+  - **M3 剩余**：风格/控制器/任务/地图/怪物/护石/预设构建器；Workbench Builder 表单暴露新参数（目前 CLI 可用）。
 - **本地测试辅助（已由 M2 Run 页覆盖首版）**：安装到 `runtime_mods`、detached 启动 Relink、stdout/stderr 日志捕获/自动刷新/错误高亮；工作区自检；不修改存档；进一步可做无头/模拟检查与实时 tail 过滤。
 - **多语言/本地化（首版已完成，2026-12-29）**：
   - `rmtool locale report MOD_DIR [--ref en] [--langs ...] [--json]`：按上游 `rmod_check` 规则（默认/mod 段 `key = value`、`#`/`;` 注释、行内注释、语言 `en/es/zh/ko/ja/fr/de/ru`）报告缺失/多余/空值/重复键/解析错误/未知语言/缺失期望语言；有问题退出 1。
   - `rmtool locale fill MOD_DIR [--from en] [--to zh,ja,...] [--write] [--create] [--json]`：把参考语言缺失键追加到目标语言（默认 dry-run；`--write` 写入；`--create` 新建缺失语言文件；追加块带 `# TODO translate` 注释；保留既有内容/注释）。
   - 真实 `hello-f1`：report OK（en/zh 6 keys）；`--langs en,zh,ja` 正确报缺失；复制后 `fill --to ja,ko --create --write` 生成 6 键并 report OK。
   - Workbench 已支持报告、预览和确认写入。`--replace-empty` 可选补空值，保留非空翻译。
-- **依赖与模板**：`deps` 支持依赖图、版本、冲突、停用和顺序预检，导出 JSON / DOT。`templates` 和工作台模板页显示 SDK 可用性。预设库待做。
+- **依赖与模板**：`load-plan` 支持依赖图、版本、冲突、停用和顺序预检，导出 JSON / DOT。`templates` 和工作台模板页显示 SDK 可用性。
 - **批量创作**：`content batch` 和工作台 JSON 页面支持物品、防具与武器混合生成。检查页已显示修复建议。见[指南](AUTHORING.md)及[验证记录](evidence/2026-12-29-authoring.md)。
+- **依赖分析（首版已完成，2026-12-29）**：
+  - `rmtool deps TARGET [--siblings DIR] [--json]`（`rmtool/deps.py`）：单 mod 或 siblings 根目录；解析 `[mod]/[dependencies]/[optional_dependencies]/[conflicts]/[load_order]`；semver + 范围（`*`、`[x]`、`[lo,hi)` 等，按文档/runtime 语法，修正上游 Python range 的已知兼容差异）；缺失/版本不匹配/可选/冲突/自依赖/环/重复 id/坏清单/load_order 校验；输出 `mods/edges/conflicts/load_order/order/cycles/issues/errors/warnings`；exit 0/1/2；真实 `examples/` 19 mods 扫描通过（dep-user→dep-lib OK，顺序正确）。
+  - 说明：`rmod_check`/运行时仍是可加载性权威；deps 对 required missing / optional 等严重度按任务约定（required missing=error，optional=warning），与上游个别 warning/error 判定可能不同；详见 `docs/evidence/2026-12-29-m3-batch.md`。
+- **预设/示例库与模板画廊（首版已完成，2026-12-29）**：
+  - `rmtool preset list|show ID [--var k=v ...]|templates [--json]`（`rmtool/presets.py`）：27 个预设（hooks 3 / events 3 / settings 4 / ui 3 / content 5 / workflow 7 / diagnostics 2）+ 14 模板画廊（覆盖 `templates.TEMPLATES`，含别名与注意事项）；`{{placeholder}}` 替换；纯只读；错误退出 2。
+  - 校验：18 个 Lua 预设经真实 `rmod_check 0/0`；5 个 content 预设经真实 `mhgu.lua` `finalize()`；模板/工作流命令经真实 CLI 校验；发现上游 `lua-f1-page`/`p2-panel` 使用位置参数 `rm.setting_action` 与当前运行时 table 形式不符（已写入预设/gallery 注意事项，未改上游）。
+- **Workbench 诊断/片段/Ports 表单（2026-12-29 批次）**：
+  - 新 **诊断** 标签页（第 11 个）：Explain check（`explain --check --json`，逐条展示 error/warning + 主题 cause/fix/see）、Locale report（逐语言缺失/多余/空值/重复/解析错误 + `Fill dry-run`/`Fill missing keys (write)`）、Deps（顺序/依赖边/冲突/issues）；切换 mod 自动刷新；`--tab NAME|N`/`--select MOD|N` 便于直达/截图。
+  - API Catalog **Copy snippet**（hooks/events/lua_api/wasm_imports/manifest/exports/content_fields；复制到剪贴板）；Ports **Build port (form)**（Module/Root/SDK/CC/NDK/Out → Fill build command/Run build；menu/map-port 仍走自定义命令）。
+  - `--self-test` 扩展为 `explain=ok locale=ok deps=ok`（含坏 mod 非零 JSON/cause+fix、locale dry-run/--write/复检、deps 干净路径）；保留原有检查；截图 `docs/evidence/2026-12-29-m3-diagnostics.png`。
+  - 限制：诊断一次只针对当前 mod；Locale fill 不建缺失语言文件（用 CLI `--create`）、不自动翻译/备份；Copy snippet 不进文件；Ports 表单只覆盖 build；Builder 表单尚未暴露 content 新参数。
 - **调试（首版已完成，2026-12-29）**：
   - `rmtool explain [QUERY...]` / `--list` / `--json`：19 个主题的知识库（bad-game、bad-api、bad-version、bad-id、bad-kind、bad-section、bad-manifest、bad-entry、bad-wasm、bad-native、bad-lua、lua-unknown-api、locale、deps、content、runtime-init、pack、audit-risk、not-found）；输出原因、修复、参考文档/命令；未知查询退出 2。
   - `rmtool explain --check MOD_DIR... [--json]`：运行 `rmod_check` 并把每条 error/warning 映射到主题（优先强匹配）；退出码沿用 check；未命中条目提示 `--list`。

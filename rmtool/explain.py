@@ -289,7 +289,13 @@ def explain_messages(messages: list[str], *, limit: int = 3) -> list[dict]:
         all_matches = explain(message)
         strong = [t for t in all_matches if t["score"] >= 30]
         matches = (strong or all_matches)[:limit]
-        out.append({"message": message, "topics": [{"id": t["id"], "title": t["title"], "score": t["score"]} for t in matches]})
+        out.append({
+            "message": message,
+            "topics": [
+                {"id": t["id"], "title": t["title"], "score": t["score"], "cause": t["cause"], "fix": t["fix"], "see": t["see"]}
+                for t in matches
+            ],
+        })
     return out
 
 
@@ -309,7 +315,7 @@ _FIX_EN = {
     "bad-lua": "Check event names, setting IDs and allowed values against the SDK catalog.",
     "lua-unknown-api": "Look up the symbol with rmtool api and check your host version.",
     "locale": "Run locale report to find missing, duplicate and empty translation keys.",
-    "deps": "Check enabled siblings, version ranges and cycles in the Dependencies tab.",
+    "deps": "Check enabled siblings, version ranges and cycles in the Load plan tab.",
     "content": "Check registration keys, native IDs and field limits against the SDK.",
     "runtime-init": "Review the first [rm] error in log.txt and the F1 Runtime Mods page.",
     "pack": "Check signing dependencies and key selection in the Pack tab.",

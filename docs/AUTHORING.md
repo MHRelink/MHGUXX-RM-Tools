@@ -20,8 +20,10 @@ Copy the [example](../examples/workshop-kit.json). A batch creates a single Lua 
 | --- | --- | --- |
 | `item` | 2991–65534 | `icon_type`, `rarity` (0–20), `sell_price`, `max_carry` |
 | `armor` | 1287–65535 | `part` (0–4), `model_id`, `price`, `defense` (0–255), `shop` |
-| `weapon` | 256–65535 | `weapon_kind`, `model_id`, `price`, `rarity` (1–11), `attack`, `kire_type` (0–163) |
+| `weapon` | 256–65535 | `weapon_kind`, `model_id`, `price`, `rarity` (1–11), `attack`, `kire_type` (0–163), `kire_level` (0–12), `slots`, `affinity`, `defense` |
 
+- 可用 `"name_locales": {"zh": "工坊双刀"}` 和 `description_locales` 补充多语言。武器 `attack` 或防具 `defense` 可以写成数组，例如 `[82, 92]` 代表两级。其他武器等级参数可以用同长度数组或单个整数。批量模式按原生范围校验，单条 `content new` 保留较宽的元数据范围。
+- Add translated strings via `name_locales` and `description_locales` objects. An array for weapon `attack` or armor `defense` sets the level count. Other weapon level fields accept arrays of that length or a single integer for all levels. Batch validation applies native limits. Single-entry creation retains the wider metadata ranges.
 - `weapon_kind` 支持 / Supported values include `gs ls sns db hammer hh lance gl sa cb ig lbg hbg bow`. Default / 默认 `gs`.
 - 默认内容键为 `<小写模组 ID>:<类型>/<ID>`，防具再加 `/<部位>`。同类内容键和 ID 不得重复。防具允许同一系列不同部位，共用 `model_id`、`price`、`defense` 和 `shop`。示例编号只用于演示，安装前自行核对其他模组和存档占用。
 - Default keys use `<lowercase-mod-id>:<type>/<id>`, with an extra `/<part>` for armor. Keep keys and IDs unique within a type. Armor parts in the same series must share the four fields above. Example IDs are illustrative. Check for collisions with other mods and existing saves before use.
@@ -30,18 +32,18 @@ Copy the [example](../examples/workshop-kit.json). A batch creates a single Lua 
 
 ## 依赖与检查 · Dependencies and diagnostics
 
-`deps` 需要 `--relink` 或 `MHGUXX_RELINK`。可传根目录或多个模组目录。根目录只取直接子目录，单独传模组时不自动加入兄弟目录。工作台传入本次扫描出的列表。检查按各自目录的 `enabled.txt` 处理优先顺序和 `# off: id`。可选依赖缺失时放行，启用但不满足版本时报告问题。循环会显示一条代表路径，剩余无法排序的节点标为 `blocked`。
+`deps TARGET [--siblings DIR]` 用于单个模组或同级目录分析。`load-plan` 读取启停配置并预估整组加载顺序，两者都无需 SDK。可传根目录或多个模组目录。根目录只取直接子目录，单独传模组时不自动加入兄弟目录。工作台传入本次扫描出的列表。检查按各自目录的 `enabled.txt` 处理优先顺序和 `# off: id`。可选依赖缺失时放行，启用但不满足版本时报告问题。循环会显示一条代表路径，剩余无法排序的节点标为 `blocked`。
 
-Supply `--relink` or `MHGUXX_RELINK` explicitly. Pass a root to include its direct children, or pass individual mod directories to model a selection. Workbench checks all scanned mods. The graph honors `enabled.txt` priority and disabled entries. Absent optional dependencies are allowed. Enabled optional dependencies must match. A cycle report shows one representative path and marks all unresolved nodes as blocked.
+Use `deps TARGET [--siblings DIR]` for a single mod and its siblings. Use `load-plan` to model enabled mods and predict the load order. Neither command requires an SDK. Pass a root to include its direct children, or pass individual mod directories to model a selection. Workbench checks all scanned mods. The graph honors `enabled.txt` priority and disabled entries. Absent optional dependencies are allowed. Enabled optional dependencies must match. A cycle report shows one representative path and marks all unresolved nodes as blocked.
 
 ```sh
-python -m rmtool --relink ../MHGUXX-Relink deps rmtool-out --dot > deps.dot
-python -m rmtool --relink ../MHGUXX-Relink deps rmtool-out --json
+python -m rmtool load-plan rmtool-out --dot > deps.dot
+python -m rmtool load-plan rmtool-out --json
 ```
 
 `edges` 从声明方指向目标，`order` 给出预计加载顺序。退出 0 表示未发现声明问题，1 表示存在问题，2 表示参数、目录或 SDK 错误。依赖检查不会运行模组或验证 Hook、资源、实际内容占号和入口文件。另用 `check --json` 检查单个模组，`results[].hints` 按主题合并修复建议，保留原始诊断和退出码。
 
-Edges point from the declaring mod to its target. Use `order` for the predicted order. Exit codes are 0 for clean, 1 for declared problems and 2 for input or SDK errors. This does not load mods or check hooks, resource collisions, live content IDs or entry files. Use `check --json` for per-mod diagnostics. The additional `hints` array groups matching advice without changing the SDK result.
+Edges point from the declaring mod to its target. Use `order` for the predicted order. Exit codes are 0 for clean, 1 for declared problems and 2 for invalid input or I/O errors. This does not load mods or check hooks, resource collisions, live content IDs or entry files. Use `check --json` for per-mod diagnostics. The additional `hints` array groups matching advice without changing the SDK result.
 
 ## 翻译与安装 · Translation and installation
 

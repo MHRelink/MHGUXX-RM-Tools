@@ -16,10 +16,12 @@ from . import apiindex
 from . import batch
 from . import catalog as catalog_mod
 from . import content as content_mod
-from . import deps
+from . import load_plan
+from . import deps as deps_mod
 from . import explain as explain_mod
 from . import inspect as inspect_mod
 from . import locale as locale_mod
+from . import presets as presets_mod
 from . import templates
 from .ports import PORTS_SCRIPTS, PortsError, PortsRepo, discover_ports
 from .relink import CORE_TOOLS, RelinkError, RelinkRepo, discover_relink
@@ -439,9 +441,21 @@ def cmd_inspect(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- content builder (M3)
 
 
+def _parse_locale_items(items: list[str] | None) -> dict[str, str] | None:
+    out: dict[str, str] = {}
+    for item in items or []:
+        if "=" not in item:
+            raise content_mod.ContentError(f"locale must be LANG=TEXT: {item!r}")
+        lang, text = item.split("=", 1)
+        out[lang.strip()] = text
+    return out or None
+
+
 def cmd_content_new(args: argparse.Namespace) -> int:
     try:
         repo = _relink(args)
+        name_locales = _parse_locale_items(args.name_locale)
+        description_locales = _parse_locale_items(args.description_locale)
         return content_mod.create_content_mod(
             repo,
             args.mod_id,
@@ -449,6 +463,8 @@ def cmd_content_new(args: argparse.Namespace) -> int:
             native_id=args.native_id,
             name=args.name,
             description=args.description,
+            name_locales=name_locales,
+            description_locales=description_locales,
             content_key=args.content_key,
             dest=args.dest,
             mod_name=args.mod_name,
@@ -461,11 +477,14 @@ def cmd_content_new(args: argparse.Namespace) -> int:
             part=args.part,
             model_id=args.model_id,
             price=args.price,
-            defense=args.defense,
+            defenses=args.defense,
             shop=args.shop,
             weapon_kind=args.weapon_kind,
-            attack=args.attack,
-            kire_type=args.kire_type,
+            attacks=args.attack,
+            kire_types=args.kire_type,
+            kire_levels=args.kire_level,
+            slots=args.slots,
+            affinities=args.affinity,
         )
     except content_mod.ContentError as exc:
         _print_error(str(exc))
@@ -554,6 +573,22 @@ def cmd_explain(args: argparse.Namespace) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------- dependency analysis (M3)
+
+
+def cmd_deps(args: argparse.Namespace) -> int:
+    try:
+        report = deps_mod.analyze(args.target, siblings=args.siblings)
+    except deps_mod.DepsError as exc:
+        _print_error(str(exc))
+        return 2
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(deps_mod.format_text(report))
+    return 0 if report["ok"] else 1
+
+
 # --------------------------------------------------------------------------- localization (M3)
 
 
@@ -632,6 +667,54 @@ def cmd_locale_fill(args: argparse.Namespace) -> int:
     else:
         print("locale fill: nothing to do")
     return code
+
+
+# --------------------------------------------------------------------------- presets / template gallery (M3)
+
+
+def _parse_preset_vars(items: list[str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for item in items:
+        if "=" not in item:
+            raise presets_mod.PresetError(f"--var must be KEY=VALUE: {item!r}")
+        key, value = item.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise presets_mod.PresetError(f"--var needs a placeholder name: {item!r}")
+        out[key] = value
+    return out
+
+
+def cmd_preset_list(args: argparse.Namespace) -> int:
+    items = presets_mod.list_presets()
+    if getattr(args, "json", False):
+        print(json.dumps({"tool": TOOL_VERSION, "command": "preset", "action": "list", "count": len(items), "presets": items}, ensure_ascii=False, indent=2))
+        return 0
+    print(presets_mod.format_preset_list())
+    return 0
+
+
+def cmd_preset_show(args: argparse.Namespace) -> int:
+    try:
+        values = _parse_preset_vars(args.var)
+        preset = presets_mod.get_preset(args.preset_id, values or None)
+    except presets_mod.PresetError as exc:
+        _print_error(str(exc))
+        return 2
+    if getattr(args, "json", False):
+        print(json.dumps({"tool": TOOL_VERSION, "command": "preset", "action": "show", "preset": preset}, ensure_ascii=False, indent=2))
+        return 0
+    print(presets_mod.format_preset(preset))
+    return 0
+
+
+def cmd_preset_templates(args: argparse.Namespace) -> int:
+    items = presets_mod.list_templates()
+    if getattr(args, "json", False):
+        print(json.dumps({"tool": TOOL_VERSION, "command": "preset", "action": "templates", "count": len(items), "templates": items}, ensure_ascii=False, indent=2))
+        return 0
+    print(presets_mod.format_templates())
+    return 0
 
 
 # --------------------------------------------------------------------------- Monster-Ports commands
@@ -794,9 +877,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--description", help="description metadata")
     p.set_defaults(func=cmd_new)
 
-    p = deps.add_parser(sub)
-    p.add_argument("--relink", metavar="PATH", default=argparse.SUPPRESS,
-                   help="trusted MHGUXX-Relink checkout (or set MHGUXX_RELINK)")
+    _add_common_relink(load_plan.add_parser(sub))
 
     p = sub.add_parser("list", help="list installed Runtime Mods (delegates to rmod_list.py)")
     _add_common_relink(p)
@@ -846,6 +927,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("target", metavar="MOD_DIR", help="mod directory (or its mod.ini)")
     p.set_defaults(func=cmd_inspect)
 
+    deps_p = sub.add_parser("deps", help="M3: dependency/version/conflict/load-order analyzer (mod dir or sibling root)")
+    deps_p.add_argument("target", metavar="TARGET", help="mod directory (or its mod.ini) or a directory of sibling mods")
+    deps_p.add_argument("--siblings", metavar="DIR", default=None, help="sibling mods root (default: parent of a mod dir, else TARGET)")
+    deps_p.add_argument("--json", action="store_true", help="machine-readable JSON report")
+    deps_p.set_defaults(func=cmd_deps)
+
     explain_p = sub.add_parser("explain", help="M3: explain rmod_check/runtime/pack errors (cause + fix)")
     _add_common_relink(explain_p)
     explain_p.add_argument("query", nargs="*", help="raw error text or topic id")
@@ -885,28 +972,53 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--type", choices=content_mod.TYPES, required=True, help="content type")
     p.add_argument("--id", dest="native_id", type=int, required=True, metavar="NATIVE_ID",
                    help="native game ID (item 2991..65534, armor 1287..65535, weapon data_id 256..65535)")
-    p.add_argument("--name", required=True, help="display name of the item/armor/weapon")
-    p.add_argument("--description", default="", help="item/equipment description")
+    p.add_argument("--name", default=None, help="display name of the item/armor/weapon (or use --name-locale)")
+    p.add_argument("--name-locale", action="append", default=[], metavar="LANG=TEXT",
+                   help="localized name entry (repeatable; en/es/zh/ko/ja/fr/de/ru)")
+    p.add_argument("--description", default="", help="item/equipment description (or use --description-locale)")
+    p.add_argument("--description-locale", action="append", default=[], metavar="LANG=TEXT",
+                   help="localized description entry (repeatable; en/es/zh/ko/ja/fr/de/ru)")
     p.add_argument("--content-key", metavar="KEY", help="content key (default: <mod-id>:<type>)")
     p.add_argument("--dest", metavar="DIR", help="destination root (default: current directory)")
     p.add_argument("--mod-name", help="mod display name (default: mod id)")
     p.add_argument("--author", default="", help="mod author metadata")
     p.add_argument("--mod-description", default="", help="mod description metadata")
     p.add_argument("--icon-type", type=int, default=20, help="item icon_type (default 20)")
-    p.add_argument("--rarity", type=int, default=1, help="rarity: item 0..20, weapon 1..11 (default 1)")
+    p.add_argument("--rarity", type=int, default=1, help="rarity 0..20 (native weapons 1..11, default 1)")
     p.add_argument("--sell-price", type=int, default=1, help="item sell_price (default 1)")
     p.add_argument("--max-carry", type=int, default=10, help="item max_carry (default 10)")
     p.add_argument("--part", type=int, default=0, help="armor part 0..4 (default 0)")
     p.add_argument("--model-id", type=int, default=1, help="model id (default 1)")
     p.add_argument("--price", type=int, default=180, help="shop price (default 180)")
-    p.add_argument("--defense", type=int, default=12, help="armor defense 0..255 (default 12)")
+    p.add_argument("--defense", type=str, default=None, metavar="N[,N...]",
+                   help="armor defense per level (default 12) or weapon level defense; accepts N or N,N,N")
     p.add_argument("--shop", action=argparse.BooleanOptionalAction, default=True, help="armor shop flag (default on)")
     p.add_argument("--weapon-kind", choices=content_mod.WEAPON_KINDS, default="gs", help="weapon kind (default gs)")
-    p.add_argument("--attack", type=int, default=82, help="weapon attack (default 82)")
-    p.add_argument("--kire-type", type=int, default=1, help="weapon kire_type 0..163 (default 1)")
+    p.add_argument("--attack", type=str, default=None, metavar="N[,N...]",
+                   help="weapon attack per level (default 82); N or N,N,N")
+    p.add_argument("--kire-type", type=str, default=None, metavar="N[,N...]",
+                   help="weapon kire_type per level (default 1); N or N,N,N")
+    p.add_argument("--kire-level", type=str, default=None, metavar="N[,N...]", help="optional weapon kire_level per level")
+    p.add_argument("--slots", type=str, default=None, metavar="N[,N...]", help="optional weapon slots per level")
+    p.add_argument("--affinity", type=str, default=None, metavar="N[,N...]", help="optional weapon affinity per level")
     p.set_defaults(func=cmd_content_new)
 
     # Monster-Ports existing tools (vertical builders stay in MHGUXX-Monster-Ports).
+    preset_p = sub.add_parser("preset", help="M3: curated snippets/presets and template gallery")
+    preset_p.set_defaults(func=cmd_preset_list)
+    psub = preset_p.add_subparsers(dest="preset_command", metavar="ACTION")
+    p = psub.add_parser("list", help="list curated presets (hooks/events/settings/ui/content/workflow/diagnostics)")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=cmd_preset_list)
+    p = psub.add_parser("show", help="show one preset; substitute {{key}} placeholders from --var")
+    p.add_argument("preset_id", metavar="ID", help="preset id (see `rmtool preset list`)")
+    p.add_argument("--var", action="append", default=[], metavar="KEY=VALUE", help="placeholder value (repeatable, e.g. --var mod_id=my-mod)")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=cmd_preset_show)
+    p = psub.add_parser("templates", help="template gallery for `rmtool new --template`")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.set_defaults(func=cmd_preset_templates)
+
     ports = sub.add_parser("ports", help="reuse existing MHGUXX-Monster-Ports tools (registry/builders)")
     _add_common_ports(ports)
     ports.set_defaults(func=cmd_ports_info)
