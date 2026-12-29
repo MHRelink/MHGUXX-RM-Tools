@@ -108,3 +108,15 @@
 - 首次 CI 暴露：`rmod_pack keygen`/ed25519 签名依赖 Python `cryptography`（本机已装，CI runner 未装 → keygen failed）；已在 `workbench.yml` 增加 `python -m pip install cryptography`，并在 Workbench 日志中对缺失情况追加 `[hint] ... pip install cryptography`。
 - 临时个人镜像 `MEKCCK/rm-tools-ci`：`RM Workbench build` run **`52537554686`**：**ubuntu-latest + windows-latest 均 success**（构建 + `--self-test`：keygen + signed pack/verify `pack=signed`、install、detached launch、api）；`RM tools tests` run **`52537554808`**：6/6 jobs success（31 tests）。临时仓库已删除。
 - 本地 Linux：`--self-test`（`pack=signed install=ok launch=ok api_matches=12`；带 `--ports` 时 `ports=6 ports_check=ok ports_render=ok`）通过；中文 UI 9 标签截图已更新；`.work/` 清理；`/tmp` 无我方文件。
+
+## M2 后续 5：Ports 自定义命令、Run 日志自动刷新/高亮、快捷键（2026-12-29 晚）
+
+- **Ports 自定义命令**：`ports_command` 输入框 + `Run command`；`split_command_line` 支持单/双引号与反斜杠转义；首 token 白名单 `info/list/check/render/reserve/build/menu/map-port/run`；参数原样透传（相对路径相对 Monster-Ports 根）；输出显示在 Ports 页/日志。支持 `build pink-rathian --root … --sdk … --cc … --ndk … --out …`、`menu …`、`map-port …`、`run <tool> …`。
+- **Run 日志自动刷新 + 高亮**：`Auto refresh (0.75s)` 默认开，按 `ImGui::GetTime()` 轮询 `read_file_tail`；最多显示 400 行；错误（error/fatal/failed/bad-/crash/[rm]…load）红色、warning/hint 黄色。
+- **快捷键**：`F5` 重载 Workspace + Catalog；`Ctrl+S` 保存 mod.ini；`Ctrl+Enter` Check；`Ctrl+Shift+Enter` Inspect；`Ctrl+Shift+A` Audit。
+- **`--self-test` 扩展**：带 `--ports` 时额外运行自定义命令 `list`，校验输出包含 `anjanath`（`ports_cmd=ok`）。
+- 本地验证（Linux）：
+  - 无 ports：`… pack=signed install=ok launch=ok api_matches=12`；
+  - 带 ports：`… pack=signed install=ok launch=ok api_matches=12 ports=6 ports_check=ok ports_render=ok ports_cmd=ok`；
+  - 构建成功；未在真实桌面点击测试 Ports 构建命令（透传链路已由 `list` 自检及命令行验证覆盖）。
+- 未实现：内置代码编辑器、API 一键插入片段、Ports 图形化表单（通用命令输入框已支持）、自绘内容批次编辑器、主题切换。

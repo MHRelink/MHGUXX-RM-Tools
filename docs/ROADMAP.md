@@ -53,7 +53,8 @@
   - **API Catalog 详情**：选中条目后可 Copy 或 Search docs（`api --json` 显示 `file:line text`）；**Ports 标签页**（`ports list --json` 只读表格）；Relink/Workspace/Ports/Game root **原生目录选择**、exe **原生文件选择**（SDL3）。
   - **Run 标签页**：自动探测/手动指定 Relink exe 与 game root；**Install selected mod → `<game>/runtime_mods/<id>`**（需勾选 Overwrite 才覆盖；不改存档/不写 `enabled.txt`）；**Launch Relink** detached 启动，stdout/stderr 重定向到 `.work/workbench-logs/relink-*.log`；**Refresh log** 读尾部 16KB；Open log/game/mod folder（`SDL_OpenURL`）；`--relink-exe`/`--game-dir` 可覆盖。
   - **源码（Files）页**：文件列表+只读预览+外部编辑器（`--editor`/`RM_WORKBENCH_EDITOR`，留空走系统默认程序）；**Pack 签名**：`--ed25519-key`/`--ed25519-pub` + `Keygen`（`pack keygen --out DIR` 自动填路径）；**Ports 操作**：`Check registry`（`ports check [--mods]`）与 `Render hunts.tsv`（`ports render --out`）。
-  - `--self-test` 扩展：keygen + signed pack/verify（`pack=signed`）、假游戏根 install、detached launch/日志；带 `--ports` 时 ports list/check/render（`ports_check=ok ports_render=ok`）。
+  - **Ports 自定义命令**：`Run command` 按 shell 风格引号拆分后透传 `ports build/menu/map-port/run ...`（首 token 白名单；输出页内显示）；**Run 日志自动刷新/高亮**（0.75s，错误红/警告黄）；**快捷键**：F5 重载、Ctrl+S 保存、Ctrl+Enter Check、Ctrl+Shift+Enter Inspect、Ctrl+Shift+A Audit。
+  - `--self-test` 扩展：keygen + signed pack/verify（`pack=signed`）、假游戏根 install、detached launch/日志；带 `--ports` 时 ports list/check/render/custom `list`（`ports_check=ok ports_render=ok ports_cmd=ok`）。
   - 日志面板、Reload、Catalog 刷新；`--self-test`（无窗口，CI 用：catalog/inspect/check/audit/pack+verify，pack 写 `.work/` 后清理）、`--screenshot PATH`（截图/回归）；不写 `imgui.ini`、不写 `/tmp`、不执行 mod 代码。
   - 已做：Linux 双路径（系统 SDL3 / FetchContent）构建、19 mods 自检、离屏/真实显示 GUI 冒烟、截图；Linux+Windows CI 构建+自检（见 `workbench.yml`）。
 - **M2 后续（未完成）**：
@@ -65,7 +66,7 @@
   - 诊断面板：运行 `rmod_check`/`rmod_audit`，按文件/行聚合错误与警告，点击跳转。
   - 构建/打包/运行：调用 `rmod_pack.py` 与 Monster-Ports 的 `build_menu.py`/`build_port.py`；可选启动本地 Relink + 该 mod，抓取 `log.txt`/RM 错误并回显（需要用户自备游戏与 Relink）。
 - 与 `rmtool` 的关系：Workbench 通过 `rmtool` 的 JSON/CLI 或共享 Python 侧逻辑复用同一套定位/检查/检索/`ports` 调用；不重复实现 SDK/移植构建器规则。
-  - 内置代码编辑器（目前只读预览+外部编辑器）；API 一键插入代码片段；Monster-Ports 构建/菜单/换图按钮（目前只读列表+check/render）；实时日志 tail/错误高亮；深色主题细节/快捷键。
+  - 内置代码编辑器（目前只读预览+外部编辑器）；API 一键插入代码片段；Monster-Ports 图形化构建表单（目前通用命令输入框+check/render）；主题切换/细节。
 - 非目标：不做 3D 资产预览/编辑、不做 Forge 插件开发。
 
 ## M3 — 创作加速与本地测试回路

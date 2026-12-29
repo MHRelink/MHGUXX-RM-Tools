@@ -110,6 +110,9 @@ struct AppState {
     std::string file_preview;
     std::string ports_mods;
     std::string ports_hunts_out;
+    std::string ports_command;
+    bool auto_refresh_log = true;
+    double last_log_refresh = 0.0;
     std::string pack_key;
     std::string pack_pub;
     std::string pack_keygen_dir = "keys";
@@ -167,6 +170,43 @@ void pick_file_target(AppState& state, DialogTarget target, const std::string& i
 
 void pick_executable(AppState& state) {
     pick_file_target(state, DialogTarget::Executable, state.relink_exe);
+}
+
+bool split_command_line(const std::string& line, std::vector<std::string>& out) {
+    out.clear();
+    std::string current;
+    char quote = 0;
+    bool escaped = false;
+    bool has_token = false;
+    for (char c : line) {
+        if (escaped) {
+            current += c;
+            escaped = false;
+            has_token = true;
+        } else if (c == '\\' && quote != '\'') {
+            escaped = true;
+            has_token = true;
+        } else if (quote) {
+            if (c == quote) quote = 0;
+            else current += c;
+            has_token = true;
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+            has_token = true;
+        } else if (c == ' ' || c == '\t') {
+            if (has_token) {
+                out.push_back(current);
+                current.clear();
+                has_token = false;
+            }
+        } else {
+            current += c;
+            has_token = true;
+        }
+    }
+    if (escaped || quote) return false;
+    if (has_token) out.push_back(current);
+    return true;
 }
 
 void open_path(AppState& state, const fs::path& path, const std::string& what) {
@@ -642,6 +682,57 @@ void run_ports_action(AppState& state, const std::string& action) {
     append_log(state, "[ports " + action + "] rc=" + std::to_string(code) + "\n" + clip_output(output, 1200));
 }
 
+void run_ports_custom(AppState& state) {
+    if (state.bridge.ports.empty()) {
+        state.status = "ports path not set";
+        append_log(state, "[ports] set the MHGUXX-Monster-Ports path first");
+        return;
+    }
+    std::vector<std::string> tokens;
+    if (!split_command_line(state.ports_command, tokens)) {
+        state.status = "ports command parse error";
+        append_log(state, "[ports cmd] unbalanced quote or trailing escape");
+        return;
+    }
+    if (tokens.empty()) {
+        state.status = "ports command empty";
+        append_log(state, "[ports cmd] enter e.g. build pink-rathian --root ... --out ... or run map-port --help");
+        return;
+    }
+    static const char* known[] = {"info", "list", "check", "render", "reserve", "build", "menu", "map-port", "run"};
+    bool ok_action = false;
+    for (const char* name : known) {
+        if (tokens[0] == name) {
+            ok_action = true;
+            break;
+        }
+    }
+    if (!ok_action) {
+        state.status = "ports command rejected";
+        append_log(state, "[ports cmd] unsupported first token '" + tokens[0] + "'; use info/list/check/render/reserve/build/menu/map-port/run");
+        return;
+    }
+    std::vector<std::string> args = {"--ports", state.bridge.ports};
+    if (!state.bridge.relink.empty()) {
+        args.push_back("--relink");
+        args.push_back(state.bridge.relink);
+    }
+    args.push_back("ports");
+    for (const std::string& token : tokens) args.push_back(token);
+    std::string output;
+    int code = -1;
+    std::string error;
+    if (!rmwb::run_rmtool(state.bridge, args, output, code, error)) {
+        state.status = "ports command failed to start";
+        state.ports_output = error;
+        append_log(state, "[ports cmd] " + error);
+        return;
+    }
+    state.ports_output = output;
+    state.status = code == 0 ? "ports command OK" : "ports command failed";
+    append_log(state, "[ports cmd] rc=" + std::to_string(code) + "\n" + clip_output(output, 1200));
+}
+
 void run_pack(AppState& state, bool verify_only) {
     if (state.selected < 0) {
         state.status = "no mod selected";
@@ -982,11 +1073,17 @@ int self_test(AppState& state) {
             return 1;
         }
         fs::remove(state.ports_hunts_out, ec);
+        state.ports_command = "list";
+        run_ports_custom(state);
+        if (state.status != "ports command OK" || state.ports_output.find("anjanath") == std::string::npos) {
+            std::fprintf(stderr, "self-test: ports custom command failed: %s\n", state.status.c_str());
+            return 1;
+        }
     }
     fs::remove_all(selftest_dir, ec);
     const std::string ports_suffix = state.bridge.ports.empty()
         ? std::string()
-        : (" ports=" + std::to_string(ports_count) + " ports_check=ok ports_render=ok");
+        : (" ports=" + std::to_string(ports_count) + " ports_check=ok ports_render=ok ports_cmd=ok");
     std::printf(
         "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok api_matches=%zu%s\n",
         state.mods.size(),
@@ -1128,6 +1225,15 @@ void draw_ports_tab(AppState& state) {
     ImGui::InputTextWithHint("##ports-out", tr("hunts.tsv output path", "hunts.tsv 输出路径"), &state.ports_hunts_out);
     ImGui::SameLine();
     if (ImGui::Button(tr("Render hunts.tsv", "生成 hunts.tsv"))) run_ports_action(state, "render");
+
+    ImGui::SetNextItemWidth(620);
+    ImGui::InputTextWithHint("##ports-cmd", tr("custom ports command: build pink-rathian --root ... --sdk ... --cc ... --ndk ... --out ... | menu ... | map-port ...",
+                                               "自定义移植命令：build pink-rathian --root ... --sdk ... --cc ... --ndk ... --out ... | menu ... | map-port ..."),
+                             &state.ports_command);
+    ImGui::SameLine();
+    if (ImGui::Button(tr("Run command", "执行命令"))) run_ports_custom(state);
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s", tr("args pass through as typed (relative paths resolve from Monster-Ports root)", "参数原样透传（相对路径相对 Monster-Ports 根目录）"));
     if (!state.ports_output.empty()) {
         ImGui::BeginChild("ports-output", ImVec2(0, 96), true);
         ImGui::TextUnformatted(state.ports_output.c_str());
@@ -1236,7 +1342,8 @@ void draw_manifest_tab(AppState& state) {
     ImGui::SameLine();
     if (ImGui::Button(tr("Open folder", "打开目录"))) open_path(state, state.mods[state.selected], "mod folder");
     ImGui::SameLine();
-    ImGui::TextDisabled("%s", tr("edit mod.ini; Save writes the file", "编辑 mod.ini；点击保存才写文件"));
+    ImGui::TextDisabled("%s", tr("edit mod.ini; Save writes file | F5 reload | Ctrl+S save | Ctrl+Enter check | Ctrl+Shift+Enter inspect | Ctrl+Shift+A audit",
+                                 "编辑 mod.ini；保存才写文件 | F5 重载 | Ctrl+S 保存 | Ctrl+Enter 检查 | Ctrl+Shift+Enter 体检 | Ctrl+Shift+A 审计"));
     ImGui::Separator();
     const ImVec2 avail = ImGui::GetContentRegionAvail();
     ImGui::InputTextMultiline("##manifest", &state.manifest_text, ImVec2(-1.0f, std::max(120.0f, avail.y - 8.0f)));
@@ -1495,17 +1602,51 @@ void draw_run_tab(AppState& state) {
     if (ImGui::Button(tr("Open log file", "打开日志文件")) && !state.run_log_path.empty()) open_path(state, state.run_log_path, "log file");
     ImGui::SameLine();
     if (ImGui::Button(tr("Open mod folder", "打开模组目录")) && state.selected >= 0) open_path(state, state.mods[state.selected], "mod folder");
+    ImGui::SameLine();
+    ImGui::Checkbox(tr("Auto refresh (0.75s)", "自动刷新 (0.75s)"), &state.auto_refresh_log);
+    if (state.auto_refresh_log && !state.run_log_path.empty() && ImGui::GetTime() - state.last_log_refresh > 0.75) {
+        state.last_log_refresh = ImGui::GetTime();
+        refresh_run_log(state);
+    }
     ImGui::BeginChild("run-log", ImVec2(0, 0), true);
     if (!state.run_ran || state.run_log.empty()) {
-        ImGui::TextDisabled("%s", tr("Launch Relink (or pick a log and press Refresh) to inspect its stdout/stderr here.",
-                                     "启动 Relink（或刷新日志）后在这里查看 stdout/stderr。"));
+        ImGui::TextDisabled("%s", tr("Launch Relink (or pick a log and press Refresh) to inspect its stdout/stderr here. Errors are highlighted.",
+                                     "启动 Relink（或刷新日志）后在这里查看 stdout/stderr；错误行会高亮。"));
     } else {
-        ImGui::TextUnformatted(state.run_log.c_str());
+        std::istringstream stream(state.run_log);
+        std::string line;
+        int lines = 0;
+        while (std::getline(stream, line)) {
+            ++lines;
+            if (lines > 400) {
+                ImGui::TextDisabled("... (%d more lines; see the log file)", 0);
+                break;
+            }
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            const std::string low = lower(line);
+            const bool is_error = low.find("error") != std::string::npos || low.find("fatal") != std::string::npos ||
+                                  low.find("failed") != std::string::npos || low.find("bad-") != std::string::npos ||
+                                  low.find("crash") != std::string::npos || low.find("[rm] ") != std::string::npos && low.find("load") != std::string::npos;
+            const bool is_warn = !is_error && (low.find("warn") != std::string::npos || low.find("hint") != std::string::npos);
+            const ImVec4 color = is_error ? ImVec4(1.0f, 0.45f, 0.42f, 1.0f)
+                               : is_warn ? ImVec4(1.0f, 0.82f, 0.4f, 1.0f)
+                               : ImVec4(0.88f, 0.9f, 0.93f, 1.0f);
+            ImGui::TextColored(color, "%s", line.c_str());
+        }
     }
     ImGui::EndChild();
 }
 
 void draw_ui(AppState& state) {
+    ImGuiIO& io = ImGui::GetIO();
+    if (ImGui::IsKeyPressed(ImGuiKey_F5, false)) {
+        scan_mods(state);
+        if (!state.bridge.relink.empty()) run_catalog(state, true);
+    }
+    if (io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_S, false) && state.selected >= 0) save_manifest(state);
+    if (io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Enter, false) && state.selected >= 0) run_check(state);
+    if (io.KeyCtrl && io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Enter, false) && state.selected >= 0) run_inspect(state);
+    if (io.KeyCtrl && io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_A, false) && state.selected >= 0) run_audit(state);
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(viewport->WorkPos);
     ImGui::SetNextWindowSize(viewport->WorkSize);
