@@ -1,4 +1,4 @@
-# 架构说明（M0 + M1 首版）
+# 架构说明（M0 + M1 首版 + M2 首版）
 
 ## 1. 定位
 
@@ -75,29 +75,39 @@ Relink 与 Monster-Ports 采用同一优先级：
 | 1 | 检查失败/未找到匹配（`doctor` 有 error、`api` 查询无结果、上游脚本返回 1） |
 | 2 | 用法错误 / 检出未找到 / 核心工具缺失 / `new` 不支持 kind / `ports run` 工具不存在 |
 
-## 4. 未来组件（M1/M2）
+## 4. RM Workbench（M2 首版）
+
+- `workbench/`：C++17 桌面应用，Dear ImGui 1.92.8（核心 + SDL3/SDLRenderer3 后端 + imgui_stdlib）+ SDL3 3.4.18（2D SDLRenderer；Linux/Windows；CMake FetchContent 或系统 SDL3）；`third_party/` vendor 固定版本（MIT；见各自 README/LICENSE）。
+- `workbench/src/rmtool_bridge.*`：通过 `python -m rmtool ... --json`（`catalog`/`check`/`inspect`）获取数据；`PYTHONPATH` 指向 `rmtool/` 源码目录、`PYTHONUTF8=1`、`PYTHONDONTWRITEBYTECODE=1`；跨平台 `popen/_popen` 捕获合并输出；不写临时文件、不写 `/tmp`。
+- `workbench/src/main.cpp`：SDL3 窗口/渲染器 + ImGui；首屏包含 Workspace Mod 列表、Manifest 编辑/保存、Check/Inspect 诊断、API Catalog 搜索/过滤与日志；`--self-test` 不初始化 SDL（CI 用），`--screenshot PATH` 在渲染 N 帧后保存首个可用帧（`SDL_RenderReadPixels`+`SDL_SaveBMP`），`--frames N` 用于烟测；`io.IniFilename=nullptr` 避免写 `imgui.ini`。
+- 安全/边界：只读 `mod.ini` 与 WASM/Native 文件（静态解析）；不执行 mod、不修改上游仓库；仅 `Save mod.ini` 显式写用户选中的 mod 文件。
+- CI：`.github/workflows/workbench.yml` 在 ubuntu-latest + windows-latest 上 FetchContent 构建 SDL3 + Workbench，克隆公开 `MHGUXX-Relink`，运行 `--self-test`。
+- Workbench 不直接依赖 Vulkan；SDL3 自动选择渲染驱动（Linux 可走 Vulkan/OpenGL/software；Windows 走 D3D11/等）。若未来需要 GPU 3D 面板，再评估 Vulkan 后端。
+- 未完成项见 `docs/ROADMAP.md` M2 后续（Audit/Pack、文件对话框、Relink 启动/日志采集、API 详情/插入、Ports 面板、中文 UI 等）。
+
+## 5. 未来组件（M1 剩余/M3/M4）
 
 - **API 目录（M1）**：从 Relink 文档/SDK 生成机器可读 JSON（hooks/events/ops/content 字段/manifest/常量/示例链接），`rmtool api --json` 扩展为查询接口；模板库与诊断增强复用该目录。
 - **Workbench（M2）**：C++ / ImGui / SDL3 / Vulkan 桌面应用（与 Relink 一致的 UI 技术栈；只做 RM 作者工作台）。通过 `rmtool` 的 JSON/CLI 或共享 Python 侧逻辑完成定位/校验/检索/`ports` 调用；不复制上游规则，不在 Workbench 内嵌游戏运行时。首期视图：项目树、清单检查器、API 面板、诊断面板、构建/打包/运行日志。
 - **Monster-Ports 复用边界**：垂直构建器（`build_menu`/`build_port`/`map_port` 等）继续由 Monster-Ports 维护；M1 只增加桥接/检查/JSON 包装。未来若某通用组件稳定且需要多处复用，再评估抽取到本仓库并让 Monster-Ports 依赖（当前不做迁移）。
 - **本地测试回路（M3）**：需要用户显式配置游戏路径；只启动/收集日志，不修改存档、不内置游戏文件；运行前提示 RM mod 的信任/安全边界。
 
-## 5. 测试与临时文件
+## 6. 测试与临时文件
 
 - `make test` 导出 `TMPDIR=$(CURDIR)/.work/tmp`，使用 `unittest` + 临时假 Relink/假 Monster-Ports 目录；不依赖网络/游戏数据/上游仓库。31 tests 覆盖 doctor（含 strict/optional ports）、info、new/list/check/audit/pack 透传与退出码、api 搜索/标题/JSON、ports info/list/check/render/reserve/build/menu/map-port/run 与未知工具错误、catalog 各 section/过滤/未知 section、模板（lua 别名、wasm-rust 跨平台生成、Lua 示例模板、冲突与缺失参数）、`check --json` 解析与退出码、`inspect`（WASM 正常/未知导入/缺 rmod_init/坏 magic/缺文件、Lua、Native 格式）、`ports list --json` 解析、含空格路径。
 - 仓库 `.work/` 为 gitignore 的本地工作目录（临时文件/日志），不提交。
 - 不用 `/tmp` 存构建/测试大文件；本地开发请把 `TMPDIR`/输出目录放在 `.work/` 下（`Makefile` 已设置）。
 
-## 6. 平台支持（Linux + Windows）
+## 7. 平台支持（Linux + Windows）
 
 - **Python 层（rmtool）**：仅标准库；无 `os.system`/shell 脚本依赖；路径统一 `pathlib.Path`；`subprocess` 以列表参数调用；Windows 盘符/反斜杠/空格路径与 POSIX 路径均支持；`PYTHONUTF8=1` 传给上游 Python 工具，捕获输出显式 UTF-8 解码（`errors="replace"`）避免 Windows 代码页问题。
 - **入口**：`python -m rmtool` / `py -3 -m rmtool` 跨平台；`pyproject.toml` 提供可选 `rmtool` console script（`pip install -e .`）；`Makefile` 只是 Linux/macOS/MSYS2 便利封装，不要求 Windows 用户安装 `make`。
 - **Monster-Ports 工具**：它们自身按 host 平台选择 NDK 工具链（`win32`/`linux`/`darwin`）；`rmtool ports` 只负责以正确 cwd 调用，Linux/Windows 均可传 `--cc`（MinGW-w64）与 `--ndk`（Android NDK）路径；含空格路径通过 argv 原样传递。
 - **测试/CI**：`tests/` 使用假 Relink/假 Monster-Ports；CWD 比较使用 `os.path.normcase` + `Path.resolve()`；临时目录 `.work/tmp`（`RMTOOL_TEST_TMP` 可覆盖）；CI 矩阵 `ubuntu-latest` + `windows-latest` × Python 3.10/3.12/3.13。
-- **Workbench（M2）**：C++/ImGui/SDL3/Vulkan + CMake；Linux（clang/GCC）与 Windows（MSVC/MinGW-w64）构建；避免 POSIX-only API；后续加 macOS。
+- **Workbench（M2）**：C++17/ImGui/SDL3 + CMake；Linux（clang/GCC）与 Windows（MSVC/MinGW-w64）构建；避免 POSIX-only API；`popen`/`_popen`、`filesystem`、UTF-8 子进程；不写 `imgui.ini`/临时文件；后续加 macOS。
 - **平台边界**：`rmod_*` 上游工具、Monster-Ports 的 4G 重建依赖（Pillow/texture2ddecoder）等由各自仓库保证；本仓库在双平台只做发现/调用/校验/检索，不假设系统 shell 工具（除可选的 git/rust/clang/wamrc 探测）。
 
-## 7. 版本/兼容
+## 8. 版本/兼容
 
 - `rmtool` 版本见 `rmtool/__init__.py`（M0：0.1.0）。
 - Relink 侧版本通过 `git describe` 探测用于 `info`/后续兼容性提示；工具不强制某个精确版本，但 M1 起模板/目录会显式声明验证过的 Relink 版本 + ABI v17/59 导出基线。

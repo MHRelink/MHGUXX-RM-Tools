@@ -1,0 +1,44 @@
+name: RM Workbench build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  workbench:
+    name: workbench (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Clone public MHGUXX-Relink for self-test fixtures
+        run: git clone --depth 1 https://github.com/MHRelink/MHGUXX-Relink.git relink
+      - name: Configure Workbench (FetchContent SDL3)
+        run: cmake -S workbench -B build-workbench -G Ninja -DCMAKE_BUILD_TYPE=Release
+      - name: Build Workbench
+        run: cmake --build build-workbench --parallel
+      - name: Headless self-test
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f build-workbench/rmworkbench.exe ]; then
+            BIN=build-workbench/rmworkbench.exe
+            ROOT="$(cygpath -w "$PWD")"
+          else
+            BIN=build-workbench/rmworkbench
+            ROOT="$PWD"
+          fi
+          "$BIN" --self-test --relink "$ROOT/relink" --workspace "$ROOT/relink/sdk/runtime-mod/examples"

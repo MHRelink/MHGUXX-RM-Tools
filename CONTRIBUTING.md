@@ -32,6 +32,20 @@ python3 -m rmtool --ports ../MHGUXX-Monster-Ports ports list
 - 显式 `--relink`/`--ports` 路径应严格校验；自动发现只作为便利回退。
 - 代码风格：类型标注、`from __future__ import annotations`、无裸 `except`；用法/环境错误用退出码 2；透传上游退出码。
 
+## Workbench（C++/ImGui）
+
+```bash
+cmake -S workbench -B build-workbench -G Ninja -DCMAKE_BUILD_TYPE=Release -DRM_USE_SYSTEM_SDL3=ON
+cmake --build build-workbench -j 8
+./build-workbench/rmworkbench --self-test --relink ../MHGUXX-Relink --workspace ../MHGUXX-Relink/sdk/runtime-mod/examples
+```
+
+- Workbench 只是 RM API 作者 UI；业务规则（catalog/check/inspect）仍由 `python -m rmtool ... --json` 提供，不在 C++ 重复实现。
+- C++17；Linux + Windows（MSVC/MinGW-w64）；跨平台 API（`std::filesystem`、`popen`/`_popen`）；UI 文案保持 ASCII/英文（避免默认字体缺字；中文可通过 `--cjk-font` 加载字体后再加）。
+- 不写 `imgui.ini`、不创建临时文件/`/tmp`、不执行 mod 代码；仅显式 `Save` 写 `mod.ini`。
+- 第三方依赖固定版本并 vendor 在 `third_party/`（ImGui 1.92.8、nlohmann/json 3.11.3，均 MIT）；新增依赖/升级需先讨论并更新许可证与 README。
+- CI：`.github/workflows/workbench.yml`（Linux + Windows 构建 + `--self-test`）；改动后本地至少跑一次 `--self-test` 与（有显示时）`--screenshot` 冒烟。
+
 ## 提交
 
 - 提交信息用祈使句/短说明，例如：`rmtool: add ports passthrough`、`docs: add M1 API catalog plan`。

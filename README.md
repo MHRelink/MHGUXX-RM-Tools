@@ -2,7 +2,7 @@
 
 **MHGUXX-Relink Runtime Mods (RM API) 模组开发工具**
 
-面向 [MHGUXX-Relink](https://github.com/MHRelink/MHGUXX-Relink) **Runtime Mods（RM API）** 作者的开发工具仓库：项目脚手架、API 检索、静态校验/审核、打包/签名/安装、以及现成怪物移植工具的统一复用入口（后续还有 RM Workbench 桌面工作台）。
+面向 [MHGUXX-Relink](https://github.com/MHRelink/MHGUXX-Relink) **Runtime Mods（RM API）** 作者的开发工具仓库：项目脚手架、API 检索、静态校验/审核、打包/签名/安装、现成怪物移植工具的统一复用入口，以及 **RM Workbench 桌面工作台**（M2 首版）。
 
 > **范围（RM-only）**
 > - 只服务 **RM API** 模组：`runtime_mods/<id>/`、`mod.ini`、Lua `rm.*`、WASM（`rmod_wasm.h`）、Native（`RmHostApi` v17 / `mod_native*.h`）、内容注册/控制器/怪物/UI/事件/音频等。
@@ -45,7 +45,7 @@ py -3 -m rmtool --ports C:\path\to\MHGUXX-Monster-Ports ports list
 py -3 -m unittest discover -s tests -v
 ```
 
-## 当前进度（M0 + M1 首版）
+## 当前进度（M0 + M1 首版 + M2 首版）
 
 - 私有仓库 `MHRelink/MHGUXX-RM-Tools`；`rmtool` CLI（Python 3.9+ 标准库，无第三方依赖；Linux + Windows）：
   - `doctor`：检查 Python、Relink 检出/核心 SDK/文档、可选工具链（git/Rust/wasm32/clang/wamrc）、以及可选的 Monster-Ports 检出/工具。
@@ -57,12 +57,14 @@ py -3 -m unittest discover -s tests -v
   - `inspect [--json]`（M1）：静态体检 mod 目录（不执行 mod 代码）：解析 `mod.ini`、检查 Lua 入口；WASM 解析二进制 imports/exports，要求导出 `rmod_init`，并与 `catalog` 的 181 个已知导入交叉核对（未知导入仅警告）；Native 识别 PE/ELF/Mach-O 并在有 `llvm-nm`/`nm` 时检查 `rmod_init` 符号；AOT 文件缺失警告。
   - `check --json`（M1）：包装 `rmod_check.py` 输出，返回按目标分组的 `errors`/`warnings`/`stdout`（保留原退出码）。
   - `ports`：复用 Monster-Ports 现成工具——`info`、`list`（`--json` 结构化模块清单）、`check`、`render`、`reserve`、`build`、`menu`、`map-port`，以及通用 `run TOOL`。
-- 测试：`make test` 或 `python -m unittest discover -s tests -v`（31 tests；假 Relink + 假 Monster-Ports，无游戏数据；临时目录走 `.work/tmp` 或 `RMTOOL_TEST_TMP`，不写系统临时目录）。
+- **RM Workbench（M2 首版）**：`workbench/` 下的 C++17 + Dear ImGui 1.92.8 + SDL3 桌面工作台（SDL_Renderer3，Linux + Windows 跨平台；CMake + FetchContent 固定 SDL3 3.4.18 / 可选用系统 SDL3；ImGui/nlohmann 已 vendor）。首屏：Workspace Mod 列表、`mod.ini` 编辑/保存、Check/Inspect 诊断、API Catalog 搜索/过滤（Ctrl+点击复制）、日志；`--self-test` 无窗口自检、`--screenshot` 截图；不写 `imgui.ini`/不创建临时文件/不执行 mod 代码。截图见 `docs/evidence/2026-12-29-m2-workbench.png`。
+- 测试：`make test` 或 `python -m unittest discover -s tests -v`（31 tests；假 Relink + 假 Monster-Ports，无游戏数据；临时目录走 `.work/tmp` 或 `RMTOOL_TEST_TMP`，不写系统临时目录）；Workbench 自检/构建见 `workbench/README.md`。
 - 真机/真仓库联调：
   - M0：当前 `MHGUXX-Relink`（`1.0-preview-8-g3fe0704b`）与 `MHGUXX-Monster-Ports` 跑通 `doctor/info/api/ports info/list/check/render/new/check/audit/pack/verify`，见 [`docs/evidence/2026-12-29-m0.md`](docs/evidence/2026-12-29-m0.md)。
+  - M2 首版：Linux 构建（系统 SDL3 + FetchContent SDL3 两条路径）成功；`--self-test` 通过（19 mods、hello-f1、catalog 21/23/59/181/182/20/15，check+inspect OK）；离屏/真实显示 GUI 冒烟通过；截图 `docs/evidence/2026-12-29-m2-workbench.png`；见 [`docs/evidence/2026-12-29-m2-workbench.md`](docs/evidence/2026-12-29-m2-workbench.md)。
   - M1 首版 + 补充：`catalog` 真实计数（21/23/59/181/182/20/15）；8 个模板（`lua-f1`/`lua-f1-page`/`lua-ui`/`lua-events`/`lua-hit-logger`/`lua-content`/`lua-weapon`/`wasm-rust`）全部生成并通过 `rmod_check 0/0`（`wasm-rust` 另经 `python build.py` 实际编出 wasm）；`inspect` 对 `wasm-rust` 模板识别 8 imports/4 exports（`rmod_init` 在列）、未知导入/缺 `rmod_init`/坏 magic/缺文件均按预期报错或警告；`check --json` 有效/无效 mod 正确解析；`ports list --json` 真实输出 6 个模块。见 [`docs/evidence/2026-12-29-m1.md`](docs/evidence/2026-12-29-m1.md)。
 
-后续计划：M1 剩余（更多内容/控制器模板、WASM/Native 产物静态检查、错误解释）、RM Workbench 桌面工作台（M2，C++/ImGui + SDL3 + Vulkan/Relink 风格，**Linux + Windows 跨平台**）、创作加速与本地测试回路（M3）、分发/审核/文档（M4）。详见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
+后续计划：M1 剩余（更多内容/控制器模板、错误解释、`audit` JSON 等）、**M2 后续**（Audit/Pack、文件对话框、Relink 启动/日志采集、API 详情/插入、Ports 面板、中文 UI 等）、创作加速与本地测试回路（M3）、分发/审核/文档（M4）。详见 [`docs/ROADMAP.md`](docs/ROADMAP.md)。
 
 ## 快速开始
 
@@ -105,7 +107,14 @@ python3 -m rmtool --ports /path/to/MHGUXX-Monster-Ports ports build pink-rathian
     --sdk /path/to/MHGUXX-Relink/runtime --cc x86_64-w64-mingw32-gcc --ndk /path/to/ndk --out /abs/out/port
 python3 -m rmtool --ports /path/to/MHGUXX-Monster-Ports ports run build_port --help
 
-# 5. 测试（Linux/macOS/MSYS2 可用 make；Windows 原生用 python -m unittest discover -s tests -v）
+# 5. 构建/运行 RM Workbench（Linux/Windows；CMake + ImGui + SDL3）
+cmake -S workbench -B build-workbench -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build-workbench -j 8
+./build-workbench/rmworkbench --self-test --relink /path/to/MHGUXX-Relink \
+    --workspace /path/to/MHGUXX-Relink/sdk/runtime-mod/examples
+./build-workbench/rmworkbench --relink /path/to/MHGUXX-Relink --workspace /path/to/runtime_mods
+
+# 6. 测试（Linux/macOS/MSYS2 可用 make；Windows 原生用 python -m unittest discover -s tests -v）
 make test
 ```
 
@@ -130,10 +139,13 @@ rmtool/                   rmtool CLI 包（Python 标准库）
   catalog.py              M1：机器可读 API 目录提取（只读；不执行上游 Python）
   templates.py            M1：模板（rmod_new 类、上游示例类、wasm-rust 跨平台）
   inspect.py              M1：静态体检（manifest、WASM imports/exports、Native 格式/符号）
+workbench/               M2：RM Workbench（C++17 + ImGui 1.92.8 + SDL3，CMake；Linux+Windows）
+third_party/             vendored ImGui 1.92.8（MIT）与 nlohmann/json 3.11.3（MIT）
 tests/test_rmtool.py      无游戏数据单元测试（假 Relink + 假 Monster-Ports；Windows/Linux 路径兼容）
 pyproject.toml            可选 pip install -e .（提供 rmtool 命令）；无第三方依赖
 Makefile                  Linux/macOS/MSYS2 便利入口（test / doctor / api / ports-info / clean）
-.github/workflows/tests.yml  Linux + Windows CI 矩阵（无游戏数据测试）
+.github/workflows/tests.yml  Linux + Windows CI 矩阵（Python/rmtool 无游戏数据测试）
+.github/workflows/workbench.yml  Linux + Windows CI：CMake 构建 Workbench + --self-test
 ```
 
 ## 许可
@@ -142,4 +154,4 @@ Makefile                  Linux/macOS/MSYS2 便利入口（test / doctor / api /
 
 ---
 
-**English (short)**: `MHGUXX-RM-Tools` is the **Runtime Mods (RM API) authoring toolchain** for MHGUXX-Relink (Lua/WASM/Native mods only; no Forge/NRO/MHguSDK, no asset/model editors, no game data). M0 ships `rmtool` (doctor/info/new/list/check/audit/pack/api) as a thin, strict, testable orchestration layer over upstream `sdk/runtime-mod/rmod_*.py`, plus `rmtool ports ...` to reuse the existing vertical build/registry tools in `MHGUXX-Monster-Ports` without moving them. Next: RM API catalog/templates (M1) and a C++/ImGui RM Workbench (M2).
+**English (short)**: `MHGUXX-RM-Tools` is the **Runtime Mods (RM API) authoring toolchain** for MHGUXX-Relink (Lua/WASM/Native mods only; no Forge/NRO/MHguSDK, no asset/model editors, no game data). M0 ships `rmtool` (doctor/info/new/list/check/audit/pack/api) as a thin, strict, testable orchestration layer over upstream `sdk/runtime-mod/rmod_*.py`, plus `rmtool ports ...` to reuse the existing vertical build/registry tools in `MHGUXX-Monster-Ports` without moving them. M1 adds the machine-readable API catalog/templates/inspect, and M2 ships the C++/ImGui/SDL3 RM Workbench (Linux + Windows).

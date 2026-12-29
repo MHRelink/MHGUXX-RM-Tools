@@ -38,11 +38,20 @@
 - **兼容性**：记录/校验目标 Relink 版本与 ABI v17 / 导出 59；不满足时给出明确提示（不静默降级）。
 - **非目标**：不生成 Forge NRO；不复制上游 SDK 实现；不做游戏资产。
 
-## M2 — RM Workbench 桌面工作台（C++/ImGui + Vulkan，参考 Relink/内部 Viewer 的完成度）
+## M2 — RM Workbench 桌面工作台（首版已完成，2026-12-29；后续迭代中）
 
 目标：给 RM 模组作者一个本地桌面工作台（不是资产/模型查看器）。
 
-- 技术栈：C++ / Dear ImGui / SDL3 + Vulkan（与 Relink 一致；UI 可独立于游戏运行；不引入游戏代码/资产）。**Linux + Windows 为一等目标**（CMake 构建；避免 POSIX-only API；Windows 可用 MSVC 或 MinGW-w64，Linux 用 clang/GCC；macOS 可后续）。
+- 技术栈：C++17 / Dear ImGui 1.92.8 / SDL3 + **SDL_Renderer3**（2D UI；Linux/Windows 跨平台；CMake；FetchContent 固定 SDL3 3.4.18 或系统 SDL3；ImGui/nlohmann json 已 vendor）。WASM/Native/Content 目录/检查逻辑通过 `python -m rmtool ... --json` 桥接，不重复实现规则；**Linux + Windows 为一等目标**。
+- **首版已落地**（见 `workbench/README.md`、`docs/evidence/2026-12-29-m2-workbench.md`）：
+  - Workspace 扫描（单 mod / runtime_mods / examples，深度≤3，自动跳过 .git/target/build）；Mod 列表 `id [kind] - name`。
+  - Manifest 标签页：查看/编辑/保存 `mod.ini`。
+  - Check 标签页：`check --json` 按目标展示 errors/warnings + 原始输出。
+  - Inspect 标签页：`inspect --json` 展示 Lua/WASM/Native/AOT 检查结果。
+  - API Catalog 标签页：搜索 + 分节过滤全部目录（Ctrl+点击复制条目）。
+  - 日志面板、Reload、Catalog 刷新；`--self-test`（无窗口，CI 用）、`--screenshot PATH`（截图/回归）；不写 `imgui.ini`、不创建临时文件、不执行 mod 代码。
+  - 已做：Linux 双路径（系统 SDL3 / FetchContent）构建、19 mods 自检、离屏/真实显示 GUI 冒烟、截图；Linux+Windows CI 构建+自检（见 `workbench.yml`）。
+- **M2 后续（未完成）**：
 - 首期界面：
   - 项目树：打开本地整合工作区（RM mod 目录 + 可选的 Monster-Ports 配方/构建输出）；显示 `mod.ini`、Lua/WASM/Native 源文件、`content.json`、资源/示例。
   - 清单检查器：`[mod]` 元数据/依赖/版本/kind/api/game 字段可视化编辑，保存前校验。
@@ -51,6 +60,7 @@
   - 诊断面板：运行 `rmod_check`/`rmod_audit`，按文件/行聚合错误与警告，点击跳转。
   - 构建/打包/运行：调用 `rmod_pack.py` 与 Monster-Ports 的 `build_menu.py`/`build_port.py`；可选启动本地 Relink + 该 mod，抓取 `log.txt`/RM 错误并回显（需要用户自备游戏与 Relink）。
 - 与 `rmtool` 的关系：Workbench 通过 `rmtool` 的 JSON/CLI 或共享 Python 侧逻辑复用同一套定位/检查/检索/`ports` 调用；不重复实现 SDK/移植构建器规则。
+  - Audit/Pack 按钮与报告；原生文件选择对话框；外部编辑器/内置代码编辑器联动；启动 Relink + 日志/错误采集；API 详情/一键插入片段；Monster-Ports 构建面板（registry/build_port/build_menu）；CJK 字体/中文 UI；深色主题细节/快捷键。
 - 非目标：不做 3D 资产预览/编辑、不做 Forge 插件开发。
 
 ## M3 — 创作加速与本地测试回路

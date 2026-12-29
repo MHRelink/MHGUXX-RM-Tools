@@ -11,6 +11,7 @@ __pycache__/
 # build/output
 dist/
 build/
+build-*/
 *.rmod
 runtime_mods/
 keys/
