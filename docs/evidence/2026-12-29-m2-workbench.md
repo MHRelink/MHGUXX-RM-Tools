@@ -49,3 +49,8 @@
   - `--self-test`：`workbench self-test OK: mods=19 selected=hello-f1 hooks=21 events=23 exports=59 wasm_imports=181 lua_api=182 manifest=20 content_fields=15 audit=medium pack=ok`（rc=0）。
   - 中文 UI 截图：`.work/workbench-zh.png` → `docs/evidence/2026-12-29-m2-workbench-zh.png`（1360×860；标签：清单/检查/审计/体检/打包/API 目录；日志 `[ui] CJK font: /usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc`）。
   - 未实现：文件对话框/外部编辑器/Relink 启动+日志/API 详情插入/Ports 面板/Pack 签名密钥。
+
+## 跨平台 CI（M2 后续提交 `32588fb`）
+
+- 临时个人镜像 `MEKCCK/rm-tools-ci`：`RM Workbench build` run **`52522386553`**：**ubuntu-latest + windows-latest 均 success**（构建后运行扩展的 `--self-test`，含 audit + pack/verify；Windows 上 pack/verify 经 MinGW 构建的 Workbench + `python -m rmtool` 通过）；`RM tools tests` run **`52522386341`**：6/6 jobs success（31 tests）。临时仓库已删除。
+- 本地 Linux 已再次验证 `--self-test` 与中文 UI 截图；`.work/` 清理；`/tmp` 无我方文件。
