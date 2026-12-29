@@ -120,3 +120,8 @@
   - 带 ports：`… pack=signed install=ok launch=ok api_matches=12 ports=6 ports_check=ok ports_render=ok ports_cmd=ok`；
   - 构建成功；未在真实桌面点击测试 Ports 构建命令（透传链路已由 `list` 自检及命令行验证覆盖）。
 - 未实现：内置代码编辑器、API 一键插入片段、Ports 图形化表单（通用命令输入框已支持）、自绘内容批次编辑器、主题切换。
+
+## 跨平台 CI（M2 后续 5 提交 `c81a22a`）
+
+- 临时个人镜像 `MEKCCK/rm-tools-ci`：`RM Workbench build` run **`52538781152`**：**ubuntu-latest + windows-latest 均 success**（构建 + `--self-test`：signed pack/install/launch/api）；`RM tools tests` run **`52538781294`**：6/6 jobs success（31 tests）。临时仓库已删除。
+- 本地 Linux：`--self-test`（无 ports 与带 ports 含 `ports_cmd=ok`）通过；`.work/` 清理；`/tmp` 无我方文件。
