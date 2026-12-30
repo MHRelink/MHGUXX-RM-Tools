@@ -161,3 +161,9 @@ Advisories:
 - `explain` 是正则+关键词映射，不替代上游错误文本；新错误若改写措辞可能需补 pattern。
 - 本批未改 `rmtool/cli.py`（`coexist` 旧 SDK 帮助句已在第五批；`deps`/`load-plan` 参数未变）；未改 Relink 仓库；`#75` 文档后续（`RUNTIME-MODS-NATIVE-ABI-POLICY.md` 的 `rm_native_net_ldn_status_v1` 小节）仍待做。
 - 真实游戏/Android 运行期未验证；`examples/tiers-demo` 的 `main.lua` 为占位，运行时行为不在本批范围。
+
+## 跨平台 CI（提交 `c8a8506`，临时镜像 `MEKCCK/rm-tools-ci`，已删）
+
+- `RM tools tests` run **`52690860414`**：**6/6 jobs success**（ubuntu/windows × Python 3.10/3.12/3.13；**545 tests**；Windows 跳过真实 Relink 可选测试）。
+- `RM Workbench build` run **`52690860466`**：**ubuntu + windows 均 success**（构建 + `--self-test`：hooks=21/events=23/exports=60/wasm_imports=184/lua_api=183/manifest=21/content_fields=15，`deps=ok release=ok ci=ok sign=ok`）。
+- 临时仓库已删除；本地 `make test`/真实 Relink 对照/文档链接检查通过；`.work/` 清理。
