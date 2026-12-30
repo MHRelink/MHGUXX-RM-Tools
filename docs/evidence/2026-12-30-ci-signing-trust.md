@@ -14,7 +14,7 @@
   - JSON payload 增加 `sign`（bool）与 `secrets`（`--sign` 时 `["RM_SIGNING_KEY_B64","RM_PUBLIC_KEY_B64"]`，否则 `[]`）；错误 payload 同样带 `sign`/`secrets`；`format_message` 在 `--sign` 模式下输出 secrets/信任锚/轮换提示（默认消息保持原样）。
   - `WORKFLOW_STEPS_SUMMARY` 默认不变；新增 `SIGNED_WORKFLOW_STEPS_SUMMARY`；`render_workflow(mod_path, relink_ref="master", *, sign=False)`。
 - `docs/AUTHORING.md`：新增「签名、CI 签名与信任锚/密钥轮换 · Signing, CI signing and trust anchors」章节（密钥生成、归档/索引签名与验签、信任锚 SHA-256 指纹、`ci init --sign` secrets 设置（`gh secret set` 一行命令/网页）、行为与 fork/安全边界、密钥轮换/吊销步骤、验证与边界、英文摘要）；`ci init` 中英文说明补充 `--sign` 指引。
-- `tests/test_ci.py`：18 → 23 tests（+5）：`--sign` YAML 结构/steps/条件/密钥名/密钥卫生/YAML 解析（PyYAML 可选）/`--sign --dry-run` 确定性/repo 独立/`--force` 签名↔未签名切换/错误 payload/`--help`/嵌入的 base64 解码命令实跑；默认 JSON payload 断言加 `sign`/`secrets`；既有默认工作流断言全部保持。
+- `tests/test_ci.py`：18 → 24 tests（+6；含后续真实 Actions 发现的 unsigned warning 回归）：`--sign` YAML 结构/steps/条件/密钥名/密钥卫生/YAML 解析（PyYAML 可选）/`--sign --dry-run` 确定性/repo 独立/`--force` 签名↔未签名切换/错误 payload/`--help`/嵌入的 base64 解码命令实跑；默认 JSON payload 断言加 `sign`/`secrets`；既有默认工作流断言全部保持。
 
 ## 2. 本地验证（无真实 GitHub Actions secrets 运行）
 
@@ -25,7 +25,7 @@
   - `rmod_pack.py pack hello-f1 ... --ed25519-key $RUNNER_TEMP/rm_signing.key` → `signed=ed25519`；`verify ... --ed25519-pub $RUNNER_TEMP/rm_signing.pub` → `signature: ed25519 signature: ok`，rc0。
   - 错误公钥验证 → `ed25519 signature mismatch`，rc1（预期失败）；未签名回落 pack + 无 `--pub` verify → rc0。
   - 公钥指纹示例：`sha256(ed25519.pub)` = `02726c4e6773d34d650fda9e77e2a969871efc8e11deada25042457bf868a578`（临时测试密钥，非发布密钥）；`rm -f` 后 `$RUNNER_TEMP` 无残留。
-- 测试：`python3 -B -m unittest tests.test_ci` → **23 tests OK**；全量 `python3 -B -m unittest discover -s tests` → **550 tests OK（17 skipped）**（原 545 + 5；默认 17 个可选真实检出测试 skipped）；`git diff --check` 干净。
+- 测试：`python3 -B -m unittest tests.test_ci` → **24 tests OK**；全量 `python3 -B -m unittest discover -s tests` → **551 tests OK（17 skipped）**（原 545 + 6；默认 17 个可选真实检出测试 skipped）；`git diff --check` 干净。
 - `rmtool ci init --help` 显示 `--sign`、两个 secret 名与 base64 说明；`ci init --sign --dry-run` 文本模式只打印 YAML 不写文件；`--force` 可在签名/未签名间切换；缺 `mod.ini` 错误 payload 含 `sign=true`/`secrets`，不建 `.github/`。
 
 ## 3. 信任锚与轮换要点（详见 AUTHORING）
@@ -36,6 +36,8 @@
 
 ## 4. 限制与待合并项
 
+> 后续更新（2026-12-30）：真实 GitHub Actions 三态已实跑并发现/修复无 secret 缺 `::warning` 缺陷，见本文末「真实 Actions 验证」与 `evidence/2026-12-30-ci-signing-real-actions.md`；以下原限制文字保留为历史记录。
+
 - **未在真实 GitHub Actions 上带 secrets 运行**：本机无临时作者仓库/密钥环境（也不应把测试私钥写入仓库 secrets）；已验证 = 生成的 YAML 结构/条件、PyYAML 解析、全部 run 脚本 `bash -n`、用真实上游 `rmod_pack.py` 本地执行与工作流相同的 pack/sign/verify 命令；GitHub 对 job/env secrets、`if: env.*`、fork PR 截断 secrets 的实际行为按文档与表达式推导，未实跑。首次真实使用时建议在测试仓库验证：无 secrets（应 warning+未签名成功）→ 只设私钥（应报缺公钥失败）→ 两个都设（应 signed+verify ok）。
 - `--sign` 工作流不改默认无 secret 工作流；`pull_request_target` 未使用；未实现自动密钥轮换/密钥托管；指纹锚定为文档流程，CLI 不强制校验外部指纹。
 - 文档：`README.md` / `docs/ROADMAP.md`（ci 说明、仍待做移除「CI 签名示例可执行化」等）按 lead 安排**未改**，合并后统一补；`docs/TUTORIAL.md` 未改。
@@ -45,4 +47,10 @@
 
 - `RM tools tests` run **`52713261618`**：**6/6 success**（ubuntu/windows × Python 3.10/3.12/3.13；**550 tests**，含 `test_ci` 23）。
 - `RM Workbench build` run **`52713261551`**：**ubuntu-latest + windows-latest 均 success**（含 UI 重做后构建 + `--self-test`）。
-- 临时仓库已删除；本地全量 550 tests 通过；真实 GitHub Actions 带 secrets 的三态（无 secret/单 secret/双 secret）仍未在作者仓库实跑，见上文限制。
+- 临时仓库已删除；本地全量 550 tests 通过（当时基线；修复 warning 后为 **551 tests**）；真实 GitHub Actions 三态已实跑，见文末与 `evidence/2026-12-30-ci-signing-real-actions.md`。
+
+
+## 真实 Actions 验证（2026-12-30 后续，临时作者仓库已删）
+
+- 详见独立证据 [`2026-12-30-ci-signing-real-actions.md`](2026-12-30-ci-signing-real-actions.md)：无 secret→`##[warning]`+未签名成功（run `52719720239`）；仅私钥/仅公钥→`##[error]` 失败（run `52718690870` / `52719167584`）；双 secret→签名+`verify --ed25519-pub` 通过（run `52719911068`；`rmod.pack.sig` 在归档内）。
+- 实跑发现：unsigned 分支此前无 `::warning` 输出；已在 `rmtool/ci.py` 修复并加 `test_sign_workflow_unsigned_fallback_warns`（`test_ci` 24、全量 551）。

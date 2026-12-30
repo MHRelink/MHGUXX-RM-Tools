@@ -275,6 +275,9 @@ _SIGNED_PACK_VERIFY_STEPS = """\
             echo "::error title=RM signing misconfigured::RM_PUBLIC_KEY_B64 is set but RM_SIGNING_KEY_B64 is empty; set both repository secrets or neither."
             exit 1
           fi
+          if [ -z "${RM_PUBLIC_KEY_B64:-}" ]; then
+            echo "::warning title=RM signing not configured::Neither RM_SIGNING_KEY_B64 nor RM_PUBLIC_KEY_B64 is set; packing an UNSIGNED archive. Configure both repository secrets to enable Ed25519 signing and verification (fork PRs do not receive repository secrets)."
+          fi
           MOD_PATH="$(cat .rm-ci/mod-path)"
           mkdir -p "$ARTIFACT_DIR"
           python "$RELINK_DIR/sdk/runtime-mod/rmod_pack.py" pack "$MOD_PATH" -o "$ARTIFACT_DIR/rm-mod-${{ matrix.os }}.rmod"

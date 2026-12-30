@@ -887,6 +887,8 @@ class CiInitTest(unittest.TestCase):
             'rm -f "$RUNNER_TEMP/rm_signing.pub"',
             "RM_SIGNING_KEY_B64 is set but RM_PUBLIC_KEY_B64 is empty",
             "RM_PUBLIC_KEY_B64 is set but RM_SIGNING_KEY_B64 is empty",
+            'echo "::warning title=RM signing not configured::',
+            "packing an UNSIGNED archive",
         ):
             self.assertIn(needle, workflow, needle)
 
@@ -944,6 +946,33 @@ class CiInitTest(unittest.TestCase):
             for step in job["steps"]:
                 if "run" in step:
                     self.assertEqual(step.get("shell"), "bash", step.get("name"))
+
+    def test_sign_workflow_unsigned_fallback_warns(self) -> None:
+        """No signing secrets must surface an explicit Actions warning, not a silent fallback."""
+        workflow = ci.render_workflow("mods/demo", "master", sign=True)
+        try:
+            import yaml  # type: ignore
+        except ImportError:
+            yaml = None  # type: ignore[assignment]
+        if yaml is not None:
+            job = yaml.safe_load(workflow)["jobs"]["rm-mod"]
+            steps = {step["name"]: step for step in job["steps"]}
+            unsigned = steps["Pack mod (rmod_pack, unsigned fallback without signing secrets)"]["run"]
+            signed = steps["Pack and sign mod (rmod_pack, Ed25519)"]["run"]
+        else:
+            unsigned = workflow
+            signed = ""
+        self.assertIn('echo "::warning title=RM signing not configured::', unsigned)
+        self.assertIn("packing an UNSIGNED archive", unsigned)
+        self.assertIn("::error title=RM signing misconfigured::", unsigned)
+        self.assertNotIn("::warning title=RM signing not configured::", signed)
+        # The warning is emitted only when the public key is also absent (private absent is
+        # already guaranteed by the step condition), after the misconfiguration error check.
+        self.assertLess(
+            unsigned.index("::error title=RM signing misconfigured::"),
+            unsigned.index("::warning title=RM signing not configured::"),
+        )
+        self.assertIn("::warning title=RM signing not configured::", workflow)
 
     def test_sign_workflow_dry_run_deterministic_and_independent(self) -> None:
         repo1 = self.git_repo("signed-one", subdir="mods/demo")

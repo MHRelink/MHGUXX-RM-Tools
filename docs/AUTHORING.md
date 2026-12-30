@@ -144,7 +144,7 @@ Workbench keeps the previous installation under `.rmworkbench-install-*/previous
 ### 验证与边界 · Verification and limits
 
 - 测试：`tests/test_ci.py` 覆盖 `--sign` YAML 结构/steps/条件/密钥名/密钥卫生/YAML 解析/`--sign --dry-run`/`--force` 切换/错误 payload/`--help`/嵌入的 base64 解码命令实跑；默认 `ci init` 输出逐字节不变（既有测试 + JSON 新增 `sign`/`secrets` 字段断言）。
-- 本地端到端：用真实上游 `rmod_pack.py keygen` → `pack --ed25519-key` → `verify --ed25519-pub` 与 base64 解码命令走通（见 `docs/evidence/2026-12-30-ci-signing-trust.md`）；**未在真实 GitHub Actions 上带 secrets 实跑**（本批仅生成/解析 YAML 与本地命令校验；fork PR/Environment 行为按 GitHub 文档与条件表达式推导，未实跑）。
+- 本地端到端：用真实上游 `rmod_pack.py keygen` → `pack --ed25519-key` → `verify --ed25519-pub` 与 base64 解码命令走通（见 `docs/evidence/2026-12-30-ci-signing-trust.md`）；**真实 GitHub Actions 三态已实跑**（无 secret→`::warning`+未签名成功；仅私钥/仅公钥→`::error` 失败；双 secret→签名+验签通过；实跑发现并修复无 secret 缺 warning 缺陷，见 `docs/evidence/2026-12-30-ci-signing-real-actions.md`）；fork PR/Environment 行为按 GitHub 文档与条件表达式推导，未单独在 fork 实跑。
 - 信任锚指纹核对、双公布与轮换是流程/文档约定；CLI 不强制校验外部指纹或自动轮换。轮换期间请保留旧公钥直到旧版本停止支持。
 
 ### English summary
