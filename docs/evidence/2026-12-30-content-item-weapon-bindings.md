@@ -199,3 +199,8 @@ English suggestion:
 
 - 新增 [`docs/evidence/2026-12-30-content-item-weapon-bindings.md`](2026-12-30-content-item-weapon-bindings.md)（schema 核实、支持/不支持矩阵、行等价性/claim/meta 输出、错误输出、限制、中文 README/ROADMAP 建议）。
 - 前序证据 [`docs/evidence/2026-12-30-content-amulet-presets.md`](2026-12-30-content-amulet-presets.md) 中“`item`/原生武器上的 `effects`/`traits` 不支持”的条目由本轮更新：原生武器已支持；`item` 仍不支持且确认是后端 schema 阻塞。
+
+## 合并后跨平台 CI（提交 `1b204fd`，临时镜像 `MEKCCK/rm-tools-ci`，已删）
+
+- 合并 `feat/content-bindings` + `feat/dependency-graph` 后：`RM tools tests` run **`52753564572`** **6/6 success**（ubuntu/windows × Python 3.10/3.12/3.13；**648 tests**）；`RM Workbench build` run **`52753564594`** **ubuntu-latest + windows-latest 均 success**。
+- 本地默认 648 tests OK（40 skipped）；设 `MHGUXX_RELINK` 时 648 OK（0 skipped）；真实 `rmod_check`/mock-host 见上文；临时仓库已删。

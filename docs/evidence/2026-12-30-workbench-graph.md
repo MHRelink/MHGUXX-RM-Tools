@@ -172,3 +172,10 @@ RM_WB_QA=graph .work/build-ui-graph-qa/rmworkbench --relink "$RELINK" --workspac
 ```
 
 夹具 `.work/ui-graph/.work/graph-cycle/`（8 个 mod：`cyc-a`/`cyc-b` 互依赖、`prov` provides `shared-net, net-alias`、`consumer` 必需别名 `shared-net` + 可选 `opt-lib`/`prov` + 冲突 `rival` + 推荐别名 `net-alias`、`rival`、`isolated`、`needy`→`missing-lib`、`opt-user` 可选 `prov`/`absent-opt`；均为 `kind=lua`/`api=1`/`game=1.4.0`）与 `.work/ui-graph/.work/graph-no-edges/`（`solo-a`、`solo-b` 无声明）在 worktree 内临时创建，被 `.gitignore` 忽略；`rmtool deps --json` 对 cycle 夹具输出 `ok=false`（3 errors/3 warnings），对 no-edges 输出 `ok=true`（0 errors/0 warnings）。
+
+## 合并后验证与跨平台 CI（提交 `1b204fd`，临时镜像 `MEKCCK/rm-tools-ci`，已删）
+
+- 合并 `feat/dependency-graph` + `feat/content-bindings` 后重建 `.work/build-final`：`--self-test`（本地 Relink 检出含 PR #79 本地合并：mods=20/exports=67）→ `... editor=ok highlight=ok graph=ok`；`--self-test --ports <abs>` 同 token + `ports=6 ...`；`--self-test-install`/`authoring`/`locale` 正常（authoring `problems=1` 系本地 Relink `examples/town` 的 mod.ini id 与目录名不匹配，属并行 PR 本地状态，非本批；CI 使用公开 master 19 示例时按既有通过）；`--graph --frames 4` 离屏 rc0；`python3 -m unittest discover -s tests` → **648 tests OK（40 skipped）**；`git diff --check` 干净。
+- `RM tools tests` run **`52753564572`**：**6/6 success**（ubuntu/windows × Python 3.10/3.12/3.13；**648 tests**）。
+- `RM Workbench build` run **`52753564594`**：**ubuntu-latest + windows-latest 均 success**（`dep_graph.h`/图视图改动在 MSVC/FetchContent SDL3 上构建 + 自检含 `graph=ok`）。
+- 本地未在真实 Windows/macOS 桌面目视依赖图；临时仓库已删。
