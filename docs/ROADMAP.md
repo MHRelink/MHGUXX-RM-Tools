@@ -27,7 +27,7 @@
 - `rmtool inspect [--json]`：静态体检（不执行 mod）：`mod.ini`/Lua 入口；WASM 二进制 imports/exports 解析、要求导出 `rmod_init`、与 catalog 动态提取的已知导入（当前 184 个）交叉核对（未知导入 warning）；Native PE/ELF/Mach-O 识别 + 可选 `llvm-nm`/`nm` 检查 `rmod_init`；AOT 文件缺失 warning。
 - `rmtool check --json`：包装 `rmod_check.py` 文本输出为按目标分组的 `results[].errors/warnings` + `stdout/stderr`，保留退出码；有效/无效 mod 均已实测。
 - `rmtool ports list --json`：包装 Monster-Ports `registry.py list` 为结构化 modules（module/state/maintainer/species/quest_id/era/map/rem）。
-- 测试：**545 tests**（含 8 个模板、inspect WASM/Lua/Native、check JSON、ports list/doctor/check-json/build+menu+map-port preflight、content 扩展 + style、batch + batch style、load-plan + tiers/provides/advisory、deps + tiers/provides/advisory、presets、locale、explain、release + --with-index + 索引签名、index/install + 索引验签、ci、coexist、PR 评审修复）。
+- 测试：**550 tests**（含 8 个模板、inspect WASM/Lua/Native、check JSON、ports list/doctor/check-json/build+menu+map-port preflight、content 扩展 + style、batch + batch style、load-plan + tiers/provides/advisory、deps + tiers/provides/advisory、presets、locale、explain、release + --with-index + 索引签名、index/install + 索引验签、ci、coexist、PR 评审修复）。
 
 **M1 后续（未完成）**：
 
