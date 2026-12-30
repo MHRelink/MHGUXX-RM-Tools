@@ -61,6 +61,7 @@ ALLOWED_RM_NAMES = {
     "BEFORE",
     "AROUND",
     "AFTER",
+    "HOOK_TICK",
     "asset_read",
     "call_arg",
     "call_next",
@@ -78,8 +79,11 @@ ALLOWED_RM_NAMES = {
     "hit_context",
     "hook",
     "hook_remove",
+    "hud_text",
     "log",
     "notify",
+    "register_content",
+    "register_controller_v1",
     "setting_action",
     "setting_bool",
     "setting_choice",
@@ -1108,7 +1112,7 @@ class TemplateGalleryTests(unittest.TestCase):
         self.assertEqual(names, list(templates.TEMPLATES))
         self.assertEqual(len(names), len(set(names)))
         self.assertEqual(set(names), set(templates.TEMPLATES))
-        self.assertEqual(len(gallery), 14)
+        self.assertEqual(len(gallery), 17)
         for name in templates.TEMPLATES:
             self.assertEqual(presets.get_template(name), gallery[names.index(name)])
 
@@ -1148,6 +1152,9 @@ class TemplateGalleryTests(unittest.TestCase):
             "lua-content": ("lua", "lua"),
             "lua-weapon": ("lua", "lua"),
             "wasm-rust": ("wasm", "rust"),
+            "lua-provider": ("lua", "lua"),
+            "lua-consumer": ("lua", "lua"),
+            "lua-controller": ("lua", "lua"),
         }
         self.assertEqual(set(expected), set(templates.TEMPLATES))
         for name, (kind, language) in expected.items():
@@ -1175,6 +1182,35 @@ class TemplateGalleryTests(unittest.TestCase):
             "lua-content": ["regdemo", "mhgu", "0x7f31", "romfs/nativeNX/GUI/regdemo/icon.tex", "namespace"],
             "lua-weapon": ["mod-weapon", "0x7f01", "lib/content.lua", "game.equip.lookup", "assets/blade.png"],
             "wasm-rust": ["wasm-rust", "no_std", "Cargo.toml", "build.py", "wasm32-unknown-unknown", "rmod_check"],
+            "lua-provider": [
+                "Local provider starter",
+                "provides = rm-example-lib",
+                "rm.shared_set",
+                "lua-consumer",
+                "locales/en.ini",
+                "rmod_check",
+                "0/0",
+            ],
+            "lua-consumer": [
+                "Local consumer starter",
+                "[dependencies] rm-example-lib = >=1.0.0",
+                "lua-provider",
+                "rm.shared_get",
+                "host.frame",
+                "0 errors / 1 expected warning",
+                "0/0",
+                "deps/load-plan",
+            ],
+            "lua-controller": [
+                "Local independent controller starter",
+                "rm.register_controller_v1(update, hud, monster_hook)",
+                "no-op update/HUD",
+                "monster_overrides",
+                "native monster",
+                "rm_native_register_controller_v1",
+                "rmod_check",
+                "0/0",
+            ],
         }
         self.assertEqual(set(keywords), set(templates.TEMPLATES))
         for name, needles in keywords.items():

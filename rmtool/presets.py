@@ -292,6 +292,65 @@ _PRESET_DEFS: tuple[dict[str, Any], ...] = (
             "MHGUXX-Relink sdk/runtime-mod/rmod_check.py (EVENTS set)",
         ],
     },
+    {
+        "id": "controller-v1-lua",
+        "title": "Independent Lua controller V1 (update / HUD / monster hook)",
+        "category": "events",
+        "summary": "Register one RM general controller per mod with rm.register_controller_v1(update, hud, monster_hook); optional monster event subscription; no native monster.",
+        "tags": ["controller", "register_controller_v1", "update", "hud", "monster_hook", "events", "lua"],
+        "body": _d(
+            r"""
+            -- {{mod_id}}: independent RM controller V1 (one controller per mod, registered during init).
+            -- Scaffold: rmtool new --template lua-controller {{mod_id}} --dest runtime_mods
+            -- then:     rmtool check runtime_mods/{{mod_id}}
+            --
+            -- update(dt): runs before host.frame each frame, dt in seconds.
+            -- hud(width, height, menu_open): foreground draw pass only; HUD helpers such as
+            -- rm.hud_text are valid only inside this callback.
+            -- monster_hook(event): receives RmMonsterHookV1 events this mod subscribes to
+            -- (monsters[].hooks / monster_overrides[].hooks); never runs without a subscription.
+            -- Any callback may be nil, but at least one is required.
+            local MOD_ID = '{{mod_id}}'
+            local elapsed = 0
+            local ticks = 0
+
+            assert(rm.register_controller_v1(
+                function(dt)
+                    elapsed = elapsed + (dt or 0)        -- keep cheap; do not block or re-enter
+                end,
+                function(width, height, menu_open)
+                    if menu_open then return end          -- skip drawing under the F1/menu overlay
+                    rm.hud_text(16, height - 36, 18, 0xffffffff, string.format('%s %.1fs', MOD_ID, elapsed))
+                end,
+                function(event)
+                    if event.event == rm.HOOK_TICK and event.args[1] == 1 then ticks = ticks + 1 end
+                    -- Delegate with nil; decide with 1..4 unsigned 32-bit values.
+                    -- Returning 0 is NOT delegation: it is a concrete decision.
+                    return nil
+                end
+            ))
+
+            -- Optional subscription so monster_hook receives TICK (5) from existing species 43;
+            -- verify the species id and hook numbers for your game version before uncommenting.
+            -- assert(rm.register_content([[{"monster_overrides":[{"id":43,"slots":[],"hooks":[5]}]}]]))
+            """.rstrip()
+        ),
+        "notes": [
+            "API: rm.register_controller_v1(update, hud, monster_hook) takes up to three callbacks (any may be nil, at least one required); success returns true, failure returns nil, err. Each mod may register at most one controller and only during init. update(dt) runs before host.frame each frame; hud(width, height, menu_open) runs in the foreground draw pass (not a GU action frame); monster_hook(event) receives the 64-byte RmMonsterHookV1 event for this mod's subscriptions.",
+            "Lifecycle: with no content batches the controller activates once init succeeds; with batches it activates only after ALL batches succeed (a failed batch/registration leaves it inactive; failed inits are not delivered). No hot unload. Callbacks must not block or re-enter; Lua errors count against the existing mod error budget. monster_hook may return nil to delegate or 1..4 unsigned 32-bit values to decide (returning 0 is NOT delegation). Only monster_hook may call monster_op_v1; update/HUD cannot.",
+            "Subscriptions are declared by a content batch in the same init, e.g. monsters[].hooks for a new species or monster_overrides[].hooks for an existing one (see RUNTIME-MODS-MONSTERS.md). Without a subscription monster_hook is never invoked and update/hud still run. A pure update/HUD controller needs no register_content batch at all.",
+            "Independent controller vs native monster: this preset is the controller side only. It does not create a species, model/motion graph, hit data or task spawn; a playable custom monster still requires hand-written GU resources and monsters[]/monster_overrides[] content (RUNTIME-MODS-MONSTERS.md). rmtool content does not generate native monsters and there is no headless verification of a playable monster.",
+            "Native v17 equivalent: Native C looks up the independent export rm_native_register_controller_v1 via rm_native_lookup(api, ...) and fills RmControllerV1 (size=sizeof spec, version=1, user, update, hud, monster) from runtime/mod_native_content.h; RmHostApi v17 layout is unchanged. WASM calls rm_register_controller_v1(flags, exchange) and exports rmod_update_v1 / rmod_hud_v1 / rmod_monster_hook_v1. The Lua controller V1 API is the same feature; the template is lua-controller.",
+            "Scaffold and check: rmtool new --template lua-controller <mod-id> --dest runtime_mods runs rmod_check automatically (0 errors / 0 warnings); headless validation also loads the generated main.lua under real Lua/LuaJIT with a mock rm host and checks the three callbacks register and dispatch. Real-game behavior is not verified by the headless test.",
+        ],
+        "see": [
+            "MHGUXX-Relink docs/RUNTIME-MODS-API.md (RM 通用控制器 V1; 事件与决策)",
+            "MHGUXX-Relink docs/RUNTIME-MODS-MONSTERS.md (RM 事件与决策; 最小动作图; 回调内怪物操作 V1)",
+            "MHGUXX-Relink runtime/mod_native_content.h (RmControllerV1, rm_native_register_controller_v1)",
+            "MHGUXX-Relink tests/controller_mod.c and tests/test_runtime_mod.c (controller registration tests)",
+            "rmtool preset show workflow-new-template / rmtool new --template lua-controller --help",
+        ],
+    },
     # ------------------------------------------------------------------ settings
     {
         "id": "f1-setting-bool",
@@ -909,6 +968,7 @@ _PRESET_DEFS: tuple[dict[str, Any], ...] = (
             "Lua templates need no build. native/native-c produce native.c + build.sh (cc -O2 -fPIC -shared -I<relink>/runtime) and wasm/wasm-c produce main.c + build.sh (clang --target=wasm32 ... -o <id>.wasm); build them before rmod_check. wasm-rust ships a cross-platform build.py and a prebuilt wasm.",
             "Install by copying the generated folder to <game>/runtime_mods/<mod-id>/ (drop-in auto-load; restart to pick up changes). Disable with a '# off: <mod-id>' line in runtime_mods/enabled.txt or the F1 Runtime Mods toggle.",
             "Template caveats live in `rmtool preset templates`: lua-content keeps the regdemo: namespace and icon at romfs/nativeNX/GUI/regdemo/icon.tex; lua-f1-page copies upstream f1-page, whose positional rm.setting_action(...) call is ignored by the current binding (convert it to rm.setting_action{...}, as in the ui-page preset, to get the F1 row).",
+            "Local templates lua-provider / lua-consumer / lua-controller are generated by rmtool itself (no upstream example inputs): provider/consumer demonstrate [mod] provides = rm-example-lib + [dependencies] rm-example-lib = >=1.0.0 (create them as siblings, then deps/load-plan resolve the alias and order the provider first); lua-controller demonstrates rm.register_controller_v1(update, hud, monster_hook) and does NOT create a native monster (native monsters remain unsupported/hand-written).",
         ],
         "see": [
             "MHGUXX-Relink docs/RUNTIME-MODS-GUIDE.md section 0 (preparation, scaffolding, install)",
@@ -1407,6 +1467,35 @@ _TEMPLATE_GALLERY: dict[str, dict[str, str]] = {
             "Copies upstream examples/wasm-rust (#![no_std], no external crates, imports from module 'rm') and rewrites "
             "Cargo.toml crate name, mod.ini id/name/wasm and the prebuilt wasm for the requested mod id; adds a cross-platform "
             "build.py (cargo build --release --target wasm32-unknown-unknown); rmod_check runs automatically."
+        ),
+    },
+    "lua-provider": {
+        "kind": "lua",
+        "language": "lua",
+        "description": (
+            "Local provider starter generated by rmtool (no upstream example files): mod.ini sets [mod] provides = rm-example-lib, "
+            "main.lua publishes a small shared record with rm.shared_set and logs on load, locales/en.ini + locales/zh.ini, README "
+            "explaining the alias contract, renaming and the paired lua-consumer template; rmod_check runs automatically (0/0 alone)."
+        ),
+    },
+    "lua-consumer": {
+        "kind": "lua",
+        "language": "lua",
+        "description": (
+            "Local consumer starter generated by rmtool: mod.ini declares [dependencies] rm-example-lib = >=1.0.0 matching the "
+            "lua-provider alias, main.lua reads the shared record with rm.shared_get and polls host.frame for up to 60 frames if the "
+            "provider publishes late, locales/en.ini + locales/zh.ini, README; rmod_check runs automatically (0 errors / 1 expected "
+            "warning alone, 0/0 with the sibling provider); sibling deps/load-plan resolve the alias and order provider before consumer."
+        ),
+    },
+    "lua-controller": {
+        "kind": "lua",
+        "language": "lua",
+        "description": (
+            "Local independent controller starter generated by rmtool: valid Lua RM general controller V1 using "
+            "rm.register_controller_v1(update, hud, monster_hook) with a no-op update/HUD counter and an optional commented "
+            "monster_overrides subscription; does not create a native monster; native equivalent rm_native_register_controller_v1; "
+            "rmod_check runs automatically (0/0)."
         ),
     },
 }

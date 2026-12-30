@@ -304,9 +304,15 @@ def cmd_templates(args: argparse.Namespace) -> int:
         print(json.dumps({"sdk": str(repo.sdk_dir), "templates": rows}, ensure_ascii=False, indent=2))
     else:
         for row in rows:
-            status = "ready" if row["available"] else "missing " + ", ".join(row["missing"])
+            if not row["available"]:
+                status = "missing " + ", ".join(row["missing"])
+            elif not row["sources"]:
+                status = "ready (local)"
+            else:
+                status = "ready"
             print(f"{row['name']:16} {row['kind']:7} {row['description']} [{status}]")
         print("Create: rmtool new MOD_ID --template NAME --dest DIR")
+        print("Local templates (lua-provider, lua-consumer, lua-controller) need no upstream example inputs; they still run rmod_check.")
     return 0
 
 
@@ -1526,16 +1532,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=cmd_info)
 
-    p = sub.add_parser("templates", help="list starter templates and missing SDK inputs")
+    p = sub.add_parser("templates", help="list starter templates (upstream, example and local) and missing SDK inputs")
     _add_common_relink(p)
     p.add_argument("--kind", choices=("lua", "native", "wasm"), help="filter by mod kind")
     p.add_argument("--json", action="store_true", help="machine-readable inventory")
     p.set_defaults(func=cmd_templates)
 
-    p = sub.add_parser("new", help="scaffold a Runtime Mod (rmod_new.py kinds or templates)")
+    p = sub.add_parser("new", help="scaffold a Runtime Mod (rmod_new.py kinds, curated examples, wasm-rust or local provider/consumer/controller)")
     _add_common_relink(p)
     p.add_argument("mod_id", metavar="MOD_ID", help="mod id (directory name / [mod] id)")
-    p.add_argument("--kind", choices=("lua", "native", "wasm"), help="starter kind (delegates to upstream rmod_new.py)")
+    p.add_argument("--kind", choices=("lua", "native", "wasm"), help="starter kind (delegates to upstream rmod_new.py; local templates are lua-only)")
     p.add_argument("--template", choices=templates.TEMPLATES, help="starter template: " + ", ".join(templates.TEMPLATES))
     p.add_argument("--dest", metavar="DIR", help="destination root (upstream: rmod_new.py --dest)")
     p.add_argument("--name", help="display name")

@@ -1023,8 +1023,8 @@ class RMtoolTest(unittest.TestCase):
         proc = self.run_tool("preset", "templates", "--json")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         templates = json.loads(proc.stdout)["templates"]
-        self.assertEqual(len(templates), 14)
-        self.assertEqual({t["name"] for t in templates}, {"lua", "lua-hello", "native", "native-c", "wasm", "wasm-c", "wasm-rust", "lua-f1", "lua-f1-page", "lua-ui", "lua-events", "lua-hit-logger", "lua-content", "lua-weapon"})
+        self.assertEqual(len(templates), 17)
+        self.assertEqual({t["name"] for t in templates}, {"lua", "lua-hello", "native", "native-c", "wasm", "wasm-c", "wasm-rust", "lua-f1", "lua-f1-page", "lua-ui", "lua-events", "lua-hit-logger", "lua-content", "lua-weapon", "lua-provider", "lua-consumer", "lua-controller"})
         for entry in templates:
             self.assertEqual(entry["command"], f"rmtool new --template {entry['name']} <mod-id> --dest runtime_mods")
 
