@@ -18,7 +18,7 @@
 
 ### 验证（公开前）
 
-- 单元测试：**743 tests**（公开时 727 + 后续 `index-verify` 16；Linux/Windows × Python 3.10/3.12/3.13；默认 46 skipped；`MHGUXX_RELINK` 下 743 OK）。
+- 单元测试：**832 tests**（公开时 727 + `index-verify` 16 + Agent/MCP 89；Linux/Windows × Python 3.10/3.12/3.13；默认 49 skipped；`MHGUXX_RELINK` 下 832 OK）。
 - Workbench：Linux/Windows 构建 + `--self-test*`（含 `find=ok`/`graph=ok`/`editor=ok`/`archive=ok` 等）；Linux 离屏截图/QA 注入。
 - Relink 侧独立验证：`make ci`（`test-runtime-mod` 2650×2、native-ABI v17/992B、docs-links、license-bundle）与 `test-gu-content`。
 - 真实上游对照：Relink `090755ba`/`03aa086a`（20 examples、67 exports/195 WASM imports/193 lua API）；`rmod_check` 0/0、`mhgu.lua` mock host（Lua 5.5.1 & LuaJIT）；`ci` 真实临时仓库已删。
@@ -27,6 +27,7 @@
 
 - **Workbench 发布索引/签名（第十五批）**：发布页归档模式新增 `--with-index` 索引 + `--key`/`--pub` Ed25519 签名（生成 `index.json`/`index.json.sig` 并纳入归档；`--pub` 无 `--key` 前置拒绝，`--key` 无 `--pub` 未验签警告；结果卡/日志/Copy summary 显示 signed/ed25519/verified 与 bundle 条目；`--verify-archive` 对签名仅格式检查、不认证签名）；`--self-test` 追加 `archive_sign=ok`；新增 `--archive-with-index`/`--archive-key`/`--archive-pub`；4 张截图；证据 `docs/evidence/2026-12-31-workbench-release-sign.md`。
 - **Workbench 发布补全（2026-12-31 第十六批）**：`--siblings` 字段、只打包不归档（`release` 无 `--archive`）、归档第四行 `Use Pack key` + `生成密钥（pack keygen）`、独立 `校验索引签名` 面板（`rmtool index-verify`，只读/无 Relink/不写文件）；`--self-test` 追加 `release_pack=ok index_verify=ok`；新增 12 个启动参数；5 张截图；证据 `docs/evidence/2026-12-31-workbench-release-complete.md`；743 tests 不变。
+- **外部 AI Agent 接入（2026-12-31 第十七批）**：`rmtool mcp` MCP stdio 服务器（MCP 2025-06-18，行/Content-Length 帧；25 工具=17 只读+8 写入；默认只读、`--allow-write`；`--root` 路径限制、无 shell；`isError`/信封）；`agent manifest/config/call`；`examples/agent/mcp_client.py`（`--self-check` 24/24）；`AGENT.md` + `docs/AGENT-INTEGRATION.md`；Workbench 第 16 个标签「AI 接入」（配置/复制/工具清单/只读探针/写入开关，`--tab 15`/`agent`，`--self-test` 追加 `agent=ok`）；`test_agent_mcp.py` **89 tests**；全量 **832 tests**（默认 49 skipped；`MHGUXX_RELINK` 832 OK/0 skipped）；证据 `docs/evidence/2026-12-31-agent-mcp.md`、`2026-12-31-workbench-agent.md`。
 - **索引签名独立校验（2026-12-31）**：新增只读 `rmtool index-verify INDEX [--sig FILE] [--pub PUBLIC.pem] [--json]`（精确字节 Ed25519 验签 + 索引结构校验；无需 Relink/不写文件；exit 0/1/2；warning 明确不验证归档/内容）；`test_index_verify.py` 16 tests；全量 **743 tests**；证据 `docs/evidence/2026-12-31-index-verify-cli.md`。
 - **上游同步（Relink PR #82/#83/#84，2026-12-31）**：`xianjue-fx` 原生怪物贴身特效示例（`34caff4e`）、`monster_attack`/`precise_roll` 只读 C11 helper 示例（`59585756`）合并；`catalog` 计数不变，示例 **22 顶层 / 23 递归**，`--self-test` `mods=23`、`--self-test-authoring` `mods=23 ready=21 ... problems=2`；`test_coexist` 真实检出嵌套目录断言修复（`88a8a0c`）；证据 `docs/evidence/2026-12-31-relink-pr82-sync.md`、`docs/evidence/2026-12-31-relink-pr83-84-sync.md`。
 

@@ -7,6 +7,7 @@
 - 只做 **RM API 模组开发工具**（`runtime_mods/`、Lua/WASM/Native、内容注册/控制器/UI/事件/打包/审核/工作台）。
 - **不要引入 Forge/MHguSDK 依赖**、不要做 Forge NRO/插件打包；`forge-bridge` 等上游示例名不代表 Forge 集成。
 - **不要加入游戏数据、存档、游戏原始资产**或第三方未授权代码；测试用假数据/合成数据。
+- 外部 AI Agent 接入见 [AGENT.md](AGENT.md) 与 [docs/AGENT-INTEGRATION.md](docs/AGENT-INTEGRATION.md)：`rmtool mcp` 默认只读、`--allow-write` 才开写工具、路径限制在 `--root` 内；不要在 Agent 工具/文档中引入绕过 root/写门控或记录密钥的实现。
 - 不改 `MHGUXX-Relink` / `MHGUXX-Monster-Ports` 上游行为；需要改上游能力时到对应仓库提 PR。
 
 ## 先复用，不重复造
@@ -28,7 +29,7 @@ python3 -m rmtool --ports ../MHGUXX-Monster-Ports ports list
 - Python 3.9+，**标准库优先**；新增第三方依赖需先讨论（CLI 核心保持零依赖；`cryptography` 仅签名/密钥相关可选命令需要；Monster-Ports 的 4G 重建依赖在其自身 requirements）。
 - 输出/错误信息清晰、可脚本化；需要机器读取的命令提供 `--json`。
 - 临时文件/日志放 `.work/`（已 gitignore）；不要往 `/tmp` 塞大文件/构建产物。
-- 新增/修改行为必须附测试（`tests/`；当前 **743 tests**：默认 46 skipped，设置 `MHGUXX_RELINK` 时运行真实 SDK 可选测试）；测试不得依赖真实游戏 dump、真实上游仓库或网络。
+- 新增/修改行为必须附测试（`tests/`；当前 **832 tests**：默认 49 skipped，设置 `MHGUXX_RELINK` 时运行真实 SDK 可选测试（含 Agent/MCP 89 项，见 `tests/test_agent_mcp.py`））；测试不得依赖真实游戏 dump、真实上游仓库或网络。
 - 显式 `--relink`/`--ports` 路径应严格校验；自动发现只作为便利回退。
 - 代码风格：类型标注、`from __future__ import annotations`、无裸 `except`；用法/环境错误用退出码 2；透传上游退出码。
 

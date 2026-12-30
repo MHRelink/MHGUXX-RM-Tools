@@ -784,7 +784,7 @@ python3 -B -m rmtool explain --check .work/tutorial/broken/lua-demo --json --rel
 
 ### 5.2 Workbench：图形界面里的同一套流程
 
-`workbench/` 提供 C++17 + Dear ImGui + SDL3 的 **RM Workbench**（15 个标签页，视觉顺序：清单、检查、加载计划、审计、体检、源码、本地化、构建、打包、API 目录、移植工具、运行、诊断、发布、共存；`--tab 14`/`coexist` 为 2026-12-30 新增只读共存页，诊断新增工作区总览子页，构建单条表单支持本地化/多级/style；源码编辑器 2026-12-30 增强：Files/Manifest 撤销/重做（`Ctrl+Z`/`Ctrl+Y`/`Ctrl+Shift+Z` + 工具栏按钮）、`已修改` 按已保存基线、只读 >96KB 默认行号 + Lua/JSON/INI 语法高亮预览、可编辑文件 `高亮预览` 切换当前缓冲区、`Insert snippet` 可撤销；**查找/跳行/复制（2026-12-30 第十二批）**：`Ctrl+F`/`查找` 内联查找栏（`n/m` 计数、`Enter`/`Shift+Enter` 上下一个、`区分大小写`、`Esc` 关闭；高亮预览/`源码文本` 全匹配+当前匹配高亮并滚动；编辑模式选区/光标+滚动定位）、`行号` 跳转（`:123`/数字，越界钳制/非法报错）、`复制全部`/`复制路径` + 已复制反馈与日志；加载计划 2026-12-30 新增 `表格`/`依赖图` 切换与 `--graph`：`rmtool deps --json <workspace>` 分层依赖图，别名→提供者、可选/缺失/冲突/建议/顺序边、红环高亮+环标签、未解析节点、平移/缩放/适应、点击节点选中模组、tooltip；见 [`evidence/2026-12-30-workbench-graph.md`](evidence/2026-12-30-workbench-graph.md)）。它通过 `python -m rmtool ... --json` 调本仓库 CLI，不复制 SDK 规则；构建与运行方式见 [workbench/README.md](../workbench/README.md)：
+`workbench/` 提供 C++17 + Dear ImGui + SDL3 的 **RM Workbench**（16 个标签页，视觉顺序：清单、检查、加载计划、审计、体检、源码、本地化、构建、打包、API 目录、移植工具、运行、诊断、发布、共存、AI 接入；`--tab 14`/`coexist` 为 2026-12-30 新增只读共存页，诊断新增工作区总览子页，构建单条表单支持本地化/多级/style；源码编辑器 2026-12-30 增强：Files/Manifest 撤销/重做（`Ctrl+Z`/`Ctrl+Y`/`Ctrl+Shift+Z` + 工具栏按钮）、`已修改` 按已保存基线、只读 >96KB 默认行号 + Lua/JSON/INI 语法高亮预览、可编辑文件 `高亮预览` 切换当前缓冲区、`Insert snippet` 可撤销；**查找/跳行/复制（2026-12-30 第十二批）**：`Ctrl+F`/`查找` 内联查找栏（`n/m` 计数、`Enter`/`Shift+Enter` 上下一个、`区分大小写`、`Esc` 关闭；高亮预览/`源码文本` 全匹配+当前匹配高亮并滚动；编辑模式选区/光标+滚动定位）、`行号` 跳转（`:123`/数字，越界钳制/非法报错）、`复制全部`/`复制路径` + 已复制反馈与日志；加载计划 2026-12-30 新增 `表格`/`依赖图` 切换与 `--graph`：`rmtool deps --json <workspace>` 分层依赖图，别名→提供者、可选/缺失/冲突/建议/顺序边、红环高亮+环标签、未解析节点、平移/缩放/适应、点击节点选中模组、tooltip；见 [`evidence/2026-12-30-workbench-graph.md`](evidence/2026-12-30-workbench-graph.md)）。它通过 `python -m rmtool ... --json` 调本仓库 CLI，不复制 SDK 规则；构建与运行方式见 [workbench/README.md](../workbench/README.md)：
 
 ```sh
 cmake -S workbench -B build-workbench -G Ninja -DCMAKE_BUILD_TYPE=Release -DRM_USE_SYSTEM_SDL3=ON
@@ -1429,3 +1429,27 @@ validation: FAILED (2 error(s))
 13. **（历史记录；2026-12-30 第四批已同步）`content new --type style` 与批量 style 已接入并写入 README/AUTHORING**：教程编写后段 `rmtool/cli.py` 接入了 `--type style` 与 `--base`/`--kinds`/`--art-slots`/`--arts`/`--style-id`（`content new --help` 现为 `{item,armor,weapon,style}`；`--id` 对 style 可选/被忽略）；本教程已补验并写入第 2 步（静态 `mhgu.style`、生成 `main.lua`/README、错误信息、`--base ""`/`--kinds ""`、数字 `--kinds` 等）。但 `README.md`/`docs/AUTHORING.md` 的 `content` 章节目前仍只描述 `item`/`armor`/`weapon`（（当时 `content batch` 也仅支持三类；现已支持 `type: "style"`）；`content-style-weapon` preset 与 `tests/test_content_style.py` 已有。建议 Lead 同步 README/AUTHORING 的 content 段落并说明“batch 不含 style、style 为静态元数据、需非 native 武器绑定”。
 
 > 以上差异本教程只记录、不修改 README/AUTHORING；请维护者按需同步。完整证据与原始输出见 [evidence/2026-12-30-tutorial-examples.md](evidence/2026-12-30-tutorial-examples.md)。
+
+
+## 13. 从 AI Agent 调用 rmtool（MCP / agent manifest / call）
+
+`rmtool` 可作为 **MCP（Model Context Protocol）stdio 服务器** 被外部 AI Agent（Claude Desktop、Cursor、DeepSeek Harness、任意 MCP 客户端）直接调用；也可由 shell Agent 通过 `rmtool agent call` 走同一分发器。快速文档见 [`AGENT.md`](../AGENT.md)，完整协议/工具参考/安全模型见 [`docs/AGENT-INTEGRATION.md`](AGENT-INTEGRATION.md)。
+
+```sh
+# 1) 查看工具清单与安全策略（25 工具 = 17 只读 + 8 写入；默认只读）
+python3 -B -m rmtool agent manifest --json
+# 2) 生成可直接粘贴到 MCP 客户端的 mcpServers 配置（只读；--allow-write 才启用写工具）
+python3 -B -m rmtool agent config --root . --relink "$RELINK"
+python3 -B -m rmtool agent config --root . --relink "$RELINK" --allow-write
+# 3) 不经 MCP 的单次调用（示例；返回 JSON 信封 {tool, ok, exit_code, result, ...}）
+python3 -B -m rmtool agent call presets --args '{}' --json
+python3 -B -m rmtool agent call index_verify --args '{"index":"./dist/index.json","pub":"./keys/ed25519.pub"}' --json
+# 4) 示例 MCP 客户端自检（24/24；也可 --call 任意工具）
+python3 examples/agent/mcp_client.py --self-check --root . --relink "$RELINK"
+```
+
+- **MCP 服务**：`rmtool mcp --root <dir> [--relink "$RELINK"] [--allow-write] [--timeout 120]`（JSON-RPC 2.0 over stdio，MCP 2025-06-18；行分隔，兼容 Content-Length 帧；`initialize`/`ping`/`tools/list`/`tools/call`；stdout 仅协议，诊断走 stderr 或 `--log-file`）。客户端配置由 `agent config` 生成（`mcpServers.mhgu-rm-tools.command/args`）；DSH 客户端注意 `toolCallTimeoutMs` 默认 60s 小于服务端 120s，建议设 180000 或调低 `--timeout`。
+- **工具**：只读 `doctor, info, catalog, api, check, inspect, audit, explain, deps, load_plan, locale_report, templates, presets, release_review, index_verify, coexist, list`；写入 `new, content_new, content_batch, release, index, ci_init, pack, install`（**必须 `--allow-write`**，且所有路径参数解析符号链接后必须位于 `--root` 内；越界/`..`/符号链接逃逸返回策略拒绝）。`release_review`/`check` 等 exit 1 的结构化发现返回 `isError=false`（`ok=false`/`result.errors`），策略拒绝/越界/致命 exit 2 返回 `isError=true`；`agent call` exit 0/1/2 对应 ok/工具失败/致命或策略拒绝。
+- **安全**：默认只读；无 shell、无任意文件读写（仅工具定义的输入/输出路径且限 root）、无网络工具；密钥仅传路径、不读取/记录内容；`--relink` 上游脚本视为受信任代码；本地 stdio 无认证，审批由 MCP 客户端/人工负责；`--root` 限制操作位置而非恶意内容沙箱。
+- **Workbench「AI 接入」页（`--tab 15`/`agent`）**：展示并复制 `mcpServers` 配置/启动命令、`--allow-write` 开关、授权根目录、25 工具清单与只读探针；Workbench 只生成配置，不自行启动 MCP 服务。示例截图见 [`docs/evidence/2026-12-31-workbench-agent.png`](evidence/2026-12-31-workbench-agent.png)。
+- **限制**：仅 stdio/`tools` capability；同步无 progress/cancel/streaming/sampling/elicitation/resources/prompts；未实跑 Claude/Cursor/DSH GUI 会话；`--timeout` 只杀直接子进程；输出有上限（raw stdout/stderr 8000、text 200000 字符）。

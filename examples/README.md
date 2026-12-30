@@ -35,6 +35,7 @@ Copy these inputs and validate them from the repository root. `RELINK` must poin
   The names in `enabled.txt.example` match the tutorial's `.work/tutorial/rmtool-out/` mod set. Names that are not installed are simply ignored; adjust them to your actual directory names when copying to `runtime_mods/enabled.txt`.
 - `tiers-demo/` 是目录型示例（5 个 sibling 模组，直接含 `mod.ini`），演示 `[mod] provides` 别名、六段依赖/冲突/建议与 `load_order` 别名；`rmtool check` / `list --check` / `deps` / `load-plan` / `release --report-only` 与上游 `rmod_check.py` / `rmod_list.py` 对照均无硬错误，advisory（`suggests` 缺失、`soft_conflicts` 命中）仅产生 warning；详见 [tiers-demo/README.md](tiers-demo/README.md) 与 [evidence](../docs/evidence/2026-12-30-rmtools-manifest-tiers.md)。
   `tiers-demo/` is a directory example (five sibling mods) for `[mod] provides` aliases, the six dependency/conflict/advisory sections and aliased `load_order`; `check`/`list --check`/`deps`/`load-plan`/`release --report-only` agree with upstream `rmod_check.py`/`rmod_list.py` (advisories are warnings only).
+- **`agent/mcp_client.py`**：stdlib 示例 MCP 客户端（连接 `rmtool mcp`，`--self-check` 24/24；`--call TOOL --args JSON`；`--framing line|content-length`）；Agent 接入见 [`AGENT.md`](../AGENT.md) 与 [`docs/AGENT-INTEGRATION.md`](../docs/AGENT-INTEGRATION.md)。
 - 这些示例不包含 Forge 内容，也不需要游戏数据即可校验；真实游戏内效果、ID 冲突与存档兼容性仍需手动验证。
   No Forge content and no game data are required for validation. In-game behaviour, ID collisions and save compatibility still need manual testing.
 

@@ -17929,9 +17929,9 @@ void draw_agent_tab(AppState& state) {
         run_agent_config(state);
     }
     ImGui::SameLine();
-    ui::hint_after_pill(tr("all file-path arguments are confined to this root; symlinks are resolved first", "所有文件路径参数限制在该根目录内；先解析符号链接"));
-    ui::toolbar_hint(tr("external AI agents connect over MCP stdio · read-only by default · --allow-write opt-in · no shell / no arbitrary file IO",
-                        "外部 AI Agent 通过 MCP stdio 接入 · 默认只读 · 写入需显式 --allow-write · 不执行 shell / 不提供任意文件 IO"));
+    ui::hint_after_pill(tr("paths confined here", "路径限制在此根目录内"));
+    ui::toolbar_hint(tr("MCP stdio · read-only by default · --allow-write opt-in · no shell / no arbitrary file IO",
+                        "MCP stdio · 默认只读 · 写入需显式 --allow-write · 不执行 shell / 不提供任意文件 IO"));
 
     // Config section.
     ui::section(tr("MCP config (mcpServers JSON)", "MCP 配置（mcpServers JSON）"), "rmtool agent config");
@@ -17944,7 +17944,7 @@ void draw_agent_tab(AppState& state) {
         ImGui::PopStyleColor();
         ui::card_end();
     } else {
-        ascii_code_box("agent-config-json", state.agent_config_text, 128.0f);
+        ascii_code_box("agent-config-json", state.agent_config_text, 146.0f);
         if (!state.agent_config_command.empty()) {
             ui::path_caption(state.agent_config_command, tr("Command: ", "启动命令: "));
         }
@@ -17995,7 +17995,7 @@ void draw_agent_tab(AppState& state) {
                 ImGui::TextUnformatted(is_write ? tr("write*", "写*") : tr("read-only", "只读"));
                 ImGui::PopStyleColor();
                 ImGui::TableNextColumn();
-                ImGui::TextUnformatted(clip_output(json_string(tool, "description", ""), 160).c_str());
+                ImGui::TextUnformatted(clip_output(json_string(tool, "description", ""), 190).c_str());
             }
             ImGui::EndTable();
         }
