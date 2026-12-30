@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -47,6 +48,9 @@
 #include "create_panel.h"
 #include "install.h"
 #include "ui_theme.h"
+#include "imgui_internal.h"  // ImGui::GetInputTextState() for reloading the editor buffer after undo/redo
+#include "undo_stack.h"
+#include "syntax_highlight.h"
 
 namespace fs = std::filesystem;
 using nlohmann::json;
@@ -372,6 +376,22 @@ struct AppState {
     std::string file_edit;
     bool file_editable = false;
     bool file_modified = false;
+    // Built-in source editor (Files > ##file-edit): bounded snapshot undo/redo
+    // history with a saved baseline, plus the highlighted-preview toggle.
+    // `file_edit_active` / `file_edit_id` are refreshed each frame from the
+    // InputTextMultiline item so Ctrl+Z/Y can reload the live in-widget state
+    // after restoring a snapshot; `files_path_active` keeps Ctrl+Z/Y out of the
+    // external-editor path input (that input keeps its own undo).
+    editor::UndoStack file_history;
+    bool file_highlight_view = false;  // editable: preview instead of editor; read-only text: default preview
+    bool file_edit_active = false;
+    ImGuiID file_edit_id = 0;
+    bool files_path_active = false;
+    // Manifest editor (Manifest > ##manifest): same undo/redo + INI preview.
+    editor::UndoStack manifest_history;
+    bool manifest_highlight_view = false;
+    bool manifest_active = false;
+    ImGuiID manifest_id = 0;
     rmwb::LocalePanel locale;
     bool open_locale = false;
     rmwb::DepsPanel deps;
@@ -805,8 +825,82 @@ std::string mod_display_name(const std::string& path) {
 
 void scan_mod_files(AppState& state, bool preserve_selection = false);
 
+// True for a readable text file that is too large to edit (>96KB) and therefore
+// offered as a read-only preview. Binary / unreadable files clear `file_edit`
+// (their `file_preview` is a placeholder message) and get the plain box only;
+// empty files are editable, so `!file_edit.empty()` distinguishes the cases.
+bool file_preview_is_text(const AppState& state) {
+    return !state.file_editable && !state.file_edit.empty();
+}
+
+// Push the current editor buffer onto the snapshot history, refresh the
+// preview copy and the dirty flag (current text != saved baseline).
+void file_commit_edit(AppState& state) {
+    state.file_history.commit(state.file_edit);
+    state.file_preview = state.file_edit;
+    state.file_modified = state.file_history.dirty();
+}
+
+// Move the file undo/redo cursor and restore the snapshot into the buffer.
+// Pure state helper (no ImGui calls) so `--self-test` can exercise it; the
+// toolbar/key handlers additionally reload the live InputText state.
+bool file_undo_state(AppState& state) {
+    std::string restored;
+    if (!state.file_editable || !state.file_history.undo(restored)) return false;
+    state.file_edit = restored;
+    state.file_preview = restored;
+    state.file_modified = state.file_history.dirty();
+    return true;
+}
+
+bool file_redo_state(AppState& state) {
+    std::string restored;
+    if (!state.file_editable || !state.file_history.redo(restored)) return false;
+    state.file_edit = restored;
+    state.file_preview = restored;
+    state.file_modified = state.file_history.dirty();
+    return true;
+}
+
+// Manifest (mod.ini) editor equivalents: snapshot history + baseline marker.
+void manifest_commit_edit(AppState& state) {
+    state.manifest_history.commit(state.manifest_text);
+}
+
+bool manifest_undo_state(AppState& state) {
+    std::string restored;
+    if (!state.manifest_history.undo(restored)) return false;
+    state.manifest_text = restored;
+    return true;
+}
+
+bool manifest_redo_state(AppState& state) {
+    std::string restored;
+    if (!state.manifest_history.redo(restored)) return false;
+    state.manifest_text = restored;
+    return true;
+}
+
+// After an undo/redo shortcut restored a snapshot while the editor InputText was
+// focused, tell the live ImGui input state to reload the user buffer (the
+// in-widget text has priority while active) and park the cursor at the end.
+// No-op when the editor is not the active text input (e.g. preview mode, or the
+// undo/redo toolbar buttons were clicked).
+void reload_active_file_input(AppState& state) {
+    if (!state.file_edit_active || state.file_edit_id == 0) return;
+    if (ImGuiInputTextState* input = ImGui::GetInputTextState(state.file_edit_id)) input->ReloadUserBufAndMoveToEnd();
+}
+
+void reload_active_manifest_input(AppState& state) {
+    if (!state.manifest_active || state.manifest_id == 0) return;
+    if (ImGuiInputTextState* input = ImGui::GetInputTextState(state.manifest_id)) input->ReloadUserBufAndMoveToEnd();
+}
+
 void load_file_preview(AppState& state) {
     state.file_preview.clear();
+    state.file_history.clear();
+    state.file_modified = false;
+    state.file_highlight_view = false;
     if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size()) || state.selected_file.empty()) return;
     fs::path path = fs::u8path(state.mods[state.selected]) / fs::u8path(state.selected_file);
     std::ifstream in(path, std::ios::binary);
@@ -816,7 +910,6 @@ void load_file_preview(AppState& state) {
         // otherwise write stale content into the unreadable path.
         state.file_edit.clear();
         state.file_editable = false;
-        state.file_modified = false;
         return;
     }
     std::string data;
@@ -832,14 +925,19 @@ void load_file_preview(AppState& state) {
             state.file_preview = "(binary file; open with default app or external editor)";
             state.file_edit.clear();
             state.file_editable = false;
-            state.file_modified = false;
             return;
         }
     }
     state.file_editable = !truncated;
-    state.file_modified = false;
     state.file_edit = data;
     state.file_preview = truncated ? data + "\n... (truncated at 96 KB; read-only)" : data;
+    // Fresh history per loaded file: switching files / Reload / mod changes all
+    // go through load_file_preview(), so old snapshots never leak across files.
+    state.file_history.reset(data);
+    state.file_modified = false;
+    // Read-only text defaults to the line-numbered highlighted preview;
+    // editable text defaults to the plain InputTextMultiline editor.
+    state.file_highlight_view = !state.file_editable;
 }
 
 void save_file(AppState& state) {
@@ -853,7 +951,11 @@ void save_file(AppState& state) {
         append_log(state, "[save file] failed: " + path.u8string());
         return;
     }
-    state.file_modified = false;
+    // Save keeps the undo/redo history: only the saved baseline moves to the
+    // current snapshot, so undoing past the saved text becomes dirty again.
+    file_commit_edit(state);
+    state.file_history.mark_saved();
+    state.file_modified = state.file_history.dirty();
     state.file_preview = state.file_edit;
     state.check_ran = false;
     if (state.selected_file == "mod.ini" || state.selected_file == "enabled.txt") state.deps = {};
@@ -864,12 +966,50 @@ void save_file(AppState& state) {
     append_log(state, "[save file] " + path.u8string());
 }
 
+// --editor-demo: append a language-appropriate demo edit twice, then undo once,
+// so the buffer is unsaved/dirty while both Undo (back to the loaded baseline)
+// and Redo (to the second demo edit) are enabled. Never writes to disk; used by
+// screenshots/QA (like --builder-demo).
+std::string editor_demo_suffix(const std::string& path) {
+    switch (editor::detect_language(path)) {
+        case editor::Lang::Lua: return "\n-- workbench editor demo: unsaved edit (not written to disk)\n";
+        case editor::Lang::Ini: return "\n; workbench editor demo: unsaved edit (not written to disk)\n";
+        case editor::Lang::Json:
+        case editor::Lang::Plain:
+        default: return "\n";  // trailing blank line: valid JSON/text whitespace
+    }
+}
+
+void editor_demo_file(AppState& state) {
+    if (!state.file_editable || state.selected_file.empty()) return;
+    const std::string suffix = editor_demo_suffix(state.selected_file);
+    state.file_edit += suffix;
+    file_commit_edit(state);
+    state.file_edit += suffix;
+    file_commit_edit(state);
+    file_undo_state(state);
+}
+
+void editor_demo_manifest(AppState& state) {
+    if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) return;
+    const std::string suffix = "\n; workbench editor demo: unsaved edit (not written to disk)\n";
+    state.manifest_text += suffix;
+    manifest_commit_edit(state);
+    state.manifest_text += suffix;
+    manifest_commit_edit(state);
+    manifest_undo_state(state);
+}
+
 void scan_mod_files(AppState& state, bool preserve_selection) {
     state.mod_files.clear();
     if (!preserve_selection) {
         state.selected_file.clear();
         state.file_preview.clear();
+        state.file_edit.clear();
+        state.file_editable = false;
         state.file_modified = false;
+        state.file_history.clear();
+        state.file_highlight_view = false;
     }
     if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) return;
     const fs::path root = fs::u8path(state.mods[state.selected]);
@@ -917,6 +1057,10 @@ void load_manifest(AppState& state) {
     state.overwrite_installed = false;
     state.install_backup.clear();
     state.manifest_text.clear();
+    // Switching/reloading a mod resets the manifest editor history and view
+    // mode; load_file_preview() below does the same for the Files tab.
+    state.manifest_history.clear();
+    state.manifest_highlight_view = false;
     state.inspect_ran = false;
     state.check_ran = false;
     state.audit_ran = false;
@@ -929,10 +1073,21 @@ void load_manifest(AppState& state) {
     state.pack_output.clear();
     if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) {
         state.pack_out.clear();
+        // No selected mod: drop any previous mod's Files-tab buffer/history so
+        // stale text can never be edited/undone/saved into the new selection.
+        state.selected_file.clear();
+        state.file_preview.clear();
+        state.file_edit.clear();
+        state.file_editable = false;
+        state.file_modified = false;
+        state.file_history.clear();
+        state.file_highlight_view = false;
+        state.mod_files.clear();
         return;
     }
     const fs::path mod_dir = fs::u8path(state.mods[state.selected]);
     state.manifest_text = read_text_file(mod_dir / "mod.ini");
+    state.manifest_history.reset(state.manifest_text);
     state.pack_out = "rmtool-out/" + mod_dir.filename().u8string() + ".rmod";
     scan_mod_files(state);
 }
@@ -1598,8 +1753,9 @@ bool insert_catalog_snippet(AppState& state) {
     }
     const std::string updated = append_catalog_snippet_text(state.file_edit, plan.snippet, plan.header);
     state.file_edit = updated;
-    state.file_preview = updated;
-    state.file_modified = true;
+    // Snippet insertion is a buffer edit like typing: record it in the undo
+    // history so Ctrl+Z / Undo reverts the insert without touching the disk.
+    file_commit_edit(state);
     const std::string section_label = state.catalog_selected_section.empty() ? "raw" : state.catalog_selected_section;
     state.status = "inserted into " + plan.file + " (unsaved)";
     append_log(state, "[catalog] inserted snippet [" + section_label + "] into " + plan.file +
@@ -3518,6 +3674,9 @@ void save_manifest(AppState& state) {
         append_log(state, "[save] failed: " + path.u8string());
         return;
     }
+    // Keep the history; only move the saved baseline to the current snapshot.
+    manifest_commit_edit(state);
+    state.manifest_history.mark_saved();
     state.deps = {};
     state.check_ran = false;
     reset_release(state);
@@ -3645,6 +3804,697 @@ void select_locale_mod(AppState& state) {
         load_manifest(state);
     }
 }
+
+// --------------------------------------------------------------------------- self-test: editor helpers
+
+#define SELF_TEST_CHECK(prefix, cond, ...)                                     \
+    do {                                                                       \
+        if (!(cond)) {                                                         \
+            std::fprintf(stderr, "self-test: " prefix ": " __VA_ARGS__);       \
+            std::fprintf(stderr, "\n");                                        \
+            return false;                                                      \
+        }                                                                      \
+    } while (0)
+
+// Pure UndoStack contract: reset / commit / undo / redo / dirty vs baseline /
+// mark_saved / redo cleared on edit / step + byte eviction / oversized snapshot.
+bool self_test_editor_pure() {
+    editor::UndoStack empty_stack;
+    SELF_TEST_CHECK("editor", empty_stack.empty() && !empty_stack.can_undo() && !empty_stack.can_redo() && !empty_stack.dirty(),
+                    "empty stack state");
+    SELF_TEST_CHECK("editor",
+                    empty_stack.current().empty() && empty_stack.baseline().empty() && empty_stack.size() == 0 && empty_stack.bytes() == 0 &&
+                        empty_stack.undo_depth() == 0 && empty_stack.redo_depth() == 0,
+                    "empty stack content");
+    std::string out;
+    SELF_TEST_CHECK("editor", !empty_stack.undo(out) && !empty_stack.redo(out), "empty stack undo/redo must fail");
+    SELF_TEST_CHECK("editor", empty_stack.max_steps() == 100 && empty_stack.max_bytes() == 8u * 1024u * 1024u, "default bounds");
+
+    // reset -> baseline & current; identical commit is a no-op; commit -> dirty.
+    editor::UndoStack stack;
+    stack.reset("alpha");
+    SELF_TEST_CHECK("editor", stack.size() == 1 && stack.bytes() == 5 && stack.undo_depth() == 0 && stack.redo_depth() == 0, "reset counters");
+    SELF_TEST_CHECK("editor", stack.current() == "alpha" && stack.baseline() == "alpha" && !stack.dirty() && !stack.can_undo() && !stack.can_redo(),
+                    "reset state");
+    SELF_TEST_CHECK("editor", !stack.commit("alpha") && stack.size() == 1, "identical commit must be a no-op");
+    SELF_TEST_CHECK("editor", stack.commit("alpha beta") && stack.size() == 2 && stack.bytes() == 15, "commit new text");
+    SELF_TEST_CHECK("editor", stack.undo_depth() == 1 && stack.redo_depth() == 0 && stack.can_undo() && !stack.can_redo(), "commit depth");
+    SELF_TEST_CHECK("editor", stack.dirty() && stack.current() == "alpha beta" && stack.baseline() == "alpha", "commit dirty vs baseline");
+    SELF_TEST_CHECK("editor", stack.undo(out) && out == "alpha" && stack.current() == "alpha", "undo restores baseline");
+    SELF_TEST_CHECK("editor", !stack.dirty() && !stack.can_undo() && stack.can_redo() && stack.undo_depth() == 0 && stack.redo_depth() == 1,
+                    "undo state");
+    SELF_TEST_CHECK("editor", !stack.undo(out), "undo at oldest must fail");
+    SELF_TEST_CHECK("editor", stack.redo(out) && out == "alpha beta" && stack.current() == "alpha beta" && stack.dirty(), "redo restores edit");
+    SELF_TEST_CHECK("editor", !stack.can_redo() && !stack.redo(out), "redo at newest must fail");
+
+    // A new edit after undo drops the redo branch; baseline is unchanged.
+    SELF_TEST_CHECK("editor", stack.undo(out), "undo before branch edit");
+    SELF_TEST_CHECK("editor",
+                    stack.commit("alpha gamma") && stack.size() == 2 && stack.current() == "alpha gamma" && !stack.can_redo() &&
+                        stack.redo_depth() == 0 && stack.dirty() && stack.baseline() == "alpha",
+                    "new edit after undo must clear redo");
+
+    // Save moves the baseline only; history (and undo) is kept.
+    stack.mark_saved();
+    SELF_TEST_CHECK("editor", !stack.dirty() && stack.baseline() == "alpha gamma" && stack.can_undo() && stack.size() == 2 && stack.can_redo() == false,
+                    "mark_saved keeps history and clears dirty");
+    SELF_TEST_CHECK("editor", stack.undo(out) && out == "alpha" && stack.dirty() && stack.baseline() == "alpha gamma" && stack.can_redo(),
+                    "undo past saved baseline must be dirty");
+    stack.mark_saved();
+    SELF_TEST_CHECK("editor", !stack.dirty() && stack.baseline() == "alpha" && stack.can_redo(), "saving an older snapshot keeps redo history");
+    SELF_TEST_CHECK("editor", stack.redo(out) && out == "alpha gamma" && stack.dirty(), "redo after saving an older snapshot is dirty");
+
+    // reset() after edits starts a fresh history; clear() drops everything.
+    stack.reset("fresh");
+    SELF_TEST_CHECK("editor", stack.size() == 1 && !stack.can_undo() && !stack.can_redo() && !stack.dirty() && stack.baseline() == "fresh",
+                    "reset clears undo/redo");
+    stack.commit("fresh edit");
+    stack.clear();
+    SELF_TEST_CHECK("editor", stack.empty() && !stack.can_undo() && !stack.can_redo() && !stack.dirty() && stack.size() == 0 && stack.bytes() == 0 &&
+                                  stack.current().empty() && stack.baseline().empty(),
+                    "clear drops history and baseline");
+    // commit() on an empty history seeds current + baseline.
+    editor::UndoStack seeded;
+    SELF_TEST_CHECK("editor", seeded.commit("seed") && seeded.size() == 1 && seeded.current() == "seed" && seeded.baseline() == "seed" &&
+                                  !seeded.dirty() && !seeded.can_undo(),
+                    "commit on empty history seeds baseline");
+
+    // Step bound (3): oldest snapshots are evicted, current snapshot is kept.
+    {
+        editor::UndoStack bounded(3, 1024);
+        bounded.reset("s0");
+        for (int i = 1; i <= 5; ++i) {
+            const std::string text = "s" + std::to_string(i);
+            SELF_TEST_CHECK("editor", bounded.commit(text), "bounded commit %d failed", i);
+        }
+        SELF_TEST_CHECK("editor", bounded.size() == 3 && bounded.bytes() == 6 && bounded.current() == "s5" && bounded.baseline() == "s0",
+                        "step bound state (size=%zu bytes=%zu current='%s')", bounded.size(), bounded.bytes(), bounded.current().c_str());
+        SELF_TEST_CHECK("editor", bounded.undo_depth() == 2 && bounded.redo_depth() == 0, "step bound depth");
+        SELF_TEST_CHECK("editor", bounded.undo(out) && out == "s4" && bounded.undo(out) && out == "s3", "step bound undo");
+        SELF_TEST_CHECK("editor", !bounded.undo(out) && !bounded.can_undo() && bounded.can_redo() && bounded.redo_depth() == 2,
+                        "step bound oldest evicted");
+        SELF_TEST_CHECK("editor", bounded.undo_depth() == 0 && bounded.current() == "s3" && bounded.dirty() && bounded.baseline() == "s0",
+                        "step bound cursor/dirty vs original baseline");
+        // Committing while at the oldest entry first drops the 2 redo snapshots,
+        // then appends: [s3, s3x] -> size 2, bytes 5.
+        SELF_TEST_CHECK("editor",
+                        bounded.commit("s3x") && bounded.size() == 2 && bounded.current() == "s3x" && bounded.bytes() == 5 && !bounded.can_redo() &&
+                            bounded.can_undo() && bounded.redo_depth() == 0,
+                        "step bound redo truncation (size=%zu bytes=%zu)", bounded.size(), bounded.bytes());
+        SELF_TEST_CHECK("editor", bounded.can_undo() && bounded.undo(out) && out == "s3", "step bound undo after branch edit");
+    }
+
+    // Byte bound (12): 4-byte snapshots, only 3 fit; oversized current kept.
+    {
+        editor::UndoStack bounded(100, 12);
+        bounded.reset("aaaa");
+        SELF_TEST_CHECK("editor", bounded.bytes() == 4 && bounded.size() == 1, "byte bound reset");
+        SELF_TEST_CHECK("editor", bounded.commit("bbbb") && bounded.commit("cccc") && bounded.bytes() == 12 && bounded.size() == 3, "byte bound fill");
+        SELF_TEST_CHECK("editor", bounded.commit("dddd") && bounded.bytes() == 12 && bounded.size() == 3 && bounded.current() == "dddd",
+                        "byte bound evict");
+        SELF_TEST_CHECK("editor", bounded.undo(out) && out == "cccc" && bounded.undo(out) && out == "bbbb", "byte bound undo");
+        SELF_TEST_CHECK("editor", !bounded.undo(out) && !bounded.can_undo(), "byte bound oldest evicted");
+        SELF_TEST_CHECK("editor",
+                        bounded.commit("0123456789abcdef") && bounded.size() == 1 && bounded.bytes() == 16 &&
+                            bounded.current() == "0123456789abcdef" && !bounded.can_undo() && !bounded.can_redo() && bounded.dirty(),
+                        "oversized snapshot kept as current (size=%zu bytes=%zu)", bounded.size(), bounded.bytes());
+    }
+
+    // Degenerate bounds: max_steps=0 keeps only the current snapshot; max_bytes=0
+    // still keeps the current snapshot (never evicts it).
+    {
+        editor::UndoStack zero_steps(0, 1024);
+        zero_steps.reset("a");
+        SELF_TEST_CHECK("editor", zero_steps.commit("b") && zero_steps.size() == 1 && zero_steps.current() == "b" && !zero_steps.can_undo() &&
+                                      zero_steps.bytes() == 1 && zero_steps.dirty(),
+                        "zero step bound keeps current only");
+        editor::UndoStack zero_bytes(100, 0);
+        zero_bytes.reset("a");
+        SELF_TEST_CHECK("editor", zero_bytes.commit("b") && zero_bytes.size() == 1 && zero_bytes.current() == "b" && !zero_bytes.can_undo() &&
+                                      zero_bytes.bytes() == 1,
+                        "zero byte bound keeps current only");
+    }
+    return true;
+}
+
+// Pure syntax tokenizer: language detection, line splitting, tab expansion,
+// UTF-8-safe clipping and per-language token classification + span invariants.
+bool self_test_highlight_pure() {
+    auto spans_ok = [](const std::string& line, editor::Lang lang) {
+        const std::vector<editor::TokenSpan> spans = editor::tokenize_line(lang, line);
+        std::size_t pos = 0;
+        for (const editor::TokenSpan& span : spans) {
+            if (span.length == 0 || span.start != pos || span.start + span.length > line.size()) return false;
+            // Span boundaries must not split a UTF-8 sequence.
+            const auto continuation = [](unsigned char c) { return (c & 0xC0) == 0x80; };
+            if (span.start < line.size() && continuation(static_cast<unsigned char>(line[span.start]))) return false;
+            const std::size_t end = span.start + span.length;
+            if (end < line.size() && continuation(static_cast<unsigned char>(line[end]))) return false;
+            pos = end;
+        }
+        return pos == line.size();
+    };
+    auto has = [](editor::Lang lang, const std::string& line, const std::string& token, editor::TokenKind kind) {
+        for (const editor::TokenSpan& span : editor::tokenize_line(lang, line)) {
+            if (span.kind != kind || span.length != token.size()) continue;
+            if (line.compare(span.start, span.length, token) == 0) return true;
+        }
+        return false;
+    };
+    auto count_kind = [](editor::Lang lang, const std::string& line, editor::TokenKind kind) {
+        std::size_t count = 0;
+        for (const editor::TokenSpan& span : editor::tokenize_line(lang, line)) {
+            if (span.kind == kind) ++count;
+        }
+        return count;
+    };
+    // Plain identifiers/operators/whitespace are merged into Text runs, so
+    // check substring membership inside a Text span instead of exact equality.
+    auto text_span_contains = [](editor::Lang lang, const std::string& line, const std::string& needle) {
+        for (const editor::TokenSpan& span : editor::tokenize_line(lang, line)) {
+            if (span.kind == editor::TokenKind::Text && line.substr(span.start, span.length).find(needle) != std::string::npos) return true;
+        }
+        return false;
+    };
+    using K = editor::TokenKind;
+    constexpr editor::Lang kLua = editor::Lang::Lua;
+    constexpr editor::Lang kJson = editor::Lang::Json;
+    constexpr editor::Lang kIni = editor::Lang::Ini;
+    constexpr editor::Lang kPlain = editor::Lang::Plain;
+
+    // Language detection: case-insensitive extension, '/' and '\\' separators,
+    // unknown / extension-less / dot-before-slash paths fall back to Plain.
+    SELF_TEST_CHECK("highlight", editor::detect_language("main.lua") == kLua, "detect main.lua");
+    SELF_TEST_CHECK("highlight", editor::detect_language("lib/helper.lua") == kLua, "detect lib/helper.lua");
+    SELF_TEST_CHECK("highlight", editor::detect_language("MAIN.LUA") == kLua, "detect MAIN.LUA");
+    SELF_TEST_CHECK("highlight", editor::detect_language("archive.tar.lua") == kLua, "detect archive.tar.lua");
+    SELF_TEST_CHECK("highlight", editor::detect_language("mod.ini") == kIni, "detect mod.ini");
+    SELF_TEST_CHECK("highlight", editor::detect_language("locales/zh.ini") == kIni, "detect locales/zh.ini");
+    SELF_TEST_CHECK("highlight", editor::detect_language("C:\\mod\\mod.INI") == kIni, "detect Windows mod.INI");
+    SELF_TEST_CHECK("highlight", editor::detect_language("config.toml") == kIni, "detect config.toml");
+    SELF_TEST_CHECK("highlight", editor::detect_language("content.json") == kJson, "detect content.json");
+    SELF_TEST_CHECK("highlight", editor::detect_language("data.jsonc") == kJson, "detect data.jsonc");
+    SELF_TEST_CHECK("highlight", editor::detect_language("README.md") == kPlain, "detect README.md");
+    SELF_TEST_CHECK("highlight", editor::detect_language("src/lib.rs") == kPlain, "detect src/lib.rs");
+    SELF_TEST_CHECK("highlight", editor::detect_language("Makefile") == kPlain, "detect Makefile");
+    SELF_TEST_CHECK("highlight", editor::detect_language("dir.lua/file") == kPlain, "dot before slash is not an extension");
+    SELF_TEST_CHECK("highlight", std::string(editor::lang_name(kLua)) == "lua" && std::string(editor::token_kind_name(K::Key)) == "key" &&
+                                  std::string(editor::token_kind_name(K::Comment)) == "comment",
+                    "lang/token kind names");
+
+    // split_lines: empty text -> one empty line; trailing newline -> final empty
+    // line; CRLF stripped; blank lines preserved.
+    {
+        const auto empty = editor::split_lines("");
+        SELF_TEST_CHECK("highlight", empty.size() == 1 && empty[0].empty(), "split_lines empty");
+        const auto trailing = editor::split_lines("a\n");
+        SELF_TEST_CHECK("highlight", trailing.size() == 2 && trailing[0] == "a" && trailing[1].empty(), "split_lines trailing newline");
+        const auto crlf = editor::split_lines("a\r\nb\r\n");
+        SELF_TEST_CHECK("highlight", crlf.size() == 3 && crlf[0] == "a" && crlf[1] == "b" && crlf[2].empty(), "split_lines CRLF");
+        const auto basic = editor::split_lines("a\nb");
+        SELF_TEST_CHECK("highlight", basic.size() == 2 && basic[0] == "a" && basic[1] == "b", "split_lines basic");
+        const auto blank = editor::split_lines("a\n\nb");
+        SELF_TEST_CHECK("highlight", blank.size() == 3 && blank[0] == "a" && blank[1].empty() && blank[2] == "b", "split_lines blank line");
+        const auto only_nl = editor::split_lines("\n");
+        SELF_TEST_CHECK("highlight", only_nl.size() == 2 && only_nl[0].empty() && only_nl[1].empty(), "split_lines single newline");
+    }
+
+    // expand_tabs: 4-column tab stops; UTF-8 codepoints count as one column.
+    SELF_TEST_CHECK("highlight", editor::expand_tabs("") == "", "expand_tabs empty");
+    SELF_TEST_CHECK("highlight", editor::expand_tabs("\t") == "    ", "expand_tabs one tab");
+    SELF_TEST_CHECK("highlight", editor::expand_tabs("a\tb") == "a   b", "expand_tabs col 1");
+    SELF_TEST_CHECK("highlight", editor::expand_tabs("ab\tc") == "ab  c", "expand_tabs col 2");
+    SELF_TEST_CHECK("highlight", editor::expand_tabs("abc\td") == "abc d", "expand_tabs col 3");
+    SELF_TEST_CHECK("highlight", editor::expand_tabs("abcd\te") == "abcd    e", "expand_tabs col 4");
+    SELF_TEST_CHECK("highlight", editor::expand_tabs("\t\tx") == "        x", "expand_tabs consecutive tabs");
+    SELF_TEST_CHECK("highlight", editor::expand_tabs("中\tx") == "中   x", "expand_tabs CJK column");
+    SELF_TEST_CHECK("highlight", editor::expand_tabs("a\tb", 2) == "a b", "expand_tabs width 2");
+
+    // clip_utf8_prefix: never splits a multi-byte sequence.
+    SELF_TEST_CHECK("highlight", editor::clip_utf8_prefix("abcdef", 3) == "abc", "clip ascii");
+    SELF_TEST_CHECK("highlight", editor::clip_utf8_prefix("abc", 10) == "abc", "clip shorter than cap");
+    SELF_TEST_CHECK("highlight", editor::clip_utf8_prefix("abc中文", 4) == "abc", "clip 3-byte CJK boundary 4");
+    SELF_TEST_CHECK("highlight", editor::clip_utf8_prefix("abc中文", 5) == "abc", "clip 3-byte CJK boundary 5");
+    SELF_TEST_CHECK("highlight", editor::clip_utf8_prefix("abc中文", 6) == "abc中", "clip 3-byte CJK boundary 6");
+    SELF_TEST_CHECK("highlight", editor::clip_utf8_prefix("abc中文", 8) == "abc中", "clip 3-byte CJK boundary 8");
+    SELF_TEST_CHECK("highlight", editor::clip_utf8_prefix("abc中文", 9) == "abc中文", "clip 3-byte CJK full");
+    SELF_TEST_CHECK("highlight", editor::clip_utf8_prefix("a\xF0\x9F\x98\x80" "b", 4) == "a", "clip 4-byte emoji boundary 4");
+    SELF_TEST_CHECK("highlight", editor::clip_utf8_prefix("a\xF0\x9F\x98\x80" "b", 5) == "a\xF0\x9F\x98\x80", "clip 4-byte emoji fit");
+
+    SELF_TEST_CHECK("highlight", !editor::has_non_ascii("") && !editor::has_non_ascii("plain ascii") && editor::has_non_ascii("a中") &&
+                                  editor::has_non_ascii("\xE4\xB8\xAD"),
+                    "has_non_ascii");
+
+    // Lua: keywords / literals / strings / comments / numbers.
+    {
+        const std::string line = "local x = 42 -- count";
+        SELF_TEST_CHECK("highlight", spans_ok(line, kLua), "lua assignment spans");
+        SELF_TEST_CHECK("highlight", has(kLua, line, "local", K::Keyword) && has(kLua, line, "42", K::Number) &&
+                                      has(kLua, line, "-- count", K::Comment) && text_span_contains(kLua, line, "x"),
+                        "lua assignment tokens");
+    }
+    {
+        const std::string line = "function f() return true end";
+        SELF_TEST_CHECK("highlight", spans_ok(line, kLua), "lua function spans");
+        SELF_TEST_CHECK("highlight", has(kLua, line, "function", K::Keyword) && has(kLua, line, "return", K::Keyword) &&
+                                      has(kLua, line, "end", K::Keyword) && text_span_contains(kLua, line, "f"),
+                        "lua keywords");
+        SELF_TEST_CHECK("highlight", has(kLua, line, "true", K::Literal) && !has(kLua, line, "true", K::Keyword),
+                        "lua literal true");
+        SELF_TEST_CHECK("highlight", has(kLua, "if x then return false elseif y then return nil else return 1 until z", "nil", K::Literal),
+                        "lua keyword/literal list");
+    }
+    {
+        const std::string line = R"(local s = "a -- b")";
+        SELF_TEST_CHECK("highlight", spans_ok(line, kLua), "lua string spans");
+        SELF_TEST_CHECK("highlight", has(kLua, line, R"("a -- b")", K::String) && count_kind(kLua, line, K::Comment) == 0,
+                        "lua -- inside string is not a comment");
+        const std::string escaped = R"(local s = "a \" b" -- c)";
+        SELF_TEST_CHECK("highlight", spans_ok(escaped, kLua), "lua escaped string spans");
+        SELF_TEST_CHECK("highlight", has(kLua, escaped, R"("a \" b")", K::String) && has(kLua, escaped, "-- c", K::Comment),
+                        "lua escaped string + comment");
+        const std::string single = "local c = 'x' -- y";
+        SELF_TEST_CHECK("highlight", has(kLua, single, "'x'", K::String) && has(kLua, single, "-- y", K::Comment), "lua single-quoted string");
+        const std::string unterminated = "local s = \"oops";
+        SELF_TEST_CHECK("highlight", spans_ok(unterminated, kLua) && has(kLua, unterminated, "\"oops", K::String) &&
+                                      count_kind(kLua, unterminated, K::Comment) == 0,
+                        "lua unterminated string runs to EOL");
+    }
+    {
+        const std::string line = "local s = [[a -- b]] -- c";
+        SELF_TEST_CHECK("highlight", spans_ok(line, kLua), "lua long string spans");
+        SELF_TEST_CHECK("highlight", has(kLua, line, "[[a -- b]]", K::String) && has(kLua, line, "-- c", K::Comment),
+                        "lua long bracket string");
+        const std::string long_comment = "--[[ c ]] local x = 1";
+        SELF_TEST_CHECK("highlight", spans_ok(long_comment, kLua), "lua long comment spans");
+        SELF_TEST_CHECK("highlight", has(kLua, long_comment, "--[[ c ]]", K::Comment) && has(kLua, long_comment, "local", K::Keyword) &&
+                                      has(kLua, long_comment, "1", K::Number) && count_kind(kLua, long_comment, K::Comment) == 1,
+                        "lua long comment");
+        const std::string level_comment = "--[=[ c ]=] x = 2";
+        SELF_TEST_CHECK("highlight", spans_ok(level_comment, kLua) && has(kLua, level_comment, "--[=[ c ]=]", K::Comment),
+                        "lua leveled long comment");
+        const std::string only_comment = "-- comment only";
+        SELF_TEST_CHECK("highlight", spans_ok(only_comment, kLua) && has(kLua, only_comment, "-- comment only", K::Comment) &&
+                                      count_kind(kLua, only_comment, K::Comment) == 1,
+                        "lua full-line comment");
+    }
+    {
+        const std::string line = "local n = 0x1F + 3.14e-2 + .5";
+        SELF_TEST_CHECK("highlight", spans_ok(line, kLua), "lua number spans");
+        SELF_TEST_CHECK("highlight", has(kLua, line, "0x1F", K::Number) && has(kLua, line, "3.14e-2", K::Number) &&
+                                      has(kLua, line, ".5", K::Number) && has(kLua, line, "local", K::Keyword),
+                        "lua numbers");
+        SELF_TEST_CHECK("highlight", count_kind(kLua, "local t = a.b", K::Number) == 0, "lua field access is not a number");
+    }
+    {
+        const std::string line = "local 名字 = \"你好\" -- 中文注释";
+        SELF_TEST_CHECK("highlight", spans_ok(line, kLua), "lua CJK spans");
+        SELF_TEST_CHECK("highlight", has(kLua, line, "local", K::Keyword) && text_span_contains(kLua, line, "名字") &&
+                                      has(kLua, line, "\"你好\"", K::String) && has(kLua, line, "-- 中文注释", K::Comment),
+                        "lua CJK tokens");
+    }
+
+    // JSON: keys / strings / numbers / literals / comments.
+    {
+        const std::string line = R"(  {"name": "Iron Sword", "attack": 82, "ok": true, "x": null, "n": -1.5e+3},)";
+        SELF_TEST_CHECK("highlight", spans_ok(line, kJson), "json spans");
+        SELF_TEST_CHECK("highlight",
+                        has(kJson, line, "\"name\"", K::Key) && has(kJson, line, "\"attack\"", K::Key) && has(kJson, line, "\"ok\"", K::Key) &&
+                            has(kJson, line, "\"x\"", K::Key) && has(kJson, line, "\"n\"", K::Key) && has(kJson, line, "\"Iron Sword\"", K::String) &&
+                            has(kJson, line, "82", K::Number) && has(kJson, line, "-1.5e+3", K::Number) && has(kJson, line, "true", K::Literal) &&
+                            has(kJson, line, "null", K::Literal),
+                        "json tokens");
+        SELF_TEST_CHECK("highlight", count_kind(kJson, line, K::Key) == 5 && count_kind(kJson, line, K::Literal) == 2, "json key/literal counts");
+    }
+    {
+        const std::string line = R"({"a:b": "c:d", "escaped \"q\"": "v"})";
+        SELF_TEST_CHECK("highlight", spans_ok(line, kJson), "json escaped spans");
+        SELF_TEST_CHECK("highlight", has(kJson, line, "\"a:b\"", K::Key) && has(kJson, line, "\"c:d\"", K::String) &&
+                                      has(kJson, line, R"("escaped \"q\"")", K::Key) && has(kJson, line, "\"v\"", K::String),
+                        "json colon/escape strings");
+    }
+    {
+        const std::string line = R"(// note: "not a string")";
+        SELF_TEST_CHECK("highlight", spans_ok(line, kJson) && count_kind(kJson, line, K::Comment) == 1 && count_kind(kJson, line, K::Key) == 0 &&
+                                      count_kind(kJson, line, K::String) == 0,
+                        "json line comment");
+        const std::string block = "/* c */ 1";
+        SELF_TEST_CHECK("highlight", spans_ok(block, kJson) && has(kJson, block, "/* c */", K::Comment) && has(kJson, block, "1", K::Number),
+                        "json block comment");
+        const std::string unterminated = R"({"unterminated: 1})";
+        SELF_TEST_CHECK("highlight", spans_ok(unterminated, kJson) && has(kJson, unterminated, R"("unterminated: 1})", K::String) &&
+                                      count_kind(kJson, unterminated, K::Key) == 0,
+                        "json unterminated string is not a key");
+    }
+    {
+        const std::string line = R"({"名称": "铁剑", "true": "true"})";
+        SELF_TEST_CHECK("highlight", spans_ok(line, kJson), "json CJK spans");
+        SELF_TEST_CHECK("highlight", has(kJson, line, "\"名称\"", K::Key) && has(kJson, line, "\"铁剑\"", K::String) &&
+                                      has(kJson, line, "\"true\"", K::String) && count_kind(kJson, line, K::Literal) == 0,
+                        "json CJK tokens + quoted true is a string");
+        SELF_TEST_CHECK("highlight", has(kJson, "trueish", "trueish", K::Text) && !has(kJson, "trueish", "trueish", K::Literal),
+                        "json identifier trueish is text");
+    }
+
+    // INI: sections / keys / values / comments (incl. rmtool's inline `\s[#;]`).
+    {
+        SELF_TEST_CHECK("highlight", spans_ok("[mod]", kIni) && has(kIni, "[mod]", "[mod]", K::Section) && count_kind(kIni, "[mod]", K::Key) == 0,
+                        "ini section");
+        const std::string kv = "id = hello-f1";
+        SELF_TEST_CHECK("highlight", spans_ok(kv, kIni) && has(kIni, kv, "id", K::Key) && has(kIni, kv, "hello-f1", K::Value),
+                        "ini key/value");
+        const std::string indented = "  name = Hello F1";
+        SELF_TEST_CHECK("highlight", spans_ok(indented, kIni) && has(kIni, indented, "name", K::Key) && has(kIni, indented, "Hello F1", K::Value),
+                        "ini indented key/value");
+    }
+    {
+        const std::string full = "; full line comment = ignored";
+        SELF_TEST_CHECK("highlight", spans_ok(full, kIni) && has(kIni, full, "; full line comment = ignored", K::Comment) &&
+                                      count_kind(kIni, full, K::Key) == 0,
+                        "ini semicolon comment");
+        const std::string hash = "   # indented comment";
+        SELF_TEST_CHECK("highlight", spans_ok(hash, kIni) && has(kIni, hash, "# indented comment", K::Comment), "ini indented hash comment");
+    }
+    {
+        const std::string line = "key = value # inline";
+        SELF_TEST_CHECK("highlight", spans_ok(line, kIni) && has(kIni, line, "key", K::Key) && has(kIni, line, "value", K::Value) &&
+                                      has(kIni, line, "# inline", K::Comment),
+                        "ini inline hash comment");
+        const std::string tight = "key = value;not-comment";
+        SELF_TEST_CHECK("highlight", spans_ok(tight, kIni) && has(kIni, tight, "value;not-comment", K::Value) &&
+                                      count_kind(kIni, tight, K::Comment) == 0,
+                        "ini ';' without preceding space is not an inline comment");
+        const std::string multi = "key = a ; b ; c";
+        SELF_TEST_CHECK("highlight", spans_ok(multi, kIni) && has(kIni, multi, "a", K::Value) && has(kIni, multi, "; b ; c", K::Comment) &&
+                                      count_kind(kIni, multi, K::Value) == 1,
+                        "ini inline comment consumes the rest of the line");
+        const std::string section_note = "[mod] # section note";
+        SELF_TEST_CHECK("highlight", spans_ok(section_note, kIni) && has(kIni, section_note, "[mod]", K::Section) &&
+                                      has(kIni, section_note, "# section note", K::Comment),
+                        "ini section inline comment");
+    }
+    {
+        const std::string malformed = "[malformed";
+        SELF_TEST_CHECK("highlight", spans_ok(malformed, kIni) && has(kIni, malformed, "[malformed", K::Section), "ini malformed section");
+        const std::string empty_value = "lua =";
+        SELF_TEST_CHECK("highlight", spans_ok(empty_value, kIni) && has(kIni, empty_value, "lua", K::Key) && count_kind(kIni, empty_value, K::Value) == 0,
+                        "ini empty value");
+        const std::string cjk = "name = 中文 名字";
+        SELF_TEST_CHECK("highlight", spans_ok(cjk, kIni) && has(kIni, cjk, "name", K::Key) && has(kIni, cjk, "中文 名字", K::Value),
+                        "ini CJK value");
+        const std::string quoted = R"(pattern = "a = b")";
+        SELF_TEST_CHECK("highlight", spans_ok(quoted, kIni) && has(kIni, quoted, "pattern", K::Key) && has(kIni, quoted, R"("a = b")", K::Value),
+                        "ini value splits on the first '='");
+    }
+
+    // Plain fallback: whole line is a single Text span, no syntax colors.
+    {
+        const std::string line = "local x = 1 -- not highlighted";
+        SELF_TEST_CHECK("highlight",
+                        spans_ok(line, kPlain) && count_kind(kPlain, line, K::Text) == 1 && count_kind(kPlain, line, K::Keyword) == 0 &&
+                            count_kind(kPlain, line, K::Comment) == 0 && has(kPlain, line, line, K::Text),
+                        "plain fallback");
+        SELF_TEST_CHECK("highlight", spans_ok("", kPlain) && editor::tokenize_line(kPlain, "").empty(), "plain empty line");
+        SELF_TEST_CHECK("highlight", spans_ok("中文 plain text", kPlain) && count_kind(kPlain, "中文 plain text", K::Text) == 1,
+                        "plain CJK line");
+    }
+
+    // Span invariants over a mixed sample set (contiguous, full coverage,
+    // UTF-8 boundaries, concatenation == input).
+    {
+        struct Sample {
+            editor::Lang lang;
+            const char* line;
+        };
+        const Sample samples[] = {
+            {kLua, ""}, {kLua, "  "}, {kLua, R"(local s = "a -- b" -- real)"}, {kLua, "--[=[ 中文 ]=] local x = 0xFF"},
+            {kJson, ""}, {kJson, R"({"k": [1, true, null, "v", -2.5e-1]})"}, {kJson, R"({"键": "值"})"},
+            {kIni, ""}, {kIni, "[mod]"}, {kIni, "  key = value # c"}, {kIni, "键 = 值 ; 注释"}, {kIni, "[mod]"},
+            {kPlain, ""}, {kPlain, "plain 中文 line"}, {kPlain, "local x = 1 -- plain"},
+        };
+        for (const Sample& sample : samples) {
+            SELF_TEST_CHECK("highlight", spans_ok(sample.line, sample.lang), "span invariant failed for %s line '%s'",
+                            editor::lang_name(sample.lang), sample.line);
+            const std::vector<editor::TokenSpan> spans = editor::tokenize_line(sample.lang, sample.line);
+            std::string rebuilt;
+            for (const editor::TokenSpan& span : spans) rebuilt.append(sample.line + span.start, span.length);
+            SELF_TEST_CHECK("highlight", rebuilt == sample.line, "span concatenation mismatch for %s line '%s'", editor::lang_name(sample.lang),
+                            sample.line);
+        }
+    }
+    return true;
+}
+
+// State-level editor integration on a scratch fixture under
+// .work/workbench-selftest/editor-mod: history reset on load/reload/file
+// switch, dirty vs saved baseline, Save keeping history, snippet insert
+// undo/redo, read-only (>96KB) and binary defaults, manifest undo/redo/backup.
+bool self_test_editor(AppState& state, const fs::path& selftest_dir) {
+    std::error_code ec;
+    const fs::path editor_mod = selftest_dir / "editor-mod";
+    fs::remove_all(editor_mod, ec);
+    fs::create_directories(editor_mod, ec);
+    const std::string mod_ini = "[mod]\nid = editor-mod\nname = Editor Test\nversion = 1.0.0\nkind = lua\napi = 1\ngame = 1.4.0\nlua = main.lua\n";
+    const std::string main_original = "-- editor self-test fixture\nlocal answer = 42\nrm.log('info', 'fixture loaded')\n";
+    const std::string json_original = "{\"name\": \"Editor\", \"attack\": 82, \"ok\": true}\n";
+    std::string big;
+    big.reserve(150 * 1024);
+    for (int i = 0; i < 4300; ++i) {
+        big += "-- big read-only fixture line ";
+        big += std::to_string(i);
+        big += "\n";
+    }
+    std::string binary = "-- binary\n";
+    binary.push_back('\0');
+    binary += "hidden";
+    write_text_file(editor_mod / "mod.ini", mod_ini);
+    write_text_file(editor_mod / "main.lua", main_original);
+    write_text_file(editor_mod / "data.json", json_original);
+    write_text_file(editor_mod / "big.lua", big);
+    write_text_file(editor_mod / "blob.lua", binary);
+
+    const std::vector<std::string> saved_mods = state.mods;
+    const int saved_selected = state.selected;
+    const std::string saved_catalog_selected = state.catalog_selected;
+    const std::string saved_catalog_section = state.catalog_selected_section;
+    state.mods.push_back(editor_mod.u8string());
+    state.selected = static_cast<int>(state.mods.size()) - 1;
+    state.selected_file = "mod.ini";
+    load_manifest(state);
+
+    // Initial load: history reset to the loaded text, clean vs baseline.
+    SELF_TEST_CHECK("editor", state.manifest_text == mod_ini && state.selected_file == "mod.ini", "fixture manifest/selection");
+    SELF_TEST_CHECK("editor",
+                    state.file_editable && !state.file_modified && state.file_edit == mod_ini && state.file_preview == mod_ini &&
+                        !state.file_history.can_undo() && !state.file_history.can_redo() && state.file_history.size() == 1 &&
+                        state.file_history.baseline() == mod_ini && !state.file_highlight_view,
+                    "initial Files load state");
+    SELF_TEST_CHECK("editor",
+                    !state.manifest_history.dirty() && !state.manifest_history.can_undo() && !state.manifest_history.can_redo() &&
+                        state.manifest_history.size() == 1 && state.manifest_history.baseline() == mod_ini && !state.manifest_highlight_view,
+                    "initial manifest load state");
+    SELF_TEST_CHECK("editor", !file_preview_is_text(state), "editable file is not read-only text preview");
+
+    // Edit -> commit -> dirty, redo empty; disk untouched.
+    state.selected_file = "main.lua";
+    load_file_preview(state);
+    SELF_TEST_CHECK("editor", state.file_edit == main_original && state.file_editable && !state.file_modified && !state.file_history.can_undo() &&
+                                  !state.file_history.can_redo() && !state.file_highlight_view,
+                    "main.lua load state");
+    state.file_edit += "-- typed edit\n";
+    file_commit_edit(state);
+    const std::string edited = main_original + "-- typed edit\n";
+    SELF_TEST_CHECK("editor",
+                    state.file_modified && state.file_history.dirty() && state.file_history.can_undo() && !state.file_history.can_redo() &&
+                        state.file_history.size() == 2 && state.file_edit == edited && state.file_preview == edited &&
+                        state.file_history.current() == edited && state.file_history.baseline() == main_original,
+                    "commit edit state");
+    SELF_TEST_CHECK("editor", read_text_file(editor_mod / "main.lua") == main_original, "editing wrote to disk");
+
+    // Undo/redo state transitions and no-ops at the ends.
+    SELF_TEST_CHECK("editor", file_undo_state(state), "file_undo_state failed");
+    SELF_TEST_CHECK("editor",
+                    state.file_edit == main_original && state.file_preview == main_original && !state.file_modified && !state.file_history.dirty() &&
+                        !state.file_history.can_undo() && state.file_history.can_redo() && state.file_history.redo_depth() == 1,
+                    "undo state");
+    SELF_TEST_CHECK("editor", !file_undo_state(state) && state.file_edit == main_original, "undo at oldest must fail without change");
+    SELF_TEST_CHECK("editor", file_redo_state(state), "file_redo_state failed");
+    SELF_TEST_CHECK("editor",
+                    state.file_edit == edited && state.file_modified && state.file_history.dirty() && !state.file_history.can_redo() &&
+                        state.file_history.can_undo(),
+                    "redo state");
+    SELF_TEST_CHECK("editor", !file_redo_state(state) && state.file_edit == edited, "redo at newest must fail without change");
+
+    // New edit after undo clears the redo branch.
+    SELF_TEST_CHECK("editor", file_undo_state(state), "undo before branch edit");
+    state.file_edit += "-- second edit\n";
+    file_commit_edit(state);
+    const std::string edited2 = main_original + "-- second edit\n";
+    SELF_TEST_CHECK("editor",
+                    state.file_edit == edited2 && state.file_modified && state.file_history.can_undo() && !state.file_history.can_redo() &&
+                        state.file_history.size() == 2,
+                    "new edit after undo must clear redo");
+
+    // Save: writes disk, moves baseline, keeps history; undo past save is dirty.
+    save_file(state);
+    SELF_TEST_CHECK("editor",
+                    state.status == "saved main.lua" && !state.file_modified && !state.file_history.dirty() && state.file_history.can_undo() &&
+                        state.file_history.size() == 2 && state.file_history.baseline() == edited2 &&
+                        read_text_file(editor_mod / "main.lua") == edited2,
+                    "save keeps history and moves baseline");
+    SELF_TEST_CHECK("editor", read_text_file(editor_mod / "main.lua") == edited2, "save_file did not write the buffer");
+    SELF_TEST_CHECK("editor", file_undo_state(state), "undo after save");
+    SELF_TEST_CHECK("editor",
+                    state.file_edit == main_original && state.file_modified && state.file_history.dirty() &&
+                        state.file_history.baseline() == edited2 && state.file_history.can_redo(),
+                    "undo past saved baseline must be dirty");
+    SELF_TEST_CHECK("editor", file_redo_state(state) && state.file_edit == edited2 && !state.file_modified && !state.file_history.dirty(),
+                    "redo back to saved baseline must be clean");
+
+    // Reload resets the history and dirty state to the on-disk content.
+    state.file_edit += "-- after save\n";
+    file_commit_edit(state);
+    SELF_TEST_CHECK("editor", state.file_history.size() == 3 && state.file_history.can_undo(), "edit before reload");
+    load_file_preview(state);
+    SELF_TEST_CHECK("editor",
+                    state.file_edit == edited2 && state.file_edit == state.file_preview && !state.file_modified && !state.file_history.can_undo() &&
+                        !state.file_history.can_redo() && state.file_history.size() == 1 && state.file_history.baseline() == edited2,
+                    "reload must reset history and dirty state");
+
+    // Switching files resets the history (and discards unsaved edits).
+    state.file_edit += "-- unsaved switch\n";
+    file_commit_edit(state);
+    SELF_TEST_CHECK("editor", state.file_modified && state.file_history.can_undo(), "edit before file switch");
+    state.selected_file = "data.json";
+    load_file_preview(state);
+    SELF_TEST_CHECK("editor",
+                    state.file_edit == json_original && state.file_editable && !state.file_modified && !state.file_history.can_undo() &&
+                        !state.file_history.can_redo() && state.file_history.size() == 1 && !state.file_highlight_view &&
+                        read_text_file(editor_mod / "main.lua") == edited2,
+                    "file switch must reset history/dirty and leave disk untouched");
+
+    // Snippet insertion is a committed buffer edit: undo/redo work, disk untouched.
+    write_text_file(editor_mod / "main.lua", main_original);
+    state.selected_file = "main.lua";
+    load_file_preview(state);
+    state.catalog_selected = "game.actor.draw";
+    state.catalog_selected_section = "events";
+    SELF_TEST_CHECK("editor", insert_catalog_snippet(state), "snippet insert on fixture failed");
+    const std::string snippet = catalog_snippet("events", "game.actor.draw");
+    const std::string inserted = append_catalog_snippet_text(main_original, snippet, "-- rmtool catalog snippet: events/game.actor.draw");
+    SELF_TEST_CHECK("editor",
+                    state.selected_file == "main.lua" && state.file_edit == inserted && state.file_modified && state.file_history.can_undo() &&
+                        state.file_history.dirty() && state.file_history.size() == 2,
+                    "snippet insert must be recorded in the undo history");
+    SELF_TEST_CHECK("editor", file_undo_state(state) && state.file_edit == main_original && !state.file_modified && !state.file_history.can_undo() &&
+                                  state.file_history.can_redo(),
+                    "undo after snippet insert");
+    SELF_TEST_CHECK("editor", file_redo_state(state) && state.file_edit == inserted && state.file_modified, "redo after snippet insert");
+    SELF_TEST_CHECK("editor", read_text_file(editor_mod / "main.lua") == main_original, "snippet insert must not write to disk");
+    state.catalog_selected = saved_catalog_selected;
+    state.catalog_selected_section = saved_catalog_section;
+    load_file_preview(state);
+
+    // Read-only text (>96KB): defaults to the highlighted preview, no undo/redo.
+    state.selected_file = "big.lua";
+    load_file_preview(state);
+    SELF_TEST_CHECK("editor",
+                    !state.file_editable && file_preview_is_text(state) && state.file_highlight_view && !state.file_edit.empty() &&
+                        state.file_preview.find("truncated at 96 KB; read-only") != std::string::npos && !state.file_modified &&
+                        !state.file_history.can_undo() && !state.file_history.can_redo() && !state.file_history.dirty(),
+                    "read-only >96KB must default to highlighted text preview with no history");
+    SELF_TEST_CHECK("editor", !file_undo_state(state) && !file_redo_state(state), "read-only file must not undo/redo");
+    SELF_TEST_CHECK("editor", state.file_preview.size() > 96 * 1024, "read-only preview keeps the truncated payload");
+    // The preview tokenizer handles the real big text without crashing and
+    // produces full-coverage spans on its first/last lines.
+    {
+        const auto lines = editor::split_lines(state.file_preview);
+        SELF_TEST_CHECK("editor", lines.size() > 2500 && lines.front().find("-- big read-only fixture line 0") == 0,
+                        "big preview lines (got %zu)", lines.size());
+        std::size_t covered = 0;
+        for (const editor::TokenSpan& span : editor::tokenize_line(editor::Lang::Lua, lines.front())) covered += span.length;
+        SELF_TEST_CHECK("editor", covered == lines.front().size(), "big preview first line token coverage");
+    }
+
+    // Binary / unreadable files: placeholder only, no highlight toggle, no history.
+    state.selected_file = "blob.lua";
+    load_file_preview(state);
+    SELF_TEST_CHECK("editor",
+                    !state.file_editable && state.file_edit.empty() && !file_preview_is_text(state) && !state.file_highlight_view &&
+                        state.file_history.empty() && !state.file_history.dirty() && !state.file_modified &&
+                        state.file_preview.find("binary file") != std::string::npos,
+                    "binary file must be plain placeholder with no highlight/history");
+    state.selected_file = "missing.lua";
+    load_file_preview(state);
+    SELF_TEST_CHECK("editor",
+                    !state.file_editable && state.file_edit.empty() && !file_preview_is_text(state) && !state.file_highlight_view &&
+                        state.file_preview == "(cannot read file)" && state.file_history.empty() && !state.file_modified,
+                    "unreadable file must clear buffer/history/highlight");
+
+    // --editor-demo helper: unsaved dirty buffer with both undo + redo enabled.
+    state.selected_file = "main.lua";
+    load_file_preview(state);
+    editor_demo_file(state);
+    SELF_TEST_CHECK("editor",
+                    state.file_modified && state.file_history.dirty() && state.file_history.can_undo() && state.file_history.can_redo() &&
+                        state.file_history.size() == 3 && state.file_history.undo_depth() == 1 && state.file_edit != main_original &&
+                        read_text_file(editor_mod / "main.lua") == main_original,
+                    "editor_demo_file state must be dirty with undo+redo and no disk write");
+    load_file_preview(state);
+
+    // Manifest editor: undo/redo, Save moves baseline but keeps history, new
+    // edit clears redo, reload/mod switch resets history.
+    load_manifest(state);
+    SELF_TEST_CHECK("editor", state.manifest_text == mod_ini && !state.manifest_history.dirty() && !state.manifest_history.can_undo() &&
+                                  !state.manifest_highlight_view && state.selected_file == "mod.ini",
+                    "manifest reload state");
+    state.manifest_text += "\n# manifest edit\n";
+    manifest_commit_edit(state);
+    const std::string manifest_edited = state.manifest_text;
+    SELF_TEST_CHECK("editor", state.manifest_history.dirty() && state.manifest_history.can_undo() && !state.manifest_history.can_redo() &&
+                                  state.manifest_history.size() == 2,
+                    "manifest edit state");
+    save_manifest(state);
+    SELF_TEST_CHECK("editor",
+                    state.status == "saved mod.ini" && !state.manifest_history.dirty() && state.manifest_history.can_undo() &&
+                        state.manifest_history.baseline() == manifest_edited && state.manifest_history.size() == 2 &&
+                        read_text_file(editor_mod / "mod.ini") == manifest_edited,
+                    "save_manifest keeps history and moves baseline");
+    SELF_TEST_CHECK("editor", manifest_undo_state(state) && state.manifest_text == mod_ini && state.manifest_history.dirty() &&
+                                  state.manifest_history.can_redo(),
+                    "manifest undo past saved baseline");
+    SELF_TEST_CHECK("editor", !manifest_undo_state(state) && state.manifest_text == mod_ini, "manifest undo at oldest must fail");
+    SELF_TEST_CHECK("editor", manifest_redo_state(state) && state.manifest_text == manifest_edited && !state.manifest_history.dirty() &&
+                                  state.manifest_history.can_undo() && !state.manifest_history.can_redo(),
+                    "manifest redo back to saved baseline");
+    SELF_TEST_CHECK("editor", manifest_undo_state(state), "manifest undo before branch edit");
+    state.manifest_text += "\n# branch\n";
+    manifest_commit_edit(state);
+    SELF_TEST_CHECK("editor", !state.manifest_history.can_redo() && state.manifest_history.dirty() && state.manifest_history.size() == 2,
+                    "manifest new edit after undo must clear redo");
+    load_manifest(state);
+    SELF_TEST_CHECK("editor",
+                    state.manifest_text == manifest_edited && !state.manifest_history.dirty() && !state.manifest_history.can_undo() &&
+                        !state.manifest_history.can_redo() && state.manifest_history.size() == 1 && !state.manifest_highlight_view,
+                    "manifest reload must reset history");
+    editor_demo_manifest(state);
+    SELF_TEST_CHECK("editor", state.manifest_history.dirty() && state.manifest_history.can_undo() && state.manifest_history.can_redo() &&
+                                  state.manifest_history.size() == 3 && read_text_file(editor_mod / "mod.ini") == manifest_edited,
+                    "editor_demo_manifest state must be dirty with undo+redo and no disk write");
+    load_manifest(state);
+
+    // Cleanup + restore the real examples selection.
+    fs::remove_all(editor_mod, ec);
+    state.mods = saved_mods;
+    state.selected = saved_selected;
+    if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) state.selected = state.mods.empty() ? -1 : 0;
+    state.catalog_selected = saved_catalog_selected;
+    state.catalog_selected_section = saved_catalog_section;
+    load_manifest(state);
+    return true;
+}
+
+#undef SELF_TEST_CHECK
 
 int self_test(AppState& state) {
     if (state.bridge.relink.empty() || !fs::is_directory(fs::u8path(state.bridge.relink))) {
@@ -5627,12 +6477,21 @@ int self_test(AppState& state) {
         }
     }
 
+    // Source/manifest editor helpers: pure UndoStack contract, pure syntax
+    // tokenizer, then state-level integration on a scratch .work fixture
+    // (dirty vs saved baseline, Save, reload/file-switch reset, snippet undo,
+    // read-only/binary defaults, manifest undo/redo). New tokens are appended
+    // after overview=ok; old tokens/order are unchanged.
+    if (!self_test_editor_pure()) return 1;
+    if (!self_test_highlight_pure()) return 1;
+    if (!self_test_editor(state, selftest_dir)) return 1;
+
     fs::remove_all(selftest_dir, ec);
     const std::string ports_suffix = state.bridge.ports.empty()
         ? std::string()
         : (" ports=" + std::to_string(ports_count) + " ports_check=ok ports_render=ok ports_cmd=ok");
     std::printf(
-        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok builder=ok api_matches=%zu explain=ok locale=ok %s %s %s%s %s builder_fields=ok coexist=ok overview=ok\n",
+        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok builder=ok api_matches=%zu explain=ok locale=ok %s %s %s%s %s builder_fields=ok coexist=ok overview=ok editor=ok highlight=ok\n",
         state.mods.size(),
         relative_label(state, state.mods[chosen]).c_str(),
         state.catalog["hooks"].size(),
@@ -5761,6 +6620,8 @@ std::string status_label(const std::string& status) {
     }
     if (status.rfind("ports modules: ", 0) == 0) return "已加载 " + status.substr(15) + " 个移植模块";
     if (status.rfind("saved ", 0) == 0) return "已保存 " + status.substr(6);
+    if (status.rfind("undo ", 0) == 0) return "已撤销 " + status.substr(5);
+    if (status.rfind("redo ", 0) == 0) return "已重做 " + status.substr(5);
     if (status.rfind("opened ", 0) == 0) return "已打开 " + status.substr(7);
     if (status.rfind("inserted into ", 0) == 0) return "已插入 " + status.substr(14);
     if (status.rfind("build command filled", 0) == 0) return "已生成构建命令";
@@ -5810,6 +6671,144 @@ void ascii_code_box(const char* id, const std::string& text, float height) {
     ui::box_begin(id, height, text_is_ascii(text));
     ImGui::TextUnformatted(text.c_str());
     ui::box_end();
+}
+
+// --------------------------------------------------------------------------- highlighted preview
+
+// Per-token colors follow the theme palette: violet = keywords/literals/sections,
+// green = strings/INI values, blue = JSON/INI keys, amber = numbers, muted =
+// comments, text = everything else (operators/plain fallback).
+ImVec4 highlight_color(editor::TokenKind kind) {
+    switch (kind) {
+        case editor::TokenKind::Keyword: return ui::g_pal.violet;
+        case editor::TokenKind::String: return ui::g_pal.ok;
+        case editor::TokenKind::Comment: return ui::g_pal.muted;
+        case editor::TokenKind::Number: return ui::g_pal.warn;
+        case editor::TokenKind::Literal: return ui::g_pal.violet;
+        case editor::TokenKind::Section: return ui::g_pal.violet;
+        case editor::TokenKind::Key: return ui::g_pal.info;
+        case editor::TokenKind::Value: return ui::g_pal.ok;
+        case editor::TokenKind::Text:
+        default: return ui::g_pal.text;
+    }
+}
+
+// Custom read-only code view: fixed line-number gutter + syntax-highlighted
+// tokens for Lua / JSON / INI (plain fallback for other extensions), vertical
+// and horizontal scrolling, CJK-safe (lines containing non-ASCII bytes render
+// with the full-CJK body font; ASCII lines use the mono font), tab expansion to
+// 4 columns and a per-line render cap for pathological single-line files.
+//
+// Copy/selection is intentionally not implemented in this custom view (the
+// plain "源码文本" toggle / plain read-only box / editor views remain available;
+// note that the plain box is also draw-only); see workbench/README.md limits.
+void draw_highlighted_preview(const char* id, const std::string& text, const std::string& path, float height) {
+    const editor::Lang lang = editor::detect_language(path);
+    const std::vector<std::string> lines = editor::split_lines(text);
+    constexpr std::size_t kMaxLineBytes = 2048;  // rendered prefix cap per line; avoids huge single-line draws
+    ImFont* mono = ui::mono_font();
+    ImFont* body = ui::body_font();
+    const float mono_fs = ui::font_size(mono);
+    const float body_fs = ui::font_size(body);
+    const float line_h = std::max(mono_fs, body_fs) + 7.0f;
+    const float pad_x = 10.0f;
+    const float pad_y = 8.0f;
+    const float pad_right = 12.0f;
+    const float num_pad_right = 9.0f;
+    const float digit_w = ui::text_width("0", mono);
+    const float gutter_w = std::max(34.0f, 10.0f + static_cast<float>(std::to_string(lines.size()).size()) * digit_w + num_pad_right + 2.0f);
+    const float ellipsis_w = mono->CalcTextSizeA(mono_fs, FLT_MAX, 0.0f, " …").x;
+    const float ellipsis_body_w = body->CalcTextSizeA(body_fs, FLT_MAX, 0.0f, " …").x;
+
+    struct Row {
+        std::string display;  // tab-expanded, UTF-8-safe capped line text
+        bool clipped = false;
+        bool non_ascii = false;
+    };
+    std::vector<Row> rows;
+    rows.reserve(lines.size());
+    float max_text_w = 0.0f;
+    for (const std::string& raw : lines) {
+        Row row;
+        const std::string expanded = editor::expand_tabs(raw, 4);
+        row.display = editor::clip_utf8_prefix(expanded, kMaxLineBytes);
+        row.clipped = row.display.size() < expanded.size();
+        row.non_ascii = editor::has_non_ascii(raw);
+        ImFont* font = row.non_ascii ? body : mono;
+        const float fs = row.non_ascii ? body_fs : mono_fs;
+        float w = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, row.display.c_str()).x;
+        if (row.clipped) w += row.non_ascii ? ellipsis_body_w : ellipsis_w;
+        max_text_w = std::max(max_text_w, w);
+        rows.push_back(std::move(row));
+    }
+
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ui::g_pal.input_bg);
+    ImGui::PushStyleColor(ImGuiCol_Border, ui::g_pal.border);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 8.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0.0f, 0.0f));
+    if (ImGui::BeginChild(id, ImVec2(0.0f, height), ImGuiChildFlags_Borders, ImGuiWindowFlags_HorizontalScrollbar)) {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const ImVec2 origin = ImGui::GetCursorScreenPos();  // content origin (includes scroll offset)
+        const ImVec2 clip_min = dl->GetClipRectMin();
+        const ImVec2 clip_max = dl->GetClipRectMax();
+        const float content_w = gutter_w + pad_x + max_text_w + pad_right;
+        const float total_h = pad_y * 2.0f + static_cast<float>(rows.size()) * line_h;
+        ImGui::Dummy(ImVec2(content_w, total_h));
+
+        // Gutter background is fixed horizontally (line numbers stay visible
+        // while the code scrolls under it) and spans the visible height.
+        const float gutter_left = clip_min.x;
+        const float code_left = gutter_left + gutter_w;
+        dl->AddRectFilled(ImVec2(gutter_left, clip_min.y), ImVec2(code_left, clip_max.y), ImGui::GetColorU32(ui::g_pal.panel_alt), 7.0f,
+                          ImDrawFlags_RoundCornersLeft);
+        const ImU32 gutter_text = ImGui::GetColorU32(ui::g_pal.muted);
+        const ImU32 gutter_border = ImGui::GetColorU32(ui::g_pal.border);
+
+        const float y0 = origin.y + pad_y;
+        int first = static_cast<int>(std::floor((clip_min.y - y0) / line_h));
+        int last = static_cast<int>(std::ceil((clip_max.y - y0) / line_h)) + 1;
+        first = std::clamp(first, 0, static_cast<int>(rows.size()));
+        last = std::clamp(last, 0, static_cast<int>(rows.size()));
+
+        // Line numbers (drawn after the code pass so they sit above the gutter edge).
+        for (int i = first; i < last; ++i) {
+            const std::string num = std::to_string(static_cast<std::size_t>(i) + 1);
+            const float nw = ui::text_width(num.c_str(), mono);
+            const float ty = y0 + static_cast<float>(i) * line_h + (line_h - mono_fs) * 0.5f;
+            dl->AddText(mono, mono_fs, ImVec2(code_left - num_pad_right - nw, ty), gutter_text, num.c_str(), num.c_str() + num.size());
+        }
+
+        // Code area: clipped on the left at the gutter edge so scrolled text
+        // slides under the fixed gutter instead of over it.
+        dl->PushClipRect(ImVec2(code_left, clip_min.y), ImVec2(clip_max.x, clip_max.y), false);
+        for (int i = first; i < last; ++i) {
+            const Row& row = rows[static_cast<std::size_t>(i)];
+            if (row.display.empty()) continue;
+            ImFont* font = row.non_ascii ? body : mono;
+            const float fs = row.non_ascii ? body_fs : mono_fs;
+            const float ty = y0 + static_cast<float>(i) * line_h + (line_h - fs) * 0.5f;
+            float x = origin.x + gutter_w + pad_x;
+            const std::vector<editor::TokenSpan> spans = editor::tokenize_line(lang, row.display);
+            const char* base = row.display.c_str();
+            for (const editor::TokenSpan& span : spans) {
+                if (span.length == 0) continue;
+                const char* begin = base + span.start;
+                const char* end = begin + span.length;
+                dl->AddText(font, fs, ImVec2(x, ty), ImGui::GetColorU32(highlight_color(span.kind)), begin, end);
+                x += font->CalcTextSizeA(fs, FLT_MAX, 0.0f, begin, end).x;
+            }
+            if (row.clipped) {
+                dl->AddText(font, fs, ImVec2(x, ty), ImGui::GetColorU32(ui::g_pal.muted), " …");
+            }
+        }
+        dl->PopClipRect();
+        // Vertical separator between the gutter and the code.
+        dl->AddLine(ImVec2(code_left, clip_min.y), ImVec2(code_left, clip_max.y), gutter_border, 1.0f);
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(2);
 }
 
 // --------------------------------------------------------------------------- overview / coexist shared widgets
@@ -6542,6 +7541,9 @@ void draw_files_tab(AppState& state) {
     ImGui::SetCursorScreenPos(ImVec2(row_x, row_y));
     ImGui::SetNextItemWidth(input_w);
     ImGui::InputTextWithHint("##editor-exe", tr("External editor executable (empty = OS default app)", "外部编辑器可执行文件（留空 = 系统默认程序）"), &state.editor);
+    // Tracked so Ctrl+Z/Y in the Files tab are not hijacked from this input:
+    // the external-editor path field keeps ImGui's own single-line undo.
+    state.files_path_active = ImGui::IsItemActive();
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("%s", tr("Optional external editor executable (--editor / RM_WORKBENCH_EDITOR); empty = OS default app for the file type",
                                    "可选的外部编辑器可执行文件（--editor / RM_WORKBENCH_EDITOR）；留空 = 用系统默认程序打开"));
@@ -6565,8 +7567,8 @@ void draw_files_tab(AppState& state) {
     ImGui::SetCursorScreenPos(ImVec2(bx, row_y));
     if (ui::secondary_button(open_folder_label, ImVec2(open_folder_w, row_h))) open_path(state, fs::u8path(state.mods[state.selected]), "mod folder");
     ImGui::SetCursorScreenPos(ImVec2(row_x, row_y + row_h + style.ItemSpacing.y));
-    small_hint(tr("Built-in editor: edit/save text files (explicit Save only; ≤96KB) · external editor optional · unsaved edits are discarded when switching files",
-                  "内置编辑器：可编辑/保存文本文件（仅点击保存才写文件；≤96KB）· 外部编辑器可选 · 切换文件会丢弃未保存修改"));
+    small_hint(tr("Built-in editor: edit/save (explicit Save only; ≤96KB) · Ctrl+Z undo / Ctrl+Y redo · highlight preview: line numbers · switching files discards unsaved edits",
+                  "内置编辑器：可编辑/保存文本文件（仅点击保存才写文件；≤96KB）· Ctrl+Z 撤销 / Ctrl+Y 或 Ctrl+Shift+Z 重做 · 高亮预览带行号（Lua/JSON/INI）· 切换文件会丢弃未保存修改"));
 
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ui::g_pal.panel_alt);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8, 8));
@@ -6625,25 +7627,106 @@ void draw_files_tab(AppState& state) {
         const float py = ImGui::GetCursorScreenPos().y;
         const float pw = ImGui::GetContentRegionAvail().x;
         const float ph = ImGui::GetFrameHeight();
+        const char* undo_label = tr("Undo", "撤销");
+        const char* redo_label = tr("Redo", "重做");
         const char* save_label = tr("Save file", "保存文件");
         const char* reload_label = tr("Reload file", "重新读取");
+        const bool text_preview = file_preview_is_text(state);
+        const bool can_toggle_preview = state.file_editable || text_preview;
+        const char* toggle_label = nullptr;
+        if (can_toggle_preview) {
+            if (state.file_editable) toggle_label = state.file_highlight_view ? tr("Back to editor", "返回编辑") : tr("Highlight preview", "高亮预览");
+            else toggle_label = state.file_highlight_view ? tr("Plain text", "源码文本") : tr("Highlight preview", "高亮预览");
+        }
+        const float undo_w = ui::button_width(undo_label);
+        const float redo_w = ui::button_width(redo_label);
         const float save_w = ui::button_width(save_label);
         const float reload_w = ui::button_width(reload_label);
-        const float buttons_w = state.file_editable ? (save_w + 8.0f + reload_w + 12.0f) : 0.0f;
-        const float mod_w = state.file_modified ? 78.0f : 0.0f;
+        const float toggle_w = toggle_label ? ui::button_width(toggle_label) : 0.0f;
+        float buttons_w = 0.0f;
+        auto add_button = [&](float w) {
+            if (w <= 0.0f) return;
+            if (buttons_w > 0.0f) buttons_w += 8.0f;
+            buttons_w += w;
+        };
+        if (state.file_editable) {
+            add_button(undo_w);
+            add_button(redo_w);
+        }
+        if (toggle_label) add_button(toggle_w);
+        if (state.file_editable) {
+            add_button(save_w);
+            add_button(reload_w);
+        }
+        if (buttons_w > 0.0f) buttons_w += 12.0f;
+        const char* modified_label = tr("modified", "已修改");
+        const ImVec2 modified_size = ui::pill_size(modified_label);
+        const float mod_w = state.file_modified ? (modified_size.x + 8.0f) : 0.0f;
+        const float caption_w = std::max(60.0f, pw - buttons_w - mod_w - 8.0f);
         ImFont* tf = ui::tab_font();
         const float fs = ui::font_size(tf);
-        const std::string shown = ui::elide_tail(state.selected_file, std::max(60.0f, pw - buttons_w - mod_w - 8.0f), tf);
+        const std::string shown = ui::elide_tail(state.selected_file, caption_w, tf);
         ImDrawList* dl = ImGui::GetWindowDrawList();
         dl->AddText(tf, fs, ImVec2(px, py + (ph - fs) * 0.5f), ImGui::GetColorU32(ui::g_pal.text), shown.c_str());
         ImGui::SetCursorScreenPos(ImVec2(px, py + (ph - fs) * 0.5f));
-        ImGui::InvisibleButton("##file-caption", ImVec2(std::max(60.0f, pw - buttons_w - mod_w - 8.0f), fs + 4.0f));
+        ImGui::InvisibleButton("##file-caption", ImVec2(caption_w, fs + 4.0f));
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", file_path.c_str());
         if (state.file_modified) {
-            ImGui::SetCursorScreenPos(ImVec2(px + std::min(pw - buttons_w - mod_w - 8.0f, ui::text_width(shown.c_str(), tf)) + 8.0f, py + 3.0f));
-            ui::pill(tr("modified", "已修改"), ui::g_pal.warn, true, tr("Unsaved edits; press Save file (or Ctrl+S) to write them", "有未保存修改；点击「保存文件」（或 Ctrl+S）写回"));
+            ImGui::SetCursorScreenPos(ImVec2(px + std::min(caption_w, ui::text_width(shown.c_str(), tf)) + 8.0f, py + (ph - modified_size.y) * 0.5f));
+            ui::pill(modified_label, ui::g_pal.warn, true, tr("Unsaved edits; press Save file (or Ctrl+S) to write them", "有未保存修改；点击「保存文件」（或 Ctrl+S）写回"));
         }
         float bx = px + pw - buttons_w;
+        if (state.file_editable) {
+            const bool can_undo = state.file_history.can_undo();
+            ImGui::SetCursorScreenPos(ImVec2(bx, py));
+            ImGui::BeginDisabled(!can_undo);
+            if (ui::secondary_button(undo_label, ImVec2(undo_w, ph))) {
+                if (file_undo_state(state)) {
+                    reload_active_file_input(state);
+                    state.status = "undo " + state.selected_file;
+                }
+            }
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip("%s", can_undo ? tr("Undo the last edit in this buffer (Ctrl+Z; up to 100 snapshots)",
+                                                      "撤销上一步修改（Ctrl+Z；最多保留 100 个快照）")
+                                                 : tr("Nothing to undo (Ctrl+Z)", "没有可撤销的修改（Ctrl+Z）"));
+            }
+            bx += undo_w + 8.0f;
+            const bool can_redo = state.file_history.can_redo();
+            ImGui::SetCursorScreenPos(ImVec2(bx, py));
+            ImGui::BeginDisabled(!can_redo);
+            if (ui::secondary_button(redo_label, ImVec2(redo_w, ph))) {
+                if (file_redo_state(state)) {
+                    reload_active_file_input(state);
+                    state.status = "redo " + state.selected_file;
+                }
+            }
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip("%s", can_redo ? tr("Redo the last undone edit (Ctrl+Y or Ctrl+Shift+Z)",
+                                                      "重做被撤销的修改（Ctrl+Y 或 Ctrl+Shift+Z）")
+                                                 : tr("Nothing to redo (Ctrl+Y / Ctrl+Shift+Z)", "没有可重做的修改（Ctrl+Y / Ctrl+Shift+Z）"));
+            }
+            bx += redo_w + 8.0f;
+        }
+        if (toggle_label) {
+            ImGui::SetCursorScreenPos(ImVec2(bx, py));
+            if (ui::secondary_button(toggle_label, ImVec2(toggle_w, ph))) state.file_highlight_view = !state.file_highlight_view;
+            const char* toggle_tip = nullptr;
+            if (state.file_editable) {
+                toggle_tip = state.file_highlight_view
+                    ? tr("Return to the plain text editor (buffer and undo history are kept)", "返回纯文本编辑器（缓冲区与撤销历史保留）")
+                    : tr("Show a read-only syntax-highlighted preview of the current buffer with line numbers (Lua / JSON / INI; plain fallback; does not save or change the buffer)",
+                         "显示当前缓冲区的只读语法高亮预览（含行号；Lua / JSON / INI，其他格式纯文本回退；不保存、不改动缓冲区）");
+            } else {
+                toggle_tip = state.file_highlight_view
+                    ? tr("Switch to the plain read-only text view (no highlighting / line numbers)", "切换为纯文本只读预览（关闭语法高亮与行号）")
+                    : tr("Show the read-only syntax-highlighted preview with line numbers (Lua / JSON / INI; plain fallback)", "显示带行号的语法高亮只读预览（Lua / JSON / INI；其他格式纯文本回退）");
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", toggle_tip);
+            bx += toggle_w + 8.0f;
+        }
         if (state.file_editable) {
             ImGui::SetCursorScreenPos(ImVec2(bx, py));
             if (ui::primary_button(save_label, ImVec2(save_w, ph))) save_file(state);
@@ -6651,20 +7734,38 @@ void draw_files_tab(AppState& state) {
             bx += save_w + 8.0f;
             ImGui::SetCursorScreenPos(ImVec2(bx, py));
             if (ui::secondary_button(reload_label, ImVec2(reload_w, ph))) load_file_preview(state);
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Re-read the file from disk (discard unsaved edits)", "从磁盘重新读取文件（丢弃未保存修改）"));
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Re-read the file from disk (discard unsaved edits and reset undo/redo history)", "从磁盘重新读取文件（丢弃未保存修改并重置撤销/重做历史）"));
         }
         ImGui::SetCursorScreenPos(ImVec2(px, py + ph + style.ItemSpacing.y));
-        small_hint(state.file_editable ? tr("Editable text file · Ctrl+S saves this file while this tab is active", "可编辑文本文件 · 本页激活时 Ctrl+S 保存此文件")
-                                       : tr("Read-only preview (binary file or larger than 96KB); open with the external editor to change it", "只读预览（二进制文件或超过 96KB）；如需修改请用外部编辑器打开"));
+        if (state.file_editable) {
+            small_hint(tr("Editable text · Ctrl+S saves · Ctrl+Z undo / Ctrl+Y or Ctrl+Shift+Z redo · highlight preview is read-only",
+                          "可编辑文本文件 · Ctrl+S 保存 · Ctrl+Z 撤销 / Ctrl+Y 或 Ctrl+Shift+Z 重做 · 高亮预览为当前缓冲区的只读视图（含未保存内容）"));
+        } else if (text_preview) {
+            small_hint(tr("Read-only (>96KB) · highlighted preview with line numbers; Lua / JSON / INI, plain fallback · edit in the external editor",
+                          "只读预览（超过 96KB）· 默认显示带行号的高亮预览；Lua / JSON / INI，其他格式回退纯文本 · 修改请用外部编辑器"));
+        } else {
+            small_hint(tr("Read-only preview (binary or unreadable file); open with the external editor to change it",
+                          "只读预览（二进制或不可读文件）；如需修改请用外部编辑器打开"));
+        }
     }
     const ImVec2 avail = ImGui::GetContentRegionAvail();
     const float body_h = std::max(80.0f, avail.y - 2.0f);
-    if (state.file_editable) {
+    const bool text_preview = file_preview_is_text(state);
+    if (state.file_editable && !state.file_highlight_view) {
         ImFont* edit_font = state.file_edit.empty() || text_is_ascii(state.file_edit) ? ui::mono_font() : ui::body_font();
         ui::push_font(edit_font);
-        if (ImGui::InputTextMultiline("##file-edit", &state.file_edit, ImVec2(-1.0f, body_h), 0)) state.file_modified = true;
+        // The snapshot UndoStack owns undo/redo: ImGui's built-in InputText undo
+        // is disabled so Ctrl+Z / Ctrl+Y never act twice (see draw_ui()).
+        const bool changed = ImGui::InputTextMultiline("##file-edit", &state.file_edit, ImVec2(-1.0f, body_h), ImGuiInputTextFlags_NoUndoRedo);
+        state.file_edit_active = ImGui::IsItemActive();
+        state.file_edit_id = ImGui::GetItemID();
         ui::pop_font(edit_font);
+        if (changed) file_commit_edit(state);
+    } else if (state.file_editable || text_preview) {
+        state.file_edit_active = false;
+        draw_highlighted_preview("file-highlight", state.file_editable ? state.file_edit : state.file_preview, state.selected_file, body_h);
     } else {
+        state.file_edit_active = false;
         ascii_code_box("file-preview-box", state.file_preview, body_h);
     }
     ImGui::EndChild();
@@ -6684,18 +7785,28 @@ void draw_manifest_tab(AppState& state) {
     const float row_y = ImGui::GetCursorScreenPos().y;
     const float row_w = ImGui::GetContentRegionAvail().x;
     const float row_h = ImGui::GetFrameHeight();
+    const char* undo_label = tr("Undo", "撤销");
+    const char* redo_label = tr("Redo", "重做");
     const char* save_label = tr("Save mod.ini", "保存 mod.ini");
     const char* reload_label = tr("Reload file", "重新读取");
     const char* open_label = tr("Open folder", "打开目录");
+    const char* toggle_label = state.manifest_highlight_view ? tr("Back to editor", "返回编辑") : tr("Highlight preview", "高亮预览");
+    const char* modified_label = tr("modified", "已修改");
+    const bool dirty = state.manifest_history.dirty();
+    const float undo_w = ui::button_width(undo_label);
+    const float redo_w = ui::button_width(redo_label);
+    const float toggle_w = ui::button_width(toggle_label);
     const float save_w = ui::button_width(save_label);
     const float reload_w = ui::button_width(reload_label);
     const float open_w = ui::button_width(open_label);
-    const float buttons_w = save_w + 8.0f + reload_w + 8.0f + open_w;
+    const float buttons_w = undo_w + 8.0f + redo_w + 8.0f + toggle_w + 8.0f + save_w + 8.0f + reload_w + 8.0f + open_w + 12.0f;
+    const ImVec2 modified_size = ui::pill_size(modified_label);
+    const float mod_w = dirty ? (modified_size.x + 8.0f) : 0.0f;
     // Left: elided path caption (tooltip shows the full path).
     {
         ImFont* mf = ui::mono_font();
         const float fs = ui::font_size(mf);
-        const float max_w = std::max(80.0f, row_w - buttons_w - 18.0f);
+        const float max_w = std::max(80.0f, row_w - buttons_w - mod_w - 18.0f);
         const std::string shown = ui::elide_head(mod_ini, max_w, mf);
         ImDrawList* dl = ImGui::GetWindowDrawList();
         dl->AddText(mf, fs, ImVec2(row_x, row_y + (row_h - fs) * 0.5f), ImGui::GetColorU32(ui::g_pal.muted), shown.c_str());
@@ -6703,22 +7814,80 @@ void draw_manifest_tab(AppState& state) {
         ImGui::InvisibleButton("##manifest-path", ImVec2(max_w, fs + 4.0f));
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", mod_ini.c_str());
     }
+    if (dirty) {
+        ImGui::SetCursorScreenPos(ImVec2(row_x + row_w - buttons_w - mod_w, row_y + (row_h - modified_size.y) * 0.5f));
+        ui::pill(modified_label, ui::g_pal.warn, true,
+                 tr("Unsaved mod.ini edits; press Save mod.ini (or Ctrl+S) to write them", "mod.ini 有未保存修改；点击「保存 mod.ini」（或 Ctrl+S）写回"));
+    }
     float bx = row_x + row_w - buttons_w;
+    const bool can_undo = state.manifest_history.can_undo();
+    ImGui::SetCursorScreenPos(ImVec2(bx, row_y));
+    ImGui::BeginDisabled(!can_undo);
+    if (ui::secondary_button(undo_label, ImVec2(undo_w, row_h))) {
+        if (manifest_undo_state(state)) {
+            reload_active_manifest_input(state);
+            state.status = "undo mod.ini";
+        }
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("%s", can_undo ? tr("Undo the last mod.ini edit (Ctrl+Z; up to 100 snapshots)", "撤销上一步 mod.ini 修改（Ctrl+Z；最多保留 100 个快照）")
+                                         : tr("Nothing to undo (Ctrl+Z)", "没有可撤销的修改（Ctrl+Z）"));
+    }
+    bx += undo_w + 8.0f;
+    const bool can_redo = state.manifest_history.can_redo();
+    ImGui::SetCursorScreenPos(ImVec2(bx, row_y));
+    ImGui::BeginDisabled(!can_redo);
+    if (ui::secondary_button(redo_label, ImVec2(redo_w, row_h))) {
+        if (manifest_redo_state(state)) {
+            reload_active_manifest_input(state);
+            state.status = "redo mod.ini";
+        }
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("%s", can_redo ? tr("Redo the last undone mod.ini edit (Ctrl+Y or Ctrl+Shift+Z)", "重做被撤销的 mod.ini 修改（Ctrl+Y 或 Ctrl+Shift+Z）")
+                                         : tr("Nothing to redo (Ctrl+Y / Ctrl+Shift+Z)", "没有可重做的修改（Ctrl+Y / Ctrl+Shift+Z）"));
+    }
+    bx += redo_w + 8.0f;
+    ImGui::SetCursorScreenPos(ImVec2(bx, row_y));
+    if (ui::secondary_button(toggle_label, ImVec2(toggle_w, row_h))) state.manifest_highlight_view = !state.manifest_highlight_view;
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", state.manifest_highlight_view
+                                  ? tr("Return to the plain text editor (buffer and undo history are kept)", "返回纯文本编辑器（缓冲区与撤销历史保留）")
+                                  : tr("Show a read-only INI-highlighted preview of mod.ini with line numbers (does not save or change the buffer)",
+                                       "显示 mod.ini 的只读 INI 高亮预览（含行号；不保存、不改动缓冲区）"));
+    }
+    bx += toggle_w + 8.0f;
     ImGui::SetCursorScreenPos(ImVec2(bx, row_y));
     if (ui::primary_button(save_label, ImVec2(save_w, row_h))) save_manifest(state);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Write mod.ini (Ctrl+S)", "写回 mod.ini（Ctrl+S）"));
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Write mod.ini (Ctrl+S); keeps the undo/redo history", "写回 mod.ini（Ctrl+S）；保留撤销/重做历史"));
     bx += save_w + 8.0f;
     ImGui::SetCursorScreenPos(ImVec2(bx, row_y));
     if (ui::secondary_button(reload_label, ImVec2(reload_w, row_h))) load_manifest(state);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Reload mod.ini from disk (discard unsaved edits)", "从磁盘重新读取 mod.ini（丢弃未保存修改）"));
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Reload mod.ini from disk (discard unsaved edits and reset undo/redo history)", "从磁盘重新读取 mod.ini（丢弃未保存修改并重置撤销/重做历史）"));
     bx += reload_w + 8.0f;
     ImGui::SetCursorScreenPos(ImVec2(bx, row_y));
     if (ui::secondary_button(open_label, ImVec2(open_w, row_h))) open_path(state, fs::u8path(mod_dir), "mod folder");
     ImGui::SetCursorScreenPos(ImVec2(row_x, row_y + row_h + style.ItemSpacing.y));
-    small_hint(tr("Edit mod.ini · Ctrl+S save · F5 reload · Ctrl+Enter check · Ctrl+Shift+Enter inspect · Ctrl+Shift+A audit",
-                  "编辑 mod.ini · Ctrl+S 保存 · F5 重载 · Ctrl+Enter 检查 · Ctrl+Shift+Enter 体检 · Ctrl+Shift+A 审计"));
+    small_hint(tr("Edit mod.ini · Ctrl+S save · Ctrl+Z undo / Ctrl+Y or Ctrl+Shift+Z redo · F5 reload · Ctrl+Enter check · Ctrl+Shift+Enter inspect · Ctrl+Shift+A audit",
+                  "编辑 mod.ini · Ctrl+S 保存 · Ctrl+Z 撤销 / Ctrl+Y 或 Ctrl+Shift+Z 重做 · F5 重载 · Ctrl+Enter 检查 · Ctrl+Shift+Enter 体检 · Ctrl+Shift+A 审计"));
     const ImVec2 avail = ImGui::GetContentRegionAvail();
-    ImGui::InputTextMultiline("##manifest", &state.manifest_text, ImVec2(-1.0f, std::max(120.0f, avail.y - 4.0f)));
+    const float body_h = std::max(120.0f, avail.y - 4.0f);
+    if (state.manifest_highlight_view) {
+        state.manifest_active = false;
+        draw_highlighted_preview("manifest-highlight", state.manifest_text, "mod.ini", body_h);
+    } else {
+        ImFont* edit_font = state.manifest_text.empty() || text_is_ascii(state.manifest_text) ? ui::mono_font() : ui::body_font();
+        ui::push_font(edit_font);
+        // Same snapshot undo/redo contract as the Files editor (built-in ImGui
+        // undo disabled; edits are committed below after the widget writes back).
+        const bool changed = ImGui::InputTextMultiline("##manifest", &state.manifest_text, ImVec2(-1.0f, body_h), ImGuiInputTextFlags_NoUndoRedo);
+        state.manifest_active = ImGui::IsItemActive();
+        state.manifest_id = ImGui::GetItemID();
+        ui::pop_font(edit_font);
+        if (changed) manifest_commit_edit(state);
+    }
 }
 
 void draw_check_tab(AppState& state) {
@@ -10193,6 +11362,14 @@ void draw_ui(AppState& state) {
         state.pending_tab = -1;
     }
     if (state.active_tab < 0 || state.active_tab >= kTabCount) state.active_tab = TabManifest;
+    // Focus flags for the source/manifest editors only stay valid while their
+    // tab is open; clearing them avoids a stale "text input active" gate after
+    // switching tabs (they are refreshed every frame by the tab bodies).
+    if (state.active_tab != TabFiles) {
+        state.files_path_active = false;
+        state.file_edit_active = false;
+    }
+    if (state.active_tab != TabManifest) state.manifest_active = false;
 
     if (state.path_edit == 0) {
         if (ImGui::IsKeyPressed(ImGuiKey_F5, false)) {
@@ -10206,6 +11383,33 @@ void draw_ui(AppState& state) {
         if (io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_T, false)) {
             state.light_theme = !state.light_theme;
             state.theme_pending = true;
+        }
+        // Source / manifest editor undo/redo. InputTextMultiline is created with
+        // ImGuiInputTextFlags_NoUndoRedo (see draw_files_tab/draw_manifest_tab),
+        // so ImGui's own undo never runs and each chord is handled exactly once
+        // here, before the widget draws. When the editor is focused its live
+        // in-widget text state is reloaded from the restored snapshot (otherwise
+        // the active InputText would overwrite the buffer again). Ctrl+Z in the
+        // external-editor path field is NOT intercepted: Files keeps ImGui's own
+        // single-line undo there. Ctrl+S above is unaffected and still saves.
+        if (io.KeyCtrl && !io.KeyAlt) {
+            const bool undo_pressed = !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Z, true);
+            const bool redo_pressed = ImGui::IsKeyPressed(ImGuiKey_Y, true) || (io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Z, true));
+            if (undo_pressed || redo_pressed) {
+                if (state.active_tab == TabFiles && state.selected >= 0 && state.file_editable && !state.files_path_active) {
+                    const bool changed = undo_pressed ? file_undo_state(state) : file_redo_state(state);
+                    if (changed) {
+                        reload_active_file_input(state);
+                        state.status = std::string(undo_pressed ? "undo " : "redo ") + state.selected_file;
+                    }
+                } else if (state.active_tab == TabManifest && state.selected >= 0) {
+                    const bool changed = undo_pressed ? manifest_undo_state(state) : manifest_redo_state(state);
+                    if (changed) {
+                        reload_active_manifest_input(state);
+                        state.status = undo_pressed ? "undo mod.ini" : "redo mod.ini";
+                    }
+                }
+            }
         }
         if (io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Enter, false) && state.selected >= 0) run_check(state);
         if (io.KeyCtrl && io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Enter, false) && state.selected >= 0) run_inspect(state);
@@ -10261,9 +11465,12 @@ void print_usage() {
         "  --cjk-font PATH      TTF/OTF font for CJK glyphs (default: auto-detect Noto CJK / MS YaHei)\n"
         "  --no-cjk-font        keep the default ASCII font (English UI labels)\n"
         "  --select MOD|N       start with the given mod (directory name or 0-based index)\n"
+        "  --file PATH          preselect a file in the Files tab (relative to the selected mod; implies --tab files unless --tab is given)\n"
+        "  --file-preview       start with the highlighted read-only preview (Files selected file / Manifest mod.ini)\n"
+        "  --editor-demo        simulate an unsaved demo edit + undo/redo history on the Files/Manifest editor (never writes; for screenshots/QA)\n"
         "  --tab NAME|N         start on a detail tab; N is the visual position 0..14 (0 manifest, 1 check, 2 load-plan, 3 audit, 4 inspect, 5 files, 6 locales, 7 builder, 8 pack, 9 catalog, 10 ports, 11 run, 12 diagnostics, 13 release, 14 coexist)\n"
         "                       NAME: manifest check load-plan audit inspect files locales builder pack catalog ports run diagnostics release coexist\n"
-        "  --self-test          headless check of catalog + snippet insertion + checks/audit/diagnostics + release review + pack/install/launch/builder + ports forms (no window; for CI)\n"
+        "  --self-test          headless check of catalog + snippet insertion + checks/audit/diagnostics + release review + pack/install/launch/builder + ports forms + editor undo/redo + syntax tokenizer (no window; for CI)\n"
         "  --self-test-authoring  read-only template and dependency checks; prints `authoring self-test OK: mods=... ready=... templates=... available=... edges=... problems=...`\n"
         "  --load-plan          check all scanned mods (alias: --deps-report)\n"
         "  --check-report       open Check and validate the selected mod\n"
@@ -10278,6 +11485,125 @@ void print_usage() {
         "  --screenshot PATH    save the last rendered frame as BMP (implies --frames 3 unless set)\n"
         "  --help               show this help\n");
 }
+
+#ifdef RM_WB_QA
+// QA-only SDL input injection for the editor key-chord regression. Compiled
+// only when the build defines RM_WB_QA (e.g. -DCMAKE_CXX_FLAGS=-DRM_WB_QA) and
+// inert unless RM_WB_QA=editor is set in the environment; absent from normal
+// builds. Pushes a scripted click/type/undo/redo/save sequence into the SDL
+// event queue so the real SDL3 backend -> ImGui -> InputTextMultiline path can
+// be exercised in the offscreen run (frames are counted from 0).
+namespace qa {
+
+void push_key(SDL_Window* window, SDL_Keycode key, SDL_Scancode scancode, SDL_Keymod mod, bool down) {
+    SDL_Event e;
+    SDL_zero(e);
+    e.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+    e.key.windowID = SDL_GetWindowID(window);
+    e.key.key = key;
+    e.key.scancode = scancode;
+    e.key.mod = mod;
+    e.key.down = down;
+    e.key.repeat = false;
+    SDL_PushEvent(&e);
+}
+
+void push_text(SDL_Window* window, const char* text) {
+    SDL_Event e;
+    SDL_zero(e);
+    e.type = SDL_EVENT_TEXT_INPUT;
+    e.text.windowID = SDL_GetWindowID(window);
+    // SDL3 stores a pointer here; the script only passes string literals and the
+    // event is polled in the same loop iteration, so the lifetime is sufficient.
+    e.text.text = text;
+    SDL_PushEvent(&e);
+}
+
+void push_move(SDL_Window* window, float x, float y) {
+    SDL_Event e;
+    SDL_zero(e);
+    e.type = SDL_EVENT_MOUSE_MOTION;
+    e.motion.windowID = SDL_GetWindowID(window);
+    e.motion.which = 0;
+    e.motion.x = x;
+    e.motion.y = y;
+    SDL_PushEvent(&e);
+}
+
+void push_button(SDL_Window* window, float x, float y, bool down) {
+    SDL_Event e;
+    SDL_zero(e);
+    e.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+    e.button.windowID = SDL_GetWindowID(window);
+    e.button.which = 0;
+    e.button.button = SDL_BUTTON_LEFT;
+    e.button.down = down;
+    e.button.clicks = 1;
+    e.button.x = x;
+    e.button.y = y;
+    SDL_PushEvent(&e);
+}
+
+// Press or release Ctrl/Shift (as requested) around a main key so io.KeyCtrl /
+// io.KeyShift follow the same transitions as a real keyboard.
+void push_chord(SDL_Window* window, SDL_Keycode key, SDL_Scancode scancode, bool ctrl, bool shift, bool down) {
+    const SDL_Keymod mod = static_cast<SDL_Keymod>((ctrl ? SDL_KMOD_CTRL : 0) | (shift ? SDL_KMOD_SHIFT : 0));
+    const SDL_Keymod ctrl_only = ctrl ? SDL_KMOD_CTRL : SDL_KMOD_NONE;
+    if (down) {
+        if (ctrl) push_key(window, SDLK_LCTRL, SDL_SCANCODE_LCTRL, static_cast<SDL_Keymod>(ctrl_only | (shift ? SDL_KMOD_SHIFT : 0)), true);
+        if (shift) push_key(window, SDLK_LSHIFT, SDL_SCANCODE_LSHIFT, mod, true);
+        push_key(window, key, scancode, mod, true);
+    } else {
+        push_key(window, key, scancode, mod, false);
+        if (shift) push_key(window, SDLK_LSHIFT, SDL_SCANCODE_LSHIFT, ctrl_only, false);
+        if (ctrl) push_key(window, SDLK_LCTRL, SDL_SCANCODE_LCTRL, SDL_KMOD_NONE, false);
+    }
+}
+
+// RM_WB_QA=editor: expected run (Chinese dark, 1360x860, --file main.lua
+// --editor-demo on a scratch copy of hello-f1):
+//   click editor -> Ctrl+End -> type Q -> Ctrl+Z (Q undone) -> type R ->
+//   Ctrl+S (disk = original + demo comment + "R") -> Ctrl+Z (dirty) ->
+//   Ctrl+Y (clean) -> Ctrl+Z -> Ctrl+Shift+Z (clean) -> Ctrl+Z (dirty) ->
+//   toolbar Undo (loaded baseline) -> toolbar Redo (demo state).
+// The last frame shows the dirty demo state while disk keeps the Ctrl+S result.
+void inject_editor_script(SDL_Window* window, int frame) {
+    const char* script = std::getenv("RM_WB_QA");
+    if (!script || std::strcmp(script, "editor") != 0) return;
+    switch (frame) {
+        case 3: push_move(window, 900.0f, 420.0f); break;
+        case 4: push_button(window, 900.0f, 420.0f, true); break;
+        case 5: push_button(window, 900.0f, 420.0f, false); break;
+        case 7: push_chord(window, SDLK_END, SDL_SCANCODE_END, true, false, true); break;    // Ctrl+End -> cursor to end
+        case 8: push_chord(window, SDLK_END, SDL_SCANCODE_END, true, false, false); break;
+        case 10: push_text(window, "Q"); break;                                               // type Q (commit)
+        case 12: push_chord(window, SDLK_Z, SDL_SCANCODE_Z, true, false, true); break;        // Ctrl+Z -> undo Q
+        case 13: push_chord(window, SDLK_Z, SDL_SCANCODE_Z, true, false, false); break;
+        case 15: push_text(window, "R"); break;                                               // type R (after undo)
+        case 17: push_chord(window, SDLK_S, SDL_SCANCODE_S, true, false, true); break;        // Ctrl+S -> save buffer
+        case 18: push_chord(window, SDLK_S, SDL_SCANCODE_S, true, false, false); break;
+        case 20: push_chord(window, SDLK_Z, SDL_SCANCODE_Z, true, false, true); break;        // Ctrl+Z -> dirty
+        case 21: push_chord(window, SDLK_Z, SDL_SCANCODE_Z, true, false, false); break;
+        case 23: push_chord(window, SDLK_Y, SDL_SCANCODE_Y, true, false, true); break;        // Ctrl+Y -> clean
+        case 24: push_chord(window, SDLK_Y, SDL_SCANCODE_Y, true, false, false); break;
+        case 26: push_chord(window, SDLK_Z, SDL_SCANCODE_Z, true, false, true); break;        // Ctrl+Z -> dirty
+        case 27: push_chord(window, SDLK_Z, SDL_SCANCODE_Z, true, false, false); break;
+        case 29: push_chord(window, SDLK_Z, SDL_SCANCODE_Z, true, true, true); break;         // Ctrl+Shift+Z -> clean
+        case 30: push_chord(window, SDLK_Z, SDL_SCANCODE_Z, true, true, false); break;
+        case 32: push_chord(window, SDLK_Z, SDL_SCANCODE_Z, true, false, true); break;        // Ctrl+Z -> dirty
+        case 33: push_chord(window, SDLK_Z, SDL_SCANCODE_Z, true, false, false); break;
+        case 36: push_move(window, 1016.0f, 228.0f); break;                                   // toolbar Undo
+        case 37: push_button(window, 1016.0f, 228.0f, true); break;
+        case 38: push_button(window, 1016.0f, 228.0f, false); break;
+        case 40: push_move(window, 1074.0f, 228.0f); break;                                   // toolbar Redo
+        case 41: push_button(window, 1074.0f, 228.0f, true); break;
+        case 42: push_button(window, 1074.0f, 228.0f, false); break;
+        default: break;
+    }
+}
+
+}  // namespace qa
+#endif
 
 }  // namespace
 
@@ -10316,6 +11642,10 @@ int main(int argc, char** argv) {
     int frames = 0;
     std::string screenshot_path;
     std::string initial_select;
+    std::string initial_file;
+    bool file_preview_flag = false;
+    bool editor_demo_flag = false;
+    bool explicit_tab = false;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         auto next = [&](std::string& target) {
@@ -10397,6 +11727,12 @@ int main(int argc, char** argv) {
             }
         } else if (arg == "--select") {
             if (!next(initial_select)) return 2;
+        } else if (arg == "--file") {
+            if (!next(initial_file)) return 2;
+        } else if (arg == "--file-preview") {
+            file_preview_flag = true;
+        } else if (arg == "--editor-demo") {
+            editor_demo_flag = true;
         } else if (arg == "--tab") {
             std::string value;
             if (!next(value)) return 2;
@@ -10430,6 +11766,7 @@ int main(int argc, char** argv) {
             }
             state.active_tab = index;
             state.pending_tab = index;
+            explicit_tab = true;
         } else if (arg == "--frames") {
             std::string value;
             if (!next(value)) return 2;
@@ -10440,6 +11777,14 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "rmworkbench: unknown argument '%s' (try --help)\n", arg.c_str());
             return 2;
         }
+    }
+
+    // --file selects a file in the Files tab; without an explicit --tab it also
+    // opens the Files tab. --file-preview / --editor-demo act on the active
+    // editor context (Manifest tab -> mod.ini, otherwise the Files buffer).
+    if (!initial_file.empty() && !explicit_tab) {
+        state.active_tab = TabFiles;
+        state.pending_tab = TabFiles;
     }
 
     if (test_install) return rmwb::test_install();
@@ -10536,6 +11881,41 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "rmworkbench: --select '%s' did not match a mod\n", initial_select.c_str());
         }
     }
+    // --file: preselect a scanned file in the selected mod (relative path).
+    if (!initial_file.empty()) {
+        if (state.selected < 0) {
+            std::fprintf(stderr, "rmworkbench: --file '%s' ignored: no mod selected\n", initial_file.c_str());
+        } else {
+            std::string wanted = initial_file;
+            std::replace(wanted.begin(), wanted.end(), '\\', '/');
+            if (wanted.rfind("./", 0) == 0) wanted.erase(0, 2);
+            bool found = false;
+            for (const std::string& file : state.mod_files) {
+                if (file == wanted) {
+                    found = true;
+                    break;
+                }
+            }
+            if (found) {
+                state.selected_file = wanted;
+                load_file_preview(state);
+            } else {
+                std::fprintf(stderr, "rmworkbench: --file '%s' did not match a file in mod '%s'\n", initial_file.c_str(),
+                             fs::u8path(state.mods[state.selected]).filename().u8string().c_str());
+            }
+        }
+    }
+    // --editor-demo / --file-preview: screenshot/QA state on the active editor
+    // context (Manifest tab -> mod.ini; otherwise the Files buffer). UI state
+    // only: nothing is written and no save is triggered.
+    if (editor_demo_flag) {
+        if (state.active_tab == TabManifest) editor_demo_manifest(state);
+        else editor_demo_file(state);
+    }
+    if (file_preview_flag) {
+        if (state.active_tab == TabManifest) state.manifest_highlight_view = true;
+        else if (state.file_editable || file_preview_is_text(state)) state.file_highlight_view = true;
+    }
     if (!state.bridge.relink.empty()) {
         std::error_code ec;
         if (fs::is_directory(fs::u8path(state.bridge.relink), ec)) ensure_catalog(state);
@@ -10555,6 +11935,9 @@ int main(int argc, char** argv) {
     bool done = false;
     int frame = 0;
     while (!done) {
+#ifdef RM_WB_QA
+        qa::inject_editor_script(window, frame);
+#endif
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             ImGui_ImplSDL3_ProcessEvent(&event);
