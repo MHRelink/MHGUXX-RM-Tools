@@ -133,7 +133,7 @@ English suggestion:
 
 ### 证据索引 / 相关文档
 
-- 新增 [`docs/evidence/2026-12-30-content-builders.md`](evidence/2026-12-30-content-builders.md)（支持/不支持矩阵、真实 `rmod_check`/Lua 输出、限制、推荐 README/ROADMAP 文字）。原 `docs/evidence/2026-12-30-m4-batch-style-coexist-prs.md` 的静态 style 结论仍有效（本轮未改静态 style 行为）。
+- 新增 [`docs/evidence/2026-12-30-content-builders.md`](2026-12-30-content-builders.md)（支持/不支持矩阵、真实 `rmod_check`/Lua 输出、限制、推荐 README/ROADMAP 文字）。原 `docs/evidence/2026-12-30-m4-batch-style-coexist-prs.md` 的静态 style 结论仍有效（本轮未改静态 style 行为）。
 
 ## 合并后跨平台 CI（提交 `339f585`，临时镜像 `MEKCCK/rm-tools-ci`，已删）
 
