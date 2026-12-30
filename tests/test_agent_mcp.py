@@ -510,6 +510,10 @@ class AgentTestCase(unittest.TestCase):
         self.good_mod = write_mod(self.mods, "demo-mod")
 
     def tearDown(self) -> None:
+        # Close MCP server sessions (registered via addCleanup) *before* removing
+        # the temp tree: on Windows a still-running server/subprocess holding a
+        # cwd/file inside the temp dir makes cleanup fail with WinError 32/5.
+        self.doCleanups()
         self._tmp.cleanup()
 
     # ---- convenience wrappers
@@ -2313,6 +2317,8 @@ class RealRelinkAgentTest(unittest.TestCase):
         self.tiers_user = self.examples / "user"
 
     def tearDown(self) -> None:
+        # See AgentTestCase.tearDown: run addCleanup handlers first (Windows).
+        self.doCleanups()
         self._tmp.cleanup()
 
     def call(self, tool: str, arguments: dict[str, Any] | None = None, *, allow_write: bool = False, roots: list[Path] | None = None) -> tuple[int, dict[str, Any]]:
