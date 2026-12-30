@@ -343,6 +343,14 @@ def cmd_ci_init(args: argparse.Namespace) -> int:
     return ci_mod.run(args)
 
 
+def cmd_ci_keys(args: argparse.Namespace) -> int:
+    return ci_mod.run_keys(args)
+
+
+def cmd_ci_secrets(args: argparse.Namespace) -> int:
+    return ci_mod.run_secrets(args)
+
+
 def cmd_api(args: argparse.Namespace) -> int:
     import json
 
@@ -1339,11 +1347,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     ci_p = sub.add_parser(
         "ci",
-        help="M4: author CI for a mod repository (GitHub Actions workflow)",
+        help="M4: author CI for a mod repository (GitHub Actions workflow) and manage its signing keys/secrets",
         description=(
             "Generate a GitHub Actions workflow (check/audit/pack/verify on Linux + Windows) for an author mod repository. "
             "The default workflow is secret-free (signing is a commented recipe); --sign generates an executable "
-            "Ed25519 signing/verification workflow using repository secrets RM_SIGNING_KEY_B64 + RM_PUBLIC_KEY_B64."
+            "Ed25519 signing/verification workflow using repository secrets RM_SIGNING_KEY_B64 + RM_PUBLIC_KEY_B64. "
+            "`ci keys` generates a matching Ed25519 key pair + base64 secret files; `ci secrets` sets, revokes or "
+            "inspects both repository secrets through the GitHub CLI (gh)."
         ),
     )
     csub = ci_p.add_subparsers(dest="ci_command", required=True, metavar="ACTION")
@@ -1380,6 +1390,77 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true", help="print the workflow YAML without writing anything")
     p.add_argument("--json", action="store_true", help="machine-readable report")
     p.set_defaults(func=cmd_ci_init)
+
+    p = csub.add_parser(
+        "keys",
+        help="generate an Ed25519 signing key pair + single-line base64 secret files for CI",
+        description=(
+            "Generate an Ed25519 key pair in DIR in the same PEM format as `rmtool pack keygen`: "
+            "ed25519.key (private, 0600), ed25519.pub (public), plus single-line base64 files "
+            "ed25519.key.b64 / ed25519.pub.b64 holding the values for GitHub repository secrets "
+            "RM_SIGNING_KEY_B64 / RM_PUBLIC_KEY_B64. Prints the SHA-256 fingerprint of the public PEM and "
+            "next steps; private key material (PEM or base64) is never printed and --json excludes it. "
+            "Existing files are refused unless --force. Exit 0 ok, 2 fatal (arguments, existing files, "
+            "missing cryptography, write error)."
+        ),
+    )
+    p.add_argument("--out", metavar="DIR", required=True, help="directory to write ed25519.key, ed25519.pub and the .b64 secret files")
+    p.add_argument("--force", action="store_true", help="overwrite existing key/secret files in --out (rotate: use a new DIR when possible)")
+    p.add_argument("--json", action="store_true", help="machine-readable report (never includes private key material)")
+    p.set_defaults(func=cmd_ci_keys)
+
+    p = csub.add_parser(
+        "secrets",
+        help="set, revoke or inspect the CI signing secrets (RM_SIGNING_KEY_B64 / RM_PUBLIC_KEY_B64) via gh",
+        description=(
+            "Manage the two GitHub Actions repository secrets RM_SIGNING_KEY_B64 + RM_PUBLIC_KEY_B64 used by the "
+            "`ci init --sign` workflow, through the GitHub CLI (gh): set both from a key pair directory (base64 PEM "
+            "piped via stdin; never on the command line, never printed), revoke both (--revoke; existing signatures "
+            "remain valid, retire the old trust anchor) or inspect which are configured (--status; names only, "
+            "never values). The action defaults to "
+            "set and may also be given positionally (`ci secrets set|status|revoke`). --dry-run validates local "
+            "inputs and prints planned gh commands without calling gh. The key pair is validated (Ed25519 + "
+            "matching public key) before any secret is set. gh output is scrubbed of secret material. Exit codes: "
+            "0 ok, 1 gh operation/verification failure (including partial set/revoke), 2 fatal (bad arguments, "
+            "invalid/mismatched keys, missing gh)."
+        ),
+    )
+    p.add_argument(
+        "action",
+        nargs="?",
+        choices=("set", "status", "revoke"),
+        default=None,
+        help="action to perform (default: set; same as --status / --revoke)",
+    )
+    p.add_argument("--repo", metavar="OWNER/REPO", required=True, help="GitHub repository whose Actions secrets to manage")
+    p.add_argument(
+        "--key-dir",
+        metavar="DIR",
+        default=None,
+        help="directory containing ed25519.key + ed25519.pub (required for set; e.g. from `rmtool ci keys --out DIR`)",
+    )
+    p.add_argument(
+        "--revoke",
+        action="store_true",
+        help="delete both signing secrets via gh (existing signatures stay valid; retire the old trust anchor)",
+    )
+    p.add_argument(
+        "--status",
+        action="store_true",
+        help="list which of the two signing secrets are configured (gh secret list; names only, never values)",
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="validate local inputs and print the planned gh commands without calling gh (not valid with --status)",
+    )
+    p.add_argument(
+        "--no-verify",
+        action="store_true",
+        help="after set, skip the gh secret list verification of the two secret names",
+    )
+    p.add_argument("--json", action="store_true", help="machine-readable report (never includes secret values)")
+    p.set_defaults(func=cmd_ci_secrets)
 
     p = sub.add_parser("api", help="search RM API docs / SDK / examples (read-only)")
     _add_common_relink(p)
