@@ -27,7 +27,7 @@
 
 - **Workbench 发布索引/签名（第十五批）**：发布页归档模式新增 `--with-index` 索引 + `--key`/`--pub` Ed25519 签名（生成 `index.json`/`index.json.sig` 并纳入归档；`--pub` 无 `--key` 前置拒绝，`--key` 无 `--pub` 未验签警告；结果卡/日志/Copy summary 显示 signed/ed25519/verified 与 bundle 条目；`--verify-archive` 对签名仅格式检查、不认证签名）；`--self-test` 追加 `archive_sign=ok`；新增 `--archive-with-index`/`--archive-key`/`--archive-pub`；4 张截图；证据 `docs/evidence/2026-12-31-workbench-release-sign.md`。
 - **索引签名独立校验（2026-12-31）**：新增只读 `rmtool index-verify INDEX [--sig FILE] [--pub PUBLIC.pem] [--json]`（精确字节 Ed25519 验签 + 索引结构校验；无需 Relink/不写文件；exit 0/1/2；warning 明确不验证归档/内容）；`test_index_verify.py` 16 tests；全量 **743 tests**；证据 `docs/evidence/2026-12-31-index-verify-cli.md`。
-- **上游同步（Relink PR #82，2026-12-31）**：`xianjue-fx` 原生怪物贴身特效示例合并（`34caff4e`）；`catalog` 计数不变，递归示例 21（20 顶层 + 构建模板），`--self-test` `mods=21`、`--self-test-authoring` `mods=21 ready=19 ... problems=2`；`test_coexist` 真实检出嵌套目录断言修复（`88a8a0c`）；证据 `docs/evidence/2026-12-31-relink-pr82-sync.md`。
+- **上游同步（Relink PR #82/#83/#84，2026-12-31）**：`xianjue-fx` 原生怪物贴身特效示例（`34caff4e`）、`monster_attack`/`precise_roll` 只读 C11 helper 示例（`59585756`）合并；`catalog` 计数不变，示例 **22 顶层 / 23 递归**，`--self-test` `mods=23`、`--self-test-authoring` `mods=23 ready=19 ... problems=4`；`test_coexist` 真实检出嵌套目录断言修复（`88a8a0c`）；证据 `docs/evidence/2026-12-31-relink-pr82-sync.md`、`docs/evidence/2026-12-31-relink-pr83-84-sync.md`。
 
 ### 上游同步（2026-12-31）
 
