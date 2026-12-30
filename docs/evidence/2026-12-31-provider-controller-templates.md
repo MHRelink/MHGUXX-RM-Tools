@@ -308,3 +308,9 @@ OK
 - **别名固定 `rm-example-lib`**：未加 `--alias` 参数；改名需手工同步 mod.ini 与 consumer；provider/consumer 的 `MOD_ID` 不得等于该别名。
 - **本地模板只支持 Lua**：`--kind native|wasm` 配本地模板 exit 2；`new` 仍需 Relink 检出（`rmod_check` 委托上游），不是无 SDK 离线脚手架。
 - **不写 `/tmp`**：测试/命令使用 `TMPDIR`/`RMTOOL_TEST_TMP` = 工作树 `.work/tmp`；`new --json` 的内部 `TemporaryFile` 也受 `TMPDIR` 约束。
+
+## 合并与最终 CI（2026-12-31）
+
+- 合并 `feat/provider-controller`（`47f645b`）→ `0944677`；无冲突。全量测试：默认 **850 tests OK（56 skipped）**；`MHGUXX_RELINK` **850 OK（0 skipped）**；Workbench 动态读取 `templates --json` → `--self-test-authoring` 更新为 `mods=23 ready=21 templates=17 available=17 edges=2 problems=2`（`--self-test` token 不变）。
+- **公开仓库 Actions（`743c51b`，含后续 Builder/异步/编辑器批次）**：`RM tools tests` run **`52854219336`** **6/6 success**（ubuntu/windows × Python 3.10/3.12/3.13；850 tests）；`RM Workbench build` run **`52854219341`** **ubuntu-latest + windows-latest 均 success**。
+- 限制不变：真实游戏内未验证；原生 monster 仍手写；RM 内容模板实现（`effect_presets`/`trait_presets` 自定义 provider）仍手写；别名固定 `rm-example-lib`；仅 Lua 本地模板。

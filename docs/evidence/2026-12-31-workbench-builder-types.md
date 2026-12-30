@@ -292,3 +292,9 @@ OK                   # 含真实 Relink 用例（0 skipped）
 ## 10. 一句话结论
 
 Workbench 单条内容构建器现在覆盖 `rmtool content new` 全部 12 种类型：表单按类型干净显示/隐藏并映射真实 CLI 参数，旧 item/armor/weapon/style 行为与旧自检 token 完全保持；`--builder-demo`/`--builder-demo-run` 支持全类型预填与真实生成；`--self-test` 追加 `builder_more=ok` 并以真实 Relink 跑通新类型 `content new`（`rmod_check 0/0`、town 资源三态、失败不写目录、夹具清理）；6 张 1360×860 中文深色截图与全部验证记录见上。原生怪物、原生配方与 town 资源仍按 CLI 现有边界（手写/`content batch`/仅存在性预检），未新增任何内容语义。
+
+## 合并与最终 CI（2026-12-31）
+
+- 合并 `feat/builder-types`（`fc64525`）到 `main`（含 provider/controller 模板）→ `7de3387`；无冲突；合并后 `--self-test` rc0（token `... agent=ok builder_more=ok`）、`--self-test-authoring` `mods=23 ready=21 templates=17 available=17 edges=2 problems=2`、16-tab rc0；全量 850 tests 通过。
+- 再次合并 `feat/archive-async` 时因 Builder 纯测试复制 `AppState` 与 `AsyncJob` 非拷贝成员冲突：为 `AsyncJob` 加仅复制结果/元数据的拷贝构造/赋值（不复制线程/取消标志），Builder 自测逻辑/断言未改；最终 `--self-test --ports` → `... agent=ok builder_more=ok archive_async=ok prefill=ok large_archive=ok replace=ok multfind=ok`；`--self-test-authoring` 仍 `... templates=17 available=17 ...`。
+- **公开仓库 Actions（`743c51b`）**：`RM tools tests` `52854219336` **6/6 success**（850 tests）；`RM Workbench build` `52854219341` **ubuntu+windows 均 success**（含 Builder 12 类型自检/截图状态）。

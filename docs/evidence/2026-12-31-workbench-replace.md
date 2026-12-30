@@ -142,3 +142,10 @@ QA 断言摘要（`qa_dump_replace` / `qa_dump_search`，stderr；文件在 `.wo
 - `README.md`/`TUTORIAL.md`：在 Workbench 源码编辑/查找章节补一段“替换与正则 + 多文件搜索”的操作步骤与示例（`Ctrl+F` → `替换为` → `替换`/`全部替换`；`正则` + `$1`/`$&`；`工作区搜索` 输入 `rm.log` → 点击结果定位）。
 - `docs/ROADMAP.md`：把“替换/全部替换、正则、多文件搜索面板”标记完成；剩余项列“多文件替换、正则 flags/超时、结果分页/过滤、后台扫描”。
 - `CHANGELOG.md`：`feat(workbench): replace/replace-all + ECMAScript regex + multi-file workspace search (replace=ok multfind=ok)`。
+
+## 合并与最终 CI（2026-12-31）
+
+- 合并 `feat/editor-replace`（`4f31d47`）到 `main`（含 provider/controller 模板、Builder 12 类型、发布异步）→ `27b9e62`；`workbench/src/main.cpp` 冲突：保留 async 自测调用 + 替换/多文件搜索自测调用；token 顺序 `... agent=ok builder_more=ok archive_async=ok prefill=ok large_archive=ok replace=ok multfind=ok`；`--self-test` 帮助行合并两批说明。
+- 合并后重建 `.work/build-main`：`--self-test --ports` rc0（token 含 `replace=ok multfind=ok`）；`--tab 0..15` 冒烟 rc0；全量 Python 默认 **850 tests OK（56 skipped）**、`MHGUXX_RELINK` **850 OK（0 skipped）**。
+- **公开仓库 Actions（`743c51b`）**：`RM tools tests` run **`52854219336`** **6/6 success**（ubuntu/windows × Python 3.10/3.12/3.13；850 tests）；`RM Workbench build` run **`52854219341`** **ubuntu-latest + windows-latest 均 success**（Windows 构建+自检含替换/正则/多文件搜索与 async/builder/agent 全 token）。
+- 限制：正则为 ECMAScript 按字节、无超时；无多文件替换；工作区搜索同步单帧；QA 仅 Linux 离屏；未真实 Windows/macOS 桌面/输入法验证。

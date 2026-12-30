@@ -241,3 +241,10 @@ OK                        # rc 0（0 skipped）
 **顶层 `README.md` / `docs/ROADMAP.md` / `docs/TUTORIAL.md` / `docs/CHANGELOG.md`**：
 
 > - **Workbench 发布异步化（2026-12-31 第十七批）**：归档/只打包/`verify-archive`/`index-verify` 后台 worker + 不确定进度条 + 已用时间 + `取消`（终止子进程树、无部分结果、清理 staging、防重复/并发、reset/退出 join）；`--with-index` 归档与 `verify-archive` 成功后自动预填 `校验索引签名`（手填不覆盖；显式 `从归档结果填入索引校验`）；36 MiB 大归档基准（归档 1.7–3.6 s、verify 0.37–2.1 s、峰值 RSS 约 62–74 MiB；未改 Python）；`--self-test` 追加 `archive_async=ok prefill=ok large_archive=ok`；新启动参数 6 个；6 张 1360×860 截图；证据 `2026-12-31-workbench-archive-async.md`。**剩余/后续**：百分比/阶段进度、发布阶段竞态取消的清理、多任务队列、流式 verify/去重复读哈希的 Python 性能优化、Windows 实机取消验证。
+
+## 合并与最终 CI（2026-12-31）
+
+- 合并 `feat/archive-async`（`b6b3206`）到 `main`（当时含 provider/controller 模板、Builder 12 类型）→ `cb5bf77`；`workbench/src/main.cpp` 冲突：保留 async 块 + Builder 新增块；补回 Builder 自测函数结尾 `return true; }`；`AsyncJob` 增加仅复制结果/元数据的拷贝构造/赋值（不复制线程/原子标志），使 Builder 纯测试的 `AppState` 临时拷贝可编译；`Builder` 纯测试里 `fresh()` 的 `AppState` 语义不变。
+- 合并后重建 `.work/build-main`：`--self-test --ports` rc0 → `... agent=ok builder_more=ok archive_async=ok prefill=ok large_archive=ok replace=ok multfind=ok`（含 36 MiB 异步归档/校验实测打印）；`--self-test-authoring` `mods=23 ready=21 templates=17 available=17 edges=2 problems=2`；16-tab 冒烟 rc0；全量 Python 默认 **850 tests OK（56 skipped）**、`MHGUXX_RELINK` **850 OK（0 skipped）**。
+- **公开仓库 Actions（`743c51b`）**：`RM tools tests` run **`52854219336`** **6/6 success**（ubuntu/windows × Python 3.10/3.12/3.13；850 tests）；`RM Workbench build` run **`52854219341`** **ubuntu-latest + windows-latest 均 success**（Windows 上 async Job Object 取消/大归档自检、Builder 12 类型、替换/正则/多文件搜索、Agent 页全部编译+自检通过）。
+- 未验证：真实 Windows/macOS 桌面点击取消/替换/输入法（CI 仅构建+自检）；真实进度百分比/阶段；`verify` 流式优化未做（基准显示当前可接受）。
