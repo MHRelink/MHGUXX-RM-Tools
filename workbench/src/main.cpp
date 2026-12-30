@@ -7856,14 +7856,19 @@ bool self_test_release_complete(AppState& state, const fs::path& selftest_dir) {
                      "release pack OK: " + rmod + " (" + std::to_string(pack.size) + " bytes, sha256 " + pack.sha256 +
                          ") · signed=false verified=false · no release ZIP (pack only)",
                  "pack-only inline line mismatch");
-        const std::string cmd_prefix = "[release] command: release " + mod + " " + format_command_line({"--out", pack_out.u8string()}) +
-                                       " " + format_command_line({"--siblings", siblings_dir.u8string()});
+        // `mod` is a full workspace path: on Windows it contains backslashes and
+        // the command echo single-quotes it like every other path argument.
+        const std::string cmd_prefix = "[release] command: release " + format_command_line({mod}) + " " +
+                                       format_command_line({"--out", pack_out.u8string()}) + " " +
+                                       format_command_line({"--siblings", siblings_dir.u8string()});
         RC_CHECK(state.log.find("[release] hello-f1: READY (pack-only, rc=0)") != std::string::npos &&
                      state.log.find("[release] archive: " + rmod + " (sha256 " + pack.sha256 + ", " + std::to_string(pack.size) +
                                     " bytes, signed=false, verified=false)") != std::string::npos,
                  "pack-only log lines mismatch");
         const size_t cmd_pos = state.log.rfind("[release] command: ");
         const std::string last_cmd = cmd_pos == std::string::npos ? std::string() : state.log.substr(cmd_pos);
+        if (last_cmd.find(cmd_prefix) == std::string::npos || last_cmd.find(" --json") == std::string::npos)
+            std::fprintf(stderr, "self-test: release_complete: pack cmd debug: expected=[%s] actual=[%s]\n", cmd_prefix.c_str(), last_cmd.c_str());
         RC_CHECK(last_cmd.find(cmd_prefix) != std::string::npos && last_cmd.find(" --json") != std::string::npos &&
                      last_cmd.find("--archive") == std::string::npos && last_cmd.find("--with-index") == std::string::npos &&
                      last_cmd.find("--archive-name") == std::string::npos && last_cmd.find("--key") == std::string::npos &&
@@ -8095,11 +8100,13 @@ bool self_test_release_complete(AppState& state, const fs::path& selftest_dir) {
         const size_t cmd_pos = state.log.rfind("[release] command: ");
         const std::string archive_cmd = cmd_pos == std::string::npos ? std::string() : state.log.substr(cmd_pos);
         const std::string signed_cmd_expected =
-            "release " + mod + " --archive --with-index --archive-name selftest-complete.zip " +
+            "release " + format_command_line({mod}) + " --archive --with-index --archive-name selftest-complete.zip " +
             format_command_line({"--out", signed_out.u8string()}) + " " +
             format_command_line({"--siblings", siblings_dir.u8string()}) + " " +
             format_command_line({"--key", key_path}) + " " + format_command_line({"--pub", pub_path});
         RC_CHECK(archive_cmd.find(" --force") == std::string::npos, "signed archive command unexpectedly passed --force");
+        if (archive_cmd.find(signed_cmd_expected) == std::string::npos || archive_cmd.find(" --json") == std::string::npos)
+            std::fprintf(stderr, "self-test: release_complete: signed cmd debug: expected=[%s] actual=[%s]\n", signed_cmd_expected.c_str(), archive_cmd.c_str());
         RC_CHECK(archive_cmd.find(signed_cmd_expected) != std::string::npos && archive_cmd.find(" --json") != std::string::npos,
                  "signed archive command echo mismatch");
         RC_CHECK(!leaks_key(state.log) && !leaks_key(state.release_archive_log) && !leaks_key(release_summary(state)),
