@@ -571,6 +571,102 @@ def cmd_content_new(args: argparse.Namespace) -> int:
         custom = bool(args.custom)
         if custom and ctype != content_mod.STYLE_TYPE:
             raise content_mod.ContentError("--custom is only valid with --type style")
+        town_key_arg = args.town_key
+        carrier_arg = args.carrier
+        npc_arg = bool(args.npc)
+        assets_dir_arg = args.assets_dir
+        if ctype != content_mod.TOWN_TYPE and (
+            town_key_arg is not None or carrier_arg is not None or npc_arg or assets_dir_arg is not None
+        ):
+            raise content_mod.ContentError(
+                "--town-key/--key, --carrier, --npc and --assets-dir are only valid with --type town"
+            )
+        if ctype == content_mod.TOWN_TYPE:
+            if args.native_id is not None:
+                raise content_mod.ContentError(
+                    "--id is not a native row ID for town: GU assigns a per-session slot from the mod id and local "
+                    "town key; use --town-key/--key for the local key"
+                )
+            if args.content_key is not None:
+                raise content_mod.ContentError(
+                    "--content-key is not used for town: GU towns have no content key; pass the local key with "
+                    "--town-key/--key (full key becomes <mod-id>/<key>)"
+                )
+            if args.description not in (None, ""):
+                raise content_mod.ContentError(
+                    "--description is not supported for --type town (GU's towns manifest has no description field)"
+                )
+            if name_locales or description_locales:
+                raise content_mod.ContentError(
+                    "--name-locale/--description-locale are not supported for --type town (GU town names are plain "
+                    "strings, up to 79 UTF-8 bytes)"
+                )
+            if args.meta or args.content_id is not None:
+                raise content_mod.ContentError(
+                    "--meta/--content-id are not supported for --type town (towns have no catalog metadata/content_id; "
+                    "GU assigns per-session slots from the mod id + local key)"
+                )
+            if args.native:
+                raise content_mod.ContentError(
+                    "--native is not used for --type town: --type town already emits the GU `towns` registration "
+                    "batch directly through rm.register_content"
+                )
+            if args.amulet_file is not None:
+                raise content_mod.ContentError("--amulet-file is only valid with --type amulet")
+            if args.template is not None or args.preset is not None or args.params is not None:
+                raise content_mod.ContentError(
+                    "--template/--preset/--params are only valid with --type effect_preset or --type trait_preset"
+                )
+            if args.effects is not None or args.traits is not None:
+                raise content_mod.ContentError("--effects/--traits are only valid with --type armor or --type weapon")
+            if any(
+                value is not None
+                for value in (
+                    args.controller, args.controller_input, args.moves_file, args.hunter_arts_file,
+                    args.motion_banks, args.sync,
+                )
+            ):
+                raise content_mod.ContentError(
+                    "--controller/--controller-input/--moves-file/--hunter-arts-file/--motion-banks/--sync are only "
+                    "valid with --type style"
+                )
+            if any(
+                value is not None
+                for value in (
+                    args.areas, args.map_names, args.quest_id, args.category, args.star, args.group,
+                    args.unlock, args.required_species, args.required_map, args.player_start_area,
+                )
+            ) or args.prowler:
+                raise content_mod.ContentError(
+                    "--areas/--map-names/--quest-id/--category/--star/--group/--unlock/--required-species/"
+                    "--required-map/--player-start-area/--prowler are not valid with --type town"
+                )
+            if town_key_arg is None:
+                raise content_mod.ContentError(
+                    "--town-key (or --key) is required for --type town (local key 1..31 bytes of [a-z0-9_-])"
+                )
+            if carrier_arg is None:
+                raise content_mod.ContentError(
+                    "--carrier is required for --type town (retail village template 1..4; 1 = Bherna)"
+                )
+            if args.name is None:
+                raise content_mod.ContentError(
+                    "--name is required for --type town (nonblank UTF-8 up to 79 bytes without control characters)"
+                )
+            return content_mod.create_content_mod(
+                repo,
+                args.mod_id,
+                ctype=ctype,
+                name=args.name,
+                dest=args.dest,
+                mod_name=args.mod_name,
+                author=args.author,
+                mod_description=args.mod_description,
+                town_key=town_key_arg,
+                carrier=carrier_arg,
+                npc=npc_arg,
+                assets_dir=assets_dir_arg,
+            )
         base: object = args.base
         if ctype == content_mod.STYLE_TYPE and base is None:
             base = None if custom else content_mod.DEFAULT_STYLE_BASE
@@ -1582,13 +1678,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = csub.add_parser(
         "new",
-        help="create a Lua content mod for item/armor/weapon/style/custom style/quest/map/monster/recipe/amulet/effect_preset/trait_preset and run rmod_check",
+        help="create a Lua content mod for item/armor/weapon/style/custom style/quest/map/monster/recipe/amulet/effect_preset/trait_preset/town and run rmod_check",
     )
     _add_common_relink(p)
     p.add_argument("mod_id", metavar="MOD_ID", help="mod id (directory name / [mod] id)")
     p.add_argument(
         "--type", choices=content_mod.BUILDER_TYPES, required=True,
-        help="content type (item/armor/weapon/style; quest/map/monster/recipe; amulet native bundle; effect_preset/trait_preset RM content presets; style --custom for custom=true)",
+        help="content type (item/armor/weapon/style; quest/map/monster/recipe; amulet native bundle; effect_preset/trait_preset RM content presets; style --custom for custom=true; town custom offline GU town)",
     )
     p.add_argument("--id", dest="native_id", type=int, default=None, metavar="NATIVE_ID",
                    help="native game ID (required for item/armor/weapon: item 2991..65534, armor 1287..65535, weapon data_id 256..65535; "
@@ -1599,7 +1695,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--description", default="", help="item/equipment description (or use --description-locale)")
     p.add_argument("--description-locale", action="append", default=[], metavar="LANG=TEXT",
                    help="localized description entry (repeatable; en/es/zh/ko/ja/fr/de/ru)")
-    p.add_argument("--content-key", metavar="KEY", help="content key (default: <mod-id>:<type>)")
+    p.add_argument("--content-key", metavar="KEY", help="content key (default: <mod-id>:<type>; not used for town — pass --town-key/--key)")
     p.add_argument("--dest", metavar="DIR", help="destination root (default: current directory)")
     p.add_argument("--mod-name", help="mod display name (default: mod id)")
     p.add_argument("--author", default="", help="mod author metadata")
@@ -1684,6 +1780,27 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--required-map", type=int, default=None, metavar="ID", help="native quest required custom map ID 28..99")
     p.add_argument("--player-start-area", type=int, default=None, metavar="N", help="native quest player start area 0..12")
     p.add_argument("--prowler", action="store_true", help="native quest: mark as Prowler quest")
+    p.add_argument(
+        "--town-key", "--key", dest="town_key", metavar="KEY", default=None,
+        help="town only (required): local GU town key 1..31 bytes of [a-z0-9_-]; the host qualifies it as "
+             "<mod-id>/<key>. Alias: --key",
+    )
+    p.add_argument(
+        "--carrier", type=int, default=None, metavar="N",
+        help="town only (required): retail village template carrier 1..4 (1 = Bherna; 5 = Palico Ranch is not accepted)",
+    )
+    p.add_argument(
+        "--npc", action="store_true", default=False,
+        help="town only: set npc=true; also requires npc.arc and redirects only the matching NPC archive (default off)",
+    )
+    p.add_argument(
+        "--assets-dir", dest="assets_dir", metavar="DIR", default=None,
+        help="town only: pre-check that the required private archives exist under DIR (expected at "
+             "romfs/nativeNX/arc/rtown/<mod-id>/<key>/{v.arc,a00.arc[,npc.arc]} inside the mod folder; accepted roots: mod root, "
+             "romfs/, nativeNX/, arc/, rtown/, the rtown/<mod-id>/ folder or the single town folder; presence only; "
+             "no files are created). Missing files exit 2 before anything is written; default only writes README "
+             "instructions.",
+    )
     p.add_argument("--kire-level", type=str, default=None, metavar="N[,N...]", help="optional weapon kire_level per level")
     p.add_argument("--slots", type=str, default=None, metavar="N[,N...]", help="optional weapon slots per level")
     p.add_argument("--affinity", type=str, default=None, metavar="N[,N...]", help="optional weapon affinity per level")
