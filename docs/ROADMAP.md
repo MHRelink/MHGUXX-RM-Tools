@@ -52,7 +52,7 @@
   - **Audit 标签页**（`audit --json`：risk/errors/warnings/hits/files）与 **Pack 标签页**（`pack pack/verify`，默认 `rmtool-out/<id>.rmod`，未签名）；**中文 UI**（自动探测系统 CJK 字体；`--cjk-font`/`--no-cjk-font`；无字体回落英文）。
   - **API Catalog 详情**：选中条目后可 Copy 或 Search docs（`api --json` 显示 `file:line text`）；**Ports 标签页**（`ports list --json` 只读表格）；Relink/Workspace/Ports/Game root **原生目录选择**、exe **原生文件选择**（SDL3）。
   - **Run 标签页**：自动探测/手动指定 Relink exe 与 game root；**Install selected mod → `<game>/runtime_mods/<id>`**（需勾选 Overwrite 才覆盖；不改存档/不写 `enabled.txt`）；**Launch Relink** detached 启动，stdout/stderr 重定向到 `.work/workbench-logs/relink-*.log`；**Refresh log** 读尾部 16KB；Open log/game/mod folder（`SDL_OpenURL`）；`--relink-exe`/`--game-dir` 可覆盖。
-  - **源码（Files）页**：文件列表+内置轻量编辑器（编辑/保存/重载、`[已修改]`；二进制/超限只读）+外部编辑器（`--editor`/`RM_WORKBENCH_EDITOR`，留空走系统默认程序）；**主题**：`--theme dark|light`、顶栏按钮、`Ctrl+T`（浅色截图见证据）；**Pack 签名**：`--ed25519-key`/`--ed25519-pub` + `Keygen`（`pack keygen --out DIR` 自动填路径）；**Ports 操作**：`Check registry`（`ports check [--mods]`）与 `Render hunts.tsv`（`ports render --out`）。
+  - **源码（Files）页**：文件列表+内置轻量编辑器（编辑/保存/重载、`[已修改]`；二进制/超限只读）+**撤销/重做与语法高亮预览（2026-12-30 第九批）**+外部编辑器（`--editor`/`RM_WORKBENCH_EDITOR`，留空走系统默认程序）；**主题**：`--theme dark|light`、顶栏按钮、`Ctrl+T`（浅色截图见证据）；**Pack 签名**：`--ed25519-key`/`--ed25519-pub` + `Keygen`（`pack keygen --out DIR` 自动填路径）；**Ports 操作**：`Check registry`（`ports check [--mods]`）与 `Render hunts.tsv`（`ports render --out`）。
   - **Ports 自定义命令**：`Run command` 按 shell 风格引号拆分后透传 `ports build/menu/map-port/run ...`（首 token 白名单；输出页内显示）；**Run 日志自动刷新/高亮**（0.75s，错误红/警告黄）；**快捷键**：F5 重载、Ctrl+S 保存、Ctrl+Enter Check、Ctrl+Shift+Enter Inspect、Ctrl+Shift+A Audit。
   - `--self-test` 扩展：keygen + signed pack/verify（`pack=signed`）、假游戏根 install、detached launch/日志；带 `--ports` 时 ports list/check/render/custom `list`（`ports_check=ok ports_render=ok ports_cmd=ok`）。
   - 日志面板、Reload、Catalog 刷新；`--self-test`（无窗口，CI 用：catalog/inspect/check/audit/pack+verify，pack 写 `.work/` 后清理）、`--screenshot PATH`（截图/回归）；不写 `imgui.ini`、不写 `/tmp`、不执行 mod 代码。
@@ -66,7 +66,7 @@
   - 诊断面板：运行 `rmod_check`/`rmod_audit`，按文件/行聚合错误与警告，点击跳转。
   - 构建/打包/运行：调用 `rmod_pack.py` 与 Monster-Ports 的 `build_menu.py`/`build_port.py`；可选启动本地 Relink + 该 mod，抓取 `log.txt`/RM 错误并回显（需要用户自备游戏与 Relink）。
 - 与 `rmtool` 的关系：Workbench 通过 `rmtool` 的 JSON/CLI 或共享 Python 侧逻辑复用同一套定位/检查/检索/`ports` 调用；不重复实现 SDK/移植构建器规则。
-  - API 片段直接插入文件/编辑器（目前 Copy snippet 到剪贴板）；Monster-Ports 的 menu/map-port 图形化表单（build 已有表单，其余用自定义命令）；代码编辑器语法高亮/撤销；M3 内容/参数构建器（Builder 表单仅基础 item/armor/weapon）。
+  - API 片段直接插入文件/编辑器（目前 Copy snippet 到剪贴板）；Monster-Ports 的 menu/map-port 图形化表单（build 已有表单，其余用自定义命令）；~~代码编辑器语法高亮/撤销~~（已于 2026-12-30 第九批完成）；M3 内容/参数构建器（Builder 表单仅基础 item/armor/weapon）。
 - 非目标：不做 3D 资产预览/编辑、不做 Forge 插件开发。
 
 ## M3 — 创作加速与本地测试回路（首版完成，2026-12-29）
@@ -151,7 +151,12 @@
   - 验证：真实 `rmod_check` 0/0 + 真实 `lib/mhgu.lua` mock host（Lua 5.5.1 & LuaJIT）核对 `amulets` 合并/`effect_presets`/`trait_presets`/`armor.effects`/`traits`；新增 36 tests（`test_content_amulet` 15、`test_content_presets` 21），默认 **624 tests OK（32 skipped）**、设 `MHGUXX_RELINK` 时 624 OK（0 skipped）；未编译/运行 Relink GU 后端 Rust 校验器（ARM no_std guest 无宿主测试靶），真实游戏内行为未验收。
   - 仍手写/未支持：模板实现（自定义 effect/trait provider）、`item`/原生武器上的 `effects`/`traits`、独立 `controller`、原生 `monster`（阻塞点见证据）、`gauge`/`commands`/Lua 回调、原生 `quest.intro`/`icons`；证据 [`evidence/2026-12-30-content-amulet-presets.md`](evidence/2026-12-30-content-amulet-presets.md)。
 - **Workbench 页面补齐（2026-12-30 第八批，Linux/Windows CI 构建+自检通过）**：
-- **仍待做**：审核归档/发布策略完善（密钥泄露吊销自动化/重放保护；轮换/吊销演练与三态已实跑，见 `evidence/2026-12-30-ci-signing-key-rotation.md` / `2026-12-30-ci-signing-real-actions.md`；信任锚/轮换流程已文档化）；示例站/教程站点化；与 Relink docs 单源同步；真实游戏/Android 验证发布产物；`ports` 真实构建端到端（需 assets/NDK/MinGW）；内容构建器剩余：模板 provider 生态、`item`/原生武器 `effects`/`traits`、原生 `monster`、独立 `controller`、`gauge`/`commands`/Lua 回调（如需要）；coexist 的 Windows/真实 `.nro`/真实旧 `mhgu-sdk.nro` 验证；Workbench 真实 Windows/macOS 交互验证、工作区总览异步化/进度条与更大工作区性能；HAP 真机/新工具链验证 license rawfile 打包。
+- **Workbench 源码编辑器增强（2026-12-30 第十批，Linux 本地构建/自检/离屏验证）**：
+  - 新增纯 `workbench/src/undo_stack.h`（`editor::UndoStack`：快照撤销/重做 + 已保存基线；100 步/8MiB 上限、去重、撤销后新编辑清空 redo、超限淘汰最旧并保留当前）与 `workbench/src/syntax_highlight.h`（Lua/JSON/INI/Plain 逐行 tokenizer、`split_lines`/`expand_tabs`/`clip_utf8_prefix`/CJK 检测）。
+  - Files `##file-edit` 与 Manifest `##manifest`：`Ctrl+Z`/`Ctrl+Y`/`Ctrl+Shift+Z` + 工具栏 `撤销`/`重做`（禁用态 + tooltip）、`已修改` 按已保存基线、Save 保留历史并移动基线、切文件/重载/切模组重置历史、`InputTextMultiline` 关闭内置撤销（`NoUndoRedo`）避免双重撤销、聚焦时 `ImGui::GetInputTextState()->ReloadUserBufAndMoveToEnd()` 重载快照、外部编辑器路径框不劫持、`Insert snippet` 可撤销。
+  - 只读 >96KB 文本默认带行号高亮预览（Lua/JSON/INI；其他纯文本回退；CJK 行回落正文体；横向滚动、固定行号 gutter、2048 字节/行渲染上限）；可编辑文件保留纯文本编辑器 + `高亮预览`/`返回编辑` 切换当前缓冲区只读预览；Manifest INI 预览。
+  - 自检末尾追加 `editor=ok highlight=ok`（纯 UndoStack/tokenizer 断言 + `.work/workbench-selftest/editor-mod` 状态级集成夹具）；旧 token/顺序不变；`--file`/`--file-preview`/`--editor-demo` 新参数；`-DRM_WB_QA` 构建的 `RM_WB_QA=editor` 离屏键盘/工具栏注入验证（磁盘 `原文件+注释+R` 比对 + 末帧脏态/重做 tooltip）；7 张 1360×860 截图 + [`evidence/2026-12-30-workbench-editor.md`](evidence/2026-12-30-workbench-editor.md)；`rmtool/` 未改，624 tests 不变；`--ports` 由 CI（Relink examples workspace）覆盖；未 push。
+- **仍待做**：审核归档/发布策略完善（密钥泄露吊销自动化/重放保护；轮换/吊销演练与三态已实跑，见 `evidence/2026-12-30-ci-signing-key-rotation.md` / `2026-12-30-ci-signing-real-actions.md`；信任锚/轮换流程已文档化）；示例站/教程站点化；与 Relink docs 单源同步；真实游戏/Android 验证发布产物；`ports` 真实构建端到端（需 assets/NDK/MinGW）；内容构建器剩余：模板 provider 生态、`item`/原生武器 `effects`/`traits`、原生 `monster`、独立 `controller`、`gauge`/`commands`/Lua 回调（如需要）；coexist 的 Windows/真实 `.nro`/真实旧 `mhgu-sdk.nro` 验证；Workbench 真实 Windows/macOS 交互验证、工作区总览异步化/进度条与更大工作区性能、源码编辑器编辑区实时高亮/复制/查找/历史持久化（本批已做快照撤销重做 + 行号 + 高亮预览）；HAP 真机/新工具链验证 license rawfile 打包。
 
 ## 跨里程碑原则
 
