@@ -53,6 +53,7 @@
 #include "undo_stack.h"
 #include "syntax_highlight.h"
 #include "editor_find.h"
+#include "editor_search.h"
 #include "dep_graph.h"
 
 namespace fs = std::filesystem;
@@ -540,6 +541,12 @@ struct AppState {
     // focused (refreshed each frame), so Ctrl+Z/Y are not hijacked from them.
     bool file_controls_active = false;
     bool manifest_controls_active = false;
+    // Multi-file workspace search panel state (Files tab; editor_search.h):
+    // query/toggles/results/selected row; reset on workspace rescan, results
+    // are read-only and never modify files. `workspace_search_active` gates
+    // Ctrl+Z/Y while the panel's query input is focused.
+    editor::SearchState workspace_search;
+    bool workspace_search_active = false;
     rmwb::LocalePanel locale;
     bool open_locale = false;
     rmwb::DepsPanel deps;
@@ -634,6 +641,7 @@ void reset_diagnostics(AppState& state);
 void reset_release(AppState& state);
 std::string release_summary(const AppState& state);  // defined with the Release tab UI
 bool select_mod_by_path(AppState& state, const std::string& path);  // defined with the overview widgets
+bool same_path(const std::string& a, const std::string& b);           // defined with the release/coexist widgets
 
 enum class DialogTarget {
     Relink = 0,
@@ -1091,6 +1099,18 @@ const std::string& file_copy_text(const AppState& state) {
 const std::string& manifest_find_text(const AppState& state) { return state.manifest_text; }
 const std::string& manifest_copy_text(const AppState& state) { return state.manifest_text; }
 
+// Mirror an invalid-regex state into the find feedback row / status / log.
+// `log_it` is false for keystrokes that keep an already-invalid pattern (the
+// error was logged when it first appeared) and true for explicit Find/Enter/
+// Prev/Next actions.  No buffer is touched by an invalid regex.
+void note_find_regex_feedback(AppState& state, editor::FindState& find, const std::string& label, bool log_it) {
+    if (find.regex_error.empty()) return;
+    find.jump_message = tr("invalid regex", "正则无效");
+    find.jump_level = 2;
+    state.status = "find regex invalid";
+    if (log_it) append_log(state, "[find] invalid regex in " + label + ": " + find.regex_error);
+}
+
 // Open the find bar (Ctrl+F / toolbar button), refresh matches for `text` and
 // mirror the result in the topbar status. Keeps an existing query/current
 // match so Ctrl+F resumes the previous search; the preview scrolls to the
@@ -1098,11 +1118,15 @@ const std::string& manifest_copy_text(const AppState& state) { return state.mani
 void open_editor_find(AppState& state, editor::FindState& find, const std::string& text, const std::string& label) {
     editor::open_find(find);
     const std::size_t total = editor::refresh_find(find, text);
+    if (!find.regex_error.empty()) {
+        note_find_regex_feedback(state, find, label, true);
+        return;
+    }
     if (total == 0) {
         state.status = find.query.empty() ? "find 0/0" : "find 0/0: " + find.query;
     } else {
         state.status = "find " + std::to_string(std::max(find.current, 0) + 1) + "/" + std::to_string(total) +
-                       (find.query.empty() ? "" : ": " + find.query);
+                       (find.matches_truncated ? "+" : "") + (find.query.empty() ? "" : ": " + find.query);
     }
     append_log(state, "[find] opened in " + label + (find.query.empty() ? std::string() : " (query '" + find.query + "')"));
 }
@@ -1122,6 +1146,16 @@ void apply_find_step(AppState& state, editor::FindState& find, const std::string
                      bool editor_visible) {
     find.copy_notice.clear();
     find.copy_notice_error = false;
+    find.replace_notice.clear();
+    find.replace_notice_error = false;
+    if (!find.regex_error.empty()) {
+        // Invalid regex: no matches exist, report the error and keep everything
+        // else (buffer, selection) untouched.
+        note_find_regex_feedback(state, find, label, true);
+        find.select_start = -1;
+        find.select_end = -1;
+        return;
+    }
     if (find.query.empty()) {
         state.status = "find 0/0";
         return;
@@ -1138,7 +1172,7 @@ void apply_find_step(AppState& state, editor::FindState& find, const std::string
         return;
     }
     const int current = std::max(find.current, 0);
-    state.status = "find " + std::to_string(current + 1) + "/" + std::to_string(total) + ": " + find.query;
+    state.status = "find " + std::to_string(current + 1) + "/" + std::to_string(total) + (find.matches_truncated ? "+" : "") + ": " + find.query;
     append_log(state, "[find] " + std::to_string(current + 1) + "/" + std::to_string(total) + " '" + find.query + "' in " + label);
     if (!editor_visible) {
         // Preview overlay consumes the scroll request; no InputText selection.
@@ -1155,6 +1189,8 @@ void apply_jump_line(AppState& state, editor::FindState& find, const std::string
     const editor::LineJump jump = editor::jump_find(find, text, find.jump_input);
     find.copy_notice.clear();
     find.copy_notice_error = false;
+    find.replace_notice.clear();
+    find.replace_notice_error = false;
     switch (jump.status) {
         case editor::JumpStatus::Empty:
             find.jump_message = tr("enter a line number", "请输入行号");
@@ -1194,6 +1230,8 @@ void copy_content_action(AppState& state, editor::FindState& find, const std::st
     const editor::CopyPlan plan = editor::plan_copy(content);
     find.jump_message.clear();
     find.jump_level = 0;
+    find.replace_notice.clear();
+    find.replace_notice_error = false;
     if (plan.status == editor::CopyStatus::Empty) {
         find.copy_notice = tr("nothing to copy", "没有可复制的内容");
         find.copy_notice_error = true;
@@ -1221,6 +1259,8 @@ void copy_path_action(AppState& state, editor::FindState& find, const std::strin
     const editor::CopyPlan plan = editor::plan_copy(path);
     find.jump_message.clear();
     find.jump_level = 0;
+    find.replace_notice.clear();
+    find.replace_notice_error = false;
     if (plan.status != editor::CopyStatus::Ok) {
         const bool refused = plan.status == editor::CopyStatus::RefusedBinary;
         find.copy_notice = refused ? tr("binary/NUL content not copied", "含二进制/NUL，未复制") : tr("nothing to copy", "没有可复制的内容");
@@ -1234,6 +1274,132 @@ void copy_path_action(AppState& state, editor::FindState& find, const std::strin
     find.copy_notice_error = false;
     state.status = "file path copied";
     append_log(state, "[copy] copied path " + path);
+}
+
+// Apply `替换` (all=false: replace the current match and advance) or
+// `全部替换` (all=true: replace every match in one undo step) to the active
+// editor buffer.  Pure state helper (no ImGui calls) so `--self-test` can
+// exercise it; the UI calls it from the replace row / Enter in the replace box.
+//
+//   * Editable targets only: Files needs an editable buffer (`file_editable`,
+//     i.e. a text file <= 96KB that loaded as UTF-8 text) and a selected file;
+//     read-only previews (>96KB) and binary/unreadable files are refused with
+//     a red notice and no change.  The Manifest mod.ini buffer is editable.
+//   * The resulting buffer is committed to the pane's UndoStack as ONE
+//     snapshot (`file_commit_edit` / `manifest_commit_edit`), so Ctrl+Z
+//     restores the pre-replace text in one step and the modified pill reflects
+//     the history dirty flag.
+//   * Literal mode inserts replacement text verbatim; regex mode expands
+//     `$1`..`$9` / `$&` / `$$` and rejects invalid templates before editing.
+//     Invalid regex never edits.  Empty replacement deletes matches.  A
+//     replace-all with more than 5000 matches is refused (never partial).
+//   * After a successful edit: matches are recomputed, `替换` advances to the
+//     next match (or clears the current selection), `全部替换` selects the
+//     first remaining match (or none), and status / log / replace notice /
+//     preview + modified state are updated.  In an editable editor the next
+//     match selection is queued for the InputText (editor_visible); in the
+//     highlight preview only the overlay scroll/current match is changed.
+bool apply_editor_replace(AppState& state, editor::FindState& find, const std::string& label, bool all, bool manifest,
+                          bool editor_visible) {
+    find.replace_notice.clear();
+    find.replace_notice_error = false;
+    find.copy_notice.clear();
+    find.copy_notice_error = false;
+    const bool editable = manifest ? (state.selected >= 0) : (state.selected >= 0 && state.file_editable && !state.selected_file.empty());
+    auto fail = [&](const std::string& status, const std::string& notice) {
+        find.replace_notice = notice;
+        find.replace_notice_error = true;
+        state.status = status;
+        append_log(state, "[replace] " + notice + " (" + label + ")");
+        return false;
+    };
+    if (!editable) return fail("replace unavailable", tr("read-only preview: replacement is disabled", "只读预览不可替换"));
+    if (find.query.empty()) return fail("replace no matches", tr("nothing to replace (empty query)", "没有可替换的内容（查询为空）"));
+    if (!find.regex_error.empty())
+        return fail("replace regex invalid", std::string(tr("invalid regex: ", "正则无效：")) + find.regex_error);
+    std::string& buffer = manifest ? state.manifest_text : state.file_edit;
+    const editor::ReplaceOutcome out =
+        all ? editor::replace_all_matches(buffer, find.query, find.case_sensitive, find.regex_mode, find.replace_text)
+            : editor::replace_current_match(buffer, find.query, find.case_sensitive, find.regex_mode, find.replace_text, find.current);
+    if (!out.ok) {
+        std::string status = "replace regex invalid";
+        std::string notice = std::string(tr("invalid regex: ", "正则无效：")) + out.error;
+        const std::string tpl_prefix = "invalid replacement template: ";
+        if (out.error.rfind(tpl_prefix, 0) == 0) {
+            status = "replace template invalid";
+            notice = std::string(tr("invalid replacement template: ", "替换模板无效：")) + out.error.substr(tpl_prefix.size());
+        } else if (out.error == "no matches") {
+            status = "replace no matches";
+            notice = tr("no matches to replace", "没有可替换的匹配");
+        } else if (out.error == "empty query") {
+            status = "replace no matches";
+            notice = tr("nothing to replace (empty query)", "没有可替换的内容（查询为空）");
+        } else if (out.error.rfind("too many matches", 0) == 0) {
+            status = "replace too many matches";
+            notice = tr("too many matches (limit 5000); replace-all cancelled", "匹配超过上限 5000 处，已取消全部替换");
+        }
+        return fail(status, notice);
+    }
+    buffer = out.text;
+    if (manifest) manifest_commit_edit(state);
+    else file_commit_edit(state);
+    editor::refresh_find(find, buffer);
+    if (all) {
+        find.current = find.matches.empty() ? -1 : 0;
+    } else if (out.next_current >= 0 && static_cast<std::size_t>(out.next_current) < find.matches.size()) {
+        find.current = static_cast<int>(out.next_current);
+    } else {
+        find.current = -1;
+    }
+    find.highlight_line = -1;
+    find.scroll_line = -1;
+    find.jump_message.clear();
+    find.jump_level = 0;
+    find.scroll_to_match = find.open && find.current >= 0;
+    find.select_start = -1;
+    find.select_end = -1;
+    if (find.current >= 0) {
+        const editor::Match& match = find.matches[static_cast<std::size_t>(find.current)];
+        if (editor_visible) {
+            find.select_start = static_cast<long>(match.start);
+            find.select_end = static_cast<long>(match.start + match.length);
+        }
+    }
+    const std::string shown_query = find.query;
+    const std::string shown_repl = find.replace_text;
+    if (all) {
+        find.replace_notice = std::string(tr("replaced all ", "已全部替换 ")) + std::to_string(out.count) + tr(" matches", " 处");
+        find.replace_notice_error = false;
+        state.status = "replace all " + std::to_string(out.count) + ": " + shown_query +
+                       (shown_repl.empty() ? std::string() : " -> " + shown_repl);
+        append_log(state, "[replace] all " + std::to_string(out.count) + " in " + label + ": '" + shown_query + "' -> '" + shown_repl + "'" +
+                               (find.matches_truncated ? " (matches truncated)" : ""));
+    } else {
+        find.replace_notice = tr("replaced 1 match", "已替换 1 处");
+        find.replace_notice_error = false;
+        state.status = "replace 1: " + shown_query + (shown_repl.empty() ? std::string() : " -> " + shown_repl);
+        append_log(state, "[replace] 1 match in " + label + ": '" + shown_query + "' -> '" + shown_repl + "' (next " + editor::count_label(find) + ")");
+    }
+    return true;
+}
+
+// Keep the active pane's find state consistent after undo/redo restored a
+// snapshot: recompute matches for the current query/mode, pick the first match
+// when the previous current had been cleared (e.g. replace-all emptied the
+// matches, undo brings them back), clear stale replace feedback and queue the
+// preview/editor to show the match.  A no-op on non-find state (all defaults).
+void refresh_find_after_restore(AppState& state, bool manifest) {
+    editor::FindState& find = manifest ? state.manifest_find : state.file_find;
+    const std::string& text = manifest ? state.manifest_text : file_find_text(state);
+    editor::refresh_find(find, text);
+    find.replace_notice.clear();
+    find.replace_notice_error = false;
+    if (find.matches.empty()) find.current = -1;
+    else if (find.current < 0) find.current = 0;
+    find.scroll_line = -1;
+    find.scroll_to_match = find.open && find.current >= 0;
+    find.select_start = -1;
+    find.select_end = -1;
 }
 
 void load_file_preview(AppState& state) {
@@ -1441,6 +1607,11 @@ void scan_mods(AppState& state) {
     // The dependency graph snapshot is tied to the workspace root/mods; a
     // rescan invalidates it (next graph visit auto-runs again).
     state.graph = DepGraphState{};
+    // Workspace search results are tied to the workspace/mods as well: a
+    // rescan clears the multi-file panel state (query/results/selection) so
+    // stale hits can never be opened against the new workspace.
+    editor::reset_search(state.workspace_search);
+    state.workspace_search_active = false;
     // A workspace (re)scan invalidates the read-only coexist scan and the
     // cross-mod overview snapshot: both are tied to the workspace root/paths.
     state.coexist_ran = false;
@@ -1501,6 +1672,127 @@ void scan_mods(AppState& state) {
     if (!state.mods.empty()) state.selected = 0;
     load_manifest(state);
     state.status = "scanned " + std::to_string(state.mods.size()) + " mod(s)";
+}
+
+// --------------------------------------------------------------------------- workspace search actions
+
+// Run (or re-run) the Files-tab workspace search into `state.workspace_search`:
+// a read-only scan of the text files of every mod under `state.workspace`
+// (editor_search.h).  Updates the result/summary `notice`, status and log; no
+// buffer, file, selection or history is written.  Returns true when the scan
+// ran (ok, possibly zero hits/truncated), false for an empty query, invalid
+// regex or missing workspace (red notice + log; previous hits are cleared).
+bool run_workspace_search_action(AppState& state) {
+    editor::SearchState& search = state.workspace_search;
+    search.selected = -1;
+    search.notice.clear();
+    search.notice_error = false;
+    search.notice_warn = false;
+    const std::string query = search.query;
+    search.result = editor::run_workspace_search(state.workspace, state.mods, query, search.regex_mode, search.case_sensitive);
+    search.ran = true;
+    if (!search.result.ok) {
+        if (search.result.error_code == "empty_query") {
+            search.notice = tr("enter a search query", "请输入搜索关键词");
+            state.status = "search empty query";
+        } else if (search.result.error_code == "workspace") {
+            search.notice = tr("workspace not found", "工作区不存在");
+            state.status = "search workspace missing";
+        } else {
+            search.notice = std::string(tr("invalid regex: ", "正则无效：")) + search.result.error;
+            state.status = "search regex invalid";
+        }
+        search.notice_error = true;
+        append_log(state, "[search] " + search.notice + " (query '" + query + "')");
+        return false;
+    }
+    const std::string summary = std::to_string(search.result.hits.size()) + " hits / " + std::to_string(search.result.files_matched) + " files / " +
+                                std::to_string(search.result.mods_matched) + " mods";
+    if (search.result.hits.empty()) {
+        search.notice = search.result.files_scanned == 0 ? tr("no searchable text files under the workspace", "工作区下没有可搜索的文本文件")
+                                                          : std::string(tr("no matches", "无匹配")) + " · " + std::to_string(search.result.files_scanned) +
+                                                                tr(" files scanned", " 个文件已扫描");
+        search.notice_warn = true;
+        state.status = "search 0 hits";
+    } else if (search.result.truncated) {
+        search.notice = tr("results truncated (caps: 1000 hits / 5000 files / 32MB total / 512KB per file)",
+                           "结果已截断（上限：1000 条 / 5000 文件 / 总计 32MB / 单文件 512KB）");
+        search.notice_warn = true;
+        state.status = "search " + std::to_string(search.result.hits.size()) + " hits (truncated)";
+    } else {
+        search.notice = std::string(tr("read-only scan", "只读扫描")) + " · " + std::to_string(search.result.files_scanned) + tr(" files scanned", " 个文件已扫描");
+        state.status = "search " + std::to_string(search.result.hits.size()) + " hits";
+    }
+    append_log(state, "[search] '" + query + "'" + (search.regex_mode ? " regex" : "") + (search.case_sensitive ? " case" : "") + ": " + summary +
+                           " (scanned " + std::to_string(search.result.files_scanned) + " files, " + std::to_string(search.result.bytes_scanned) + " bytes" +
+                           (search.result.truncated ? ", truncated" : "") + ")");
+    return true;
+}
+
+// Open one workspace-search hit in the Files tab: select its mod (reloading the
+// manifest/mod file list), open the file in the read-only highlight preview and
+// jump-highlight the hit line (scrolls to it).  The search panel stays open and
+// keeps the clicked row selected.  Read-only: never edits/saves; a hit whose
+// mod disappeared (workspace rescanned/removed) or whose file is no longer
+// readable text reports an error without changing the selection.  Returns true
+// when the result was opened.
+bool open_search_result_action(AppState& state, int index) {
+    editor::SearchState& search = state.workspace_search;
+    if (index < 0 || static_cast<std::size_t>(index) >= search.result.hits.size()) return false;
+    const editor::SearchHit hit = search.result.hits[static_cast<std::size_t>(index)];  // copy: state changes below
+    int mod_index = -1;
+    for (int i = 0; i < static_cast<int>(state.mods.size()); ++i) {
+        if (same_path(state.mods[i], hit.mod_path)) {
+            mod_index = i;
+            break;
+        }
+    }
+    auto fail = [&](const std::string& status, const std::string& notice) {
+        search.notice = notice;
+        search.notice_error = true;
+        search.notice_warn = false;
+        state.status = status;
+        append_log(state, "[search] open failed: " + hit.mod_label + "/" + hit.file + ":" + std::to_string(hit.line + 1) + " (" + notice + ")");
+        return false;
+    };
+    if (mod_index < 0) return fail("search open failed", tr("mod is no longer in the workspace; search again", "该模组已不在工作区，请重新搜索"));
+    state.active_tab = TabFiles;
+    state.selected = mod_index;
+    load_manifest(state);  // switches mod: resets mod.ini editor, scans that mod's files, loads mod.ini
+    bool listed = false;
+    for (const std::string& file : state.mod_files) {
+        if (file == hit.file) {
+            listed = true;
+            break;
+        }
+    }
+    if (!listed) {
+        // A hit deeper than the Files list's depth limit still opens; add it so
+        // the list shows/highlights the opened file (refreshed by Refresh files).
+        state.mod_files.push_back(hit.file);
+        std::sort(state.mod_files.begin(), state.mod_files.end());
+    }
+    state.selected_file = hit.file;
+    load_file_preview(state);
+    if (!state.file_editable && !file_preview_is_text(state))
+        return fail("search open failed", tr("file is no longer readable text; search again", "文件已不可作为文本读取，请重新搜索"));
+    // Read-only preview (editable buffers included) with the jump-line band; the
+    // find bar stays closed and its matches stay empty.
+    state.file_highlight_view = true;
+    const long line = static_cast<long>(std::min(hit.line, editor::line_count(file_find_text(state)) - 1));
+    state.file_find.open = false;
+    state.file_find.highlight_line = line;
+    state.file_find.scroll_line = line;
+    state.file_find.scroll_to_match = false;
+    state.file_find.select_start = -1;
+    state.file_find.select_end = -1;
+    search.selected = index;
+    search.notice = std::string(tr("opened ", "已打开 ")) + hit.mod_label + "/" + hit.file + ":" + std::to_string(line + 1);
+    search.notice_error = false;
+    search.notice_warn = false;
+    state.status = "open match " + hit.mod_label + "/" + hit.file + ":" + std::to_string(line + 1);
+    append_log(state, "[search] opened " + hit.mod_label + "/" + hit.file + ":" + std::to_string(line + 1));
+    return true;
 }
 
 bool ensure_catalog(AppState& state) {
@@ -6556,6 +6848,1113 @@ bool self_test_find_state(AppState& state, const fs::path& selftest_dir) {
     return true;
 }
 
+
+// --------------------------------------------------------------------------- replace / regex self-test
+
+// Pure regex/replace helpers: ECMAScript matching + zero-width/cap semantics,
+// replacement-template validation/expansion ($1/$&/$$), literal vs regex
+// replace-current (advance, deletion, UTF-8, zero-width) and replace-all
+// (single pass over the original text, caps, errors), plus FindState regex/cap
+// fields.
+bool self_test_replace_pure() {
+    // ---- regex matching: ECMAScript anchors/classes/icase/zero-width/cap ----
+    {
+        const std::string text = "id = 'greet'\nid = 'tone'\n";
+        auto rm = editor::regex_find_matches(text, "id = '(\\w+)'", true);
+        SELF_TEST_CHECK("replace", rm.ok && !rm.truncated && rm.matches.size() == 2 && rm.matches[0].line == 0 && rm.matches[1].line == 1 &&
+                                     rm.matches[0].start == 0 && rm.matches[0].length == 12 && rm.matches[1].start == 13 && rm.matches[1].length == 11 &&
+                                     text.substr(rm.matches[1].start, rm.matches[1].length) == "id = 'tone'",
+                        "regex capture match offsets/lines");
+        rm = editor::regex_find_matches("ABC abc", "abc", false);
+        SELF_TEST_CHECK("replace", rm.ok && rm.matches.size() == 2 && rm.matches[0].start == 0 && rm.matches[1].start == 4, "regex icase folds ASCII");
+        rm = editor::regex_find_matches("ABC abc", "abc", true);
+        SELF_TEST_CHECK("replace", rm.ok && rm.matches.size() == 1 && rm.matches[0].start == 4, "regex case-sensitive");
+        rm = editor::regex_find_matches("a中文b", "中文", true);
+        SELF_TEST_CHECK("replace", rm.ok && rm.matches.size() == 1 && rm.matches[0].start == 1 && rm.matches[0].length == 6, "regex literal UTF-8 bytes");
+        rm = editor::regex_find_matches("a中文b", ".", true);
+        SELF_TEST_CHECK("replace", rm.ok && rm.matches.size() == 8, "regex dot is byte-oriented (1+3+3+1 bytes)");
+        rm = editor::regex_find_matches("a\nb", "^b", true);
+        SELF_TEST_CHECK("replace", rm.ok && rm.matches.empty(), "regex ^ anchors the whole text (no multiline flag)");
+        rm = editor::regex_find_matches("a\nb", "b$", true);
+        SELF_TEST_CHECK("replace", rm.ok && rm.matches.size() == 1 && rm.matches[0].start == 2 && rm.matches[0].length == 1, "regex $ anchors the whole text");
+        rm = editor::regex_find_matches("x12y345", "\\d+", true);
+        SELF_TEST_CHECK("replace", rm.ok && rm.matches.size() == 2 && rm.matches[0].start == 1 && rm.matches[0].length == 2 && rm.matches[1].start == 4 &&
+                                     rm.matches[1].length == 3,
+                        "regex classes \\d+");
+        rm = editor::regex_find_matches("ab ac", "a(?=b)", true);
+        SELF_TEST_CHECK("replace", rm.ok && rm.matches.size() == 1 && rm.matches[0].start == 0 && rm.matches[0].length == 1, "regex ECMAScript lookahead");
+        rm = editor::regex_find_matches("", "^", true);
+        SELF_TEST_CHECK("replace", rm.ok && rm.matches.size() == 1 && rm.matches[0].start == 0 && rm.matches[0].length == 0, "regex ^ matches empty text");
+        rm = editor::regex_find_matches("bc", "a*", true);
+        SELF_TEST_CHECK("replace", rm.ok && rm.matches.size() == 3 && rm.matches[0].start == 0 && rm.matches[1].start == 1 && rm.matches[2].start == 2 &&
+                                     rm.matches[0].length == 0 && rm.matches[1].length == 0 && rm.matches[2].length == 0,
+                        "zero-width a* matches at 0/1/2 (finite)");
+        rm = editor::regex_find_matches("abc", "b*", true);
+        SELF_TEST_CHECK("replace", rm.ok && rm.matches.size() == 4 && rm.matches[1].start == 1 && rm.matches[1].length == 1, "zero-width b* matches 4 positions");
+        rm = editor::regex_find_matches("foo\nbar\nfoo", "^foo", true);
+        SELF_TEST_CHECK("replace", rm.ok && rm.matches.size() == 1 && rm.matches[0].line == 0, "regex match line numbers");
+        rm = editor::regex_find_matches("aaaa", "a", true, 2);
+        SELF_TEST_CHECK("replace", rm.ok && rm.matches.size() == 2 && rm.truncated, "regex match cap reports truncated");
+        rm = editor::regex_find_matches("aa", "a", true, 2);
+        SELF_TEST_CHECK("replace", rm.ok && rm.matches.size() == 2 && !rm.truncated, "exact cap is not truncated");
+        rm = editor::regex_find_matches("abc", "", true);
+        SELF_TEST_CHECK("replace", rm.ok && rm.matches.empty() && rm.error.empty() && !rm.truncated, "empty regex -> no matches (like empty query)");
+        for (const char* bad : {"(", "[a", "*x", "a{2,1}", "x\\"}) {
+            rm = editor::regex_find_matches("abc", bad, true);
+            SELF_TEST_CHECK("replace", !rm.ok && rm.matches.empty() && !rm.error.empty() && !rm.error_code.empty(), "invalid regex '%s' -> error, no matches", bad);
+        }
+        auto error_code = [](std::regex_constants::error_type code) { return editor::regex_error_code(std::regex_error(code)); };
+        SELF_TEST_CHECK("replace", error_code(std::regex_constants::error_paren) == "error_paren" && error_code(std::regex_constants::error_brack) == "error_brack" &&
+                                     error_code(std::regex_constants::error_escape) == "error_escape" &&
+                                     error_code(std::regex_constants::error_badbrace) == "error_badbrace" && error_code(std::regex_constants::error_range) == "error_range" &&
+                                     error_code(std::regex_constants::error_backref) == "error_backref" &&
+                                     error_code(std::regex_constants::error_complexity) == "error_complexity" &&
+                                     error_code(std::regex_constants::error_stack) == "error_stack",
+                        "regex error code mapping");
+        SELF_TEST_CHECK("replace", editor::regex_error_message(std::regex_error(std::regex_constants::error_paren)).rfind("error_paren:", 0) == 0,
+                        "regex error message carries the code");
+    }
+
+    // ---- replacement templates: $1..$9 / $& / $$ / validation ----
+    {
+        std::string err;
+        SELF_TEST_CHECK("replace", editor::validate_replacement("", 0, err), "empty replacement template valid");
+        SELF_TEST_CHECK("replace", editor::validate_replacement("plain text", 0, err), "literal replacement template valid");
+        SELF_TEST_CHECK("replace", editor::validate_replacement("$1-$2 $& $$", 2, err), "valid $1/$2/$&/$$ template");
+        SELF_TEST_CHECK("replace", editor::validate_replacement("$10", 1, err), "$10 = group 1 + literal 0 (valid)");
+        SELF_TEST_CHECK("replace", !editor::validate_replacement("$0", 0, err) && !err.empty(), "$0 rejected");
+        SELF_TEST_CHECK("replace", !editor::validate_replacement("$2", 1, err) && err.find("group $2") != std::string::npos, "group beyond capture count rejected");
+        SELF_TEST_CHECK("replace", !editor::validate_replacement("$9", 2, err) && err.find("group $9") != std::string::npos, "missing group 9 rejected");
+        SELF_TEST_CHECK("replace", !editor::validate_replacement("$x", 0, err) && err.find("unsupported") != std::string::npos, "$x rejected");
+        SELF_TEST_CHECK("replace", !editor::validate_replacement("abc$", 0, err) && err.find("dangling") != std::string::npos, "dangling $ rejected");
+        SELF_TEST_CHECK("replace", !editor::validate_replacement("$", 0, err) && !editor::validate_replacement("a$$b$", 0, err), "trailing $ rejected");
+        const std::vector<std::string> groups = {"whole", "G1", "G2"};
+        SELF_TEST_CHECK("replace", editor::expand_replacement("[$1][$2][$&][$$]", groups) == "[G1][G2][whole][$]", "expand $1/$2/$&/$$");
+        SELF_TEST_CHECK("replace", editor::expand_replacement("", groups).empty() && editor::expand_replacement("x$10y", {"w", "G1"}) == "xG10y",
+                        "empty / $10 expansion");
+        SELF_TEST_CHECK("replace", editor::expand_replacement("$2", {"w"}) == "", "missing group expands to nothing");
+        SELF_TEST_CHECK("replace", editor::expand_replacement("cost: $$5", groups) == "cost: $5", "$$ before digit is literal $ then digit");
+        SELF_TEST_CHECK("replace", editor::expand_replacement("$z", groups) == "$z", "non-directive $ left literal by expand (validated before use)");
+    }
+
+    // ---- replace-current: literal ----
+    {
+        auto out = editor::replace_current_match("local alpha = 1\nlocal alpha = 2\n", "alpha", true, false, "beta", 0);
+        SELF_TEST_CHECK("replace", out.ok && out.count == 1 && out.next_current == 0 && out.error.empty() && out.text == "local beta = 1\nlocal alpha = 2\n",
+                        "literal replace current advances to the next remaining match");
+        out = editor::replace_current_match("local alpha = 1\nlocal alpha = 2\n", "alpha", true, false, "beta", 1);
+        SELF_TEST_CHECK("replace", out.ok && out.next_current == -1 && out.text == "local alpha = 1\nlocal beta = 2\n", "literal replace last match clears current");
+        out = editor::replace_current_match("aa", "a", true, false, "a", 0);
+        SELF_TEST_CHECK("replace", out.ok && out.next_current == 1 && out.text == "aa" && out.count == 1, "identical replacement advances to the second match");
+        out = editor::replace_current_match("a\nb\nc\n", "b", true, false, "", 0);
+        SELF_TEST_CHECK("replace", out.ok && out.next_current == -1 && out.text == "a\n\nc\n", "empty replacement deletes the match");
+        out = editor::replace_current_match("a", "a", true, false, "$1", 0);
+        SELF_TEST_CHECK("replace", out.ok && out.text == "$1" && out.next_current == -1, "literal mode inserts $1 verbatim");
+        out = editor::replace_current_match("aa", "a", true, false, "X", -1);
+        SELF_TEST_CHECK("replace", out.ok && out.text == "Xa" && out.next_current == 0, "current -1 means first match");
+        out = editor::replace_current_match("aaa", "a", true, false, "X", 99);
+        SELF_TEST_CHECK("replace", !out.ok && out.text == "aaa" && out.error == "current match out of range", "out-of-range current refused");
+        out = editor::replace_current_match("aaa", "zzz", true, false, "X", 0);
+        SELF_TEST_CHECK("replace", !out.ok && out.text == "aaa" && out.error == "no matches", "no matches refused");
+        out = editor::replace_current_match("aaa", "", true, false, "X", 0);
+        SELF_TEST_CHECK("replace", !out.ok && out.text == "aaa" && out.error == "empty query", "empty query refused");
+        out = editor::replace_current_match("第一行 greet 中文\ngreet 中文\n", "greet", true, false, "hello", 0);
+        SELF_TEST_CHECK("replace", out.ok && out.next_current == 0 && out.text == "第一行 hello 中文\ngreet 中文\n", "UTF-8 preserved around literal replace");
+        out = editor::replace_current_match("中文A中文B", "中文", true, false, "英文", 1);
+        SELF_TEST_CHECK("replace", out.ok && out.text == "中文A英文B" && out.next_current == -1, "UTF-8 query replaced at byte offsets");
+    }
+
+    // ---- replace-current: regex, $1/$&/$$, zero-width, template errors ----
+    {
+        auto out = editor::replace_current_match("id = 'greet'\nid = 'tone'\n", "id = '(\\w+)'", true, true, "id = 'hello_$1'", 0);
+        SELF_TEST_CHECK("replace", out.ok && out.count == 1 && out.next_current == 1 && out.text == "id = 'hello_greet'\nid = 'tone'\n",
+                        "regex $1 replace current advances past the replacement");
+        out = editor::replace_current_match("local first_frame = true\nif first_frame then\nfirst_frame = false\n", "(first_frame)", true, true, "$1_ready", 0);
+        SELF_TEST_CHECK("replace", out.ok && out.next_current == 1 &&
+                                     out.text == "local first_frame_ready = true\nif first_frame then\nfirst_frame = false\n",
+                        "regex $1 replace current keeps matches and selects next line");
+        out = editor::replace_current_match("first_frame one\nfirst_frame two\n", "first_frame", true, true, "$&_x", 1);
+        SELF_TEST_CHECK("replace", out.ok && out.next_current == -1 && out.text == "first_frame one\nfirst_frame_x two\n", "regex $& whole-match expansion");
+        out = editor::replace_current_match("a1", "(a)(1)", true, true, "[$2$1 $$ $&]", 0);
+        SELF_TEST_CHECK("replace", out.ok && out.text == "[1a $ a1]" && out.next_current == -1, "regex multiple groups + $$ + $&");
+        out = editor::replace_current_match("abc", "^", true, true, "# ", 0);
+        SELF_TEST_CHECK("replace", out.ok && out.text == "# abc" && out.next_current == -1, "zero-width ^ insertion advances (no loop)");
+        out = editor::replace_current_match("bc", "a*", true, true, "-", 0);
+        SELF_TEST_CHECK("replace", out.ok && out.text == "-bc" && out.next_current == 1, "zero-width a* replace current advances past insertion");
+        out = editor::replace_current_match("bc", "a*", true, true, "", 0);
+        SELF_TEST_CHECK("replace", out.ok && out.text == "bc" && out.next_current == 1, "zero-width empty replacement still advances");
+        out = editor::replace_current_match("a12b", "\\d+", true, true, "", 0);
+        SELF_TEST_CHECK("replace", out.ok && out.text == "ab" && out.next_current == -1, "regex empty replacement deletes digits");
+        out = editor::replace_current_match("ab", "(a)", true, true, "$2", 0);
+        SELF_TEST_CHECK("replace", !out.ok && out.text == "ab" && out.error.find("invalid replacement template") == 0 && out.error.find("group $2") != std::string::npos,
+                        "invalid replacement template rejected before edit");
+        out = editor::replace_current_match("ab", "a", true, true, "$0", 0);
+        SELF_TEST_CHECK("replace", !out.ok && out.text == "ab" && out.error.find("unsupported '$0'") != std::string::npos, "$0 replacement rejected");
+        out = editor::replace_current_match("ab", "(a", true, true, "x", 0);
+        SELF_TEST_CHECK("replace", !out.ok && out.text == "ab" && !out.error.empty() && out.error.find("invalid replacement") == std::string::npos,
+                        "invalid regex in replace-current reported, no edit");
+        out = editor::replace_current_match("a中b", "(中)", true, true, "<$1>", 0);
+        SELF_TEST_CHECK("replace", out.ok && out.text == "a<中>b" && out.next_current == -1, "regex capture of UTF-8 bytes replaced safely");
+    }
+
+    // ---- replace-all: literal / regex / zero-width / UTF-8 / caps / errors ----
+    {
+        auto out = editor::replace_all_matches("local a\nlocal b\nlocal c\n", "local", true, false, "let");
+        SELF_TEST_CHECK("replace", out.ok && out.count == 3 && out.next_current == -1 && out.text == "let a\nlet b\nlet c\n", "literal replace-all");
+        out = editor::replace_all_matches("a a", "a", true, false, "aa");
+        SELF_TEST_CHECK("replace", out.ok && out.count == 2 && out.text == "aa aa" && out.next_current == 0, "replace-all does not re-match inserted text");
+        out = editor::replace_all_matches("a1b22c", "[0-9]+", true, true, "");
+        SELF_TEST_CHECK("replace", out.ok && out.count == 2 && out.text == "abc" && out.next_current == -1, "regex replace-all empty replacement");
+        out = editor::replace_all_matches("id = 'greet'\nid = 'tone'\n", "id = '(\\w+)'", true, true, "id = 'hello_$1'");
+        SELF_TEST_CHECK("replace", out.ok && out.count == 2 && out.text == "id = 'hello_greet'\nid = 'hello_tone'\n" && out.next_current == 0, "regex replace-all $1");
+        out = editor::replace_all_matches("a1 b2", "([a-z])(\\d)", true, true, "$2$1-$&");
+        SELF_TEST_CHECK("replace", out.ok && out.count == 2 && out.text == "1a-a1 2b-b2" && out.next_current == 0,
+                        "regex replace-all $1..$2 + $& (inserted 'a1' stays a match, never re-replaced)");
+        out = editor::replace_all_matches("a,b", ",", true, false, "\n");
+        SELF_TEST_CHECK("replace", out.ok && out.text == "a\nb", "pure helper supports multi-line literal replacement");
+        out = editor::replace_all_matches("a,b", ",", true, true, "\n");
+        SELF_TEST_CHECK("replace", out.ok && out.text == "a\nb", "pure helper supports multi-line regex template literal newline");
+        out = editor::replace_all_matches("bc", "a*", true, true, "-");
+        SELF_TEST_CHECK("replace", out.ok && out.count == 3 && out.text == "-b-c-", "zero-width replace-all a* -> -b-c-");
+        out = editor::replace_all_matches("abc", "b*", true, true, "-");
+        SELF_TEST_CHECK("replace", out.ok && out.count == 4 && out.text == "-a--c-", "zero-width replace-all b* -> -a--c-");
+        out = editor::replace_all_matches("中文 alpha 中文", "中文", true, false, "英文");
+        SELF_TEST_CHECK("replace", out.ok && out.count == 2 && out.text == "英文 alpha 英文", "UTF-8 literal replace-all");
+        out = editor::replace_all_matches("中文 alpha 中文", "中文|alpha", true, true, "[$&]");
+        SELF_TEST_CHECK("replace", out.ok && out.count == 3 && out.text == "[中文] [alpha] [中文]", "UTF-8 literal regex + $& replace-all");
+        out = editor::replace_all_matches("a中b", ".", true, true, "x");
+        SELF_TEST_CHECK("replace", out.ok && out.count == 5 && out.text == "xxxxx",
+                        "regex '.' is byte-oriented (documented limit; 1+3+1 bytes)");
+        out = editor::replace_all_matches("a", "a", true, false, "$1");
+        SELF_TEST_CHECK("replace", out.ok && out.text == "$1" && out.count == 1, "literal mode keeps $1 literal");
+        out = editor::replace_all_matches("aaaaaa", "a", true, false, "x", 5);
+        SELF_TEST_CHECK("replace", !out.ok && out.truncated && out.count == 0 && out.text == "aaaaaa" && out.error.find("too many matches") != std::string::npos,
+                        "literal replace-all over cap refuses without partial edit");
+        out = editor::replace_all_matches("123456", "\\d", true, true, "x", 5);
+        SELF_TEST_CHECK("replace", !out.ok && out.truncated && out.text == "123456" && out.error.find("too many matches") != std::string::npos,
+                        "regex replace-all over cap refuses without partial edit");
+        out = editor::replace_all_matches("12345", "\\d", true, true, "x", 5);
+        SELF_TEST_CHECK("replace", out.ok && out.count == 5 && out.text == "xxxxx", "replace-all at exact cap succeeds");
+        out = editor::replace_all_matches("abc", "x", true, false, "y");
+        SELF_TEST_CHECK("replace", !out.ok && out.text == "abc" && out.error == "no matches", "replace-all with no matches refused");
+        out = editor::replace_all_matches("abc", "", true, false, "y");
+        SELF_TEST_CHECK("replace", !out.ok && out.text == "abc" && out.error == "empty query", "replace-all empty query refused");
+        out = editor::replace_all_matches("ab", "(a)", true, true, "$3");
+        SELF_TEST_CHECK("replace", !out.ok && out.text == "ab" && out.error.find("invalid replacement template") == 0, "replace-all invalid template refused");
+        out = editor::replace_all_matches("ab", "(", true, true, "x");
+        SELF_TEST_CHECK("replace", !out.ok && out.text == "ab" && !out.error.empty(), "replace-all invalid regex refused");
+    }
+
+    // ---- FindState: regex mode, invalid regex, caps and 1/5000+ label ----
+    {
+        editor::FindState find;
+        find.query = "ALPHA";
+        find.case_sensitive = true;
+        find.regex_mode = false;
+        SELF_TEST_CHECK("replace", editor::refresh_find(find, "alpha Alpha") == 0 && find.current == -1, "literal case-sensitive baseline");
+        find.case_sensitive = false;
+        SELF_TEST_CHECK("replace", editor::refresh_find(find, "alpha Alpha") == 2 && find.current == 0 && find.regex_error.empty(), "literal case-insensitive baseline");
+        find.regex_mode = true;
+        find.query = "a.*a";
+        SELF_TEST_CHECK("replace", editor::refresh_find(find, "alpha alpha") == 1 && find.current == 0 && !find.matches_truncated && editor::count_label(find) == "1/1",
+                        "regex query refresh");
+        find.query = "(";
+        SELF_TEST_CHECK("replace", editor::refresh_find(find, "alpha") == 0 && find.current == -1 && !find.regex_error.empty() && !find.regex_error_code.empty() &&
+                                     editor::count_label(find) == "0/0" && !find.matches_truncated,
+                        "invalid regex empties matches and reports the error");
+        find.query = "a*";
+        SELF_TEST_CHECK("replace", editor::refresh_find(find, "bc") == 3 && find.current == 0 && find.regex_error.empty() && editor::count_label(find) == "1/3",
+                        "zero-width regex in FindState");
+        find.regex_mode = false;
+        find.query = "a";
+        find.case_sensitive = true;
+        const std::string many(5001, 'a');
+        SELF_TEST_CHECK("replace", editor::refresh_find(find, many) == 5000 && find.matches_truncated && find.current == 0 && editor::count_label(find) == "1/5000+",
+                        "literal matches capped at 5000 with 1/5000+ label");
+        find.query = "aa";
+        SELF_TEST_CHECK("replace", editor::refresh_find(find, std::string(10002, 'a')) == 5000 && find.matches_truncated, "literal cap at exactly 5000 matches");
+        find.query = "a";
+        SELF_TEST_CHECK("replace", editor::refresh_find(find, std::string(5000, 'a')) == 5000 && !find.matches_truncated && editor::count_label(find) == "1/5000",
+                        "exactly 5000 matches is not truncated");
+        find.regex_mode = true;
+        find.query = ".";
+        SELF_TEST_CHECK("replace", editor::refresh_find(find, std::string(5001, 'b')) == 5000 && find.matches_truncated, "regex matches capped at 5000");
+        editor::reset_find(find);
+        SELF_TEST_CHECK("replace", find.regex_mode == false && find.replace_text.empty() && find.regex_error.empty() && !find.matches_truncated &&
+                                     find.replace_notice.empty() && !find.replace_notice_error,
+                        "reset_find clears regex/replace state");
+    }
+    return true;
+}
+
+// State-level replace/regex fixtures under .work/workbench-selftest/replace-mod:
+// Manifest mod.ini (literal replace, undo/redo, regex $1, replace-all) and
+// Files main.lua (edit/preview selection, literal + regex replace-current,
+// replace-all one-step undo, $&, invalid regex/template, zero-width, read-only
+// >96KB refusal, binary refusal, empty file, 5000-match cap).  Cleans up and
+// restores the real examples selection.
+bool self_test_replace_state(AppState& state, const fs::path& selftest_dir) {
+    std::error_code ec;
+    const fs::path mod = selftest_dir / "replace-mod";
+    fs::remove_all(mod, ec);
+    fs::create_directories(mod, ec);
+    const std::string mod_ini =
+        "[mod]\nid = replace-mod\nname = Replace Test\nversion = 1.0.0\napi = 1\ngame = 1.4.0\nkind = lua\nlua = main.lua\n";
+    const std::string main_lua =
+        "-- replace fixture\n"
+        "local first_frame = true\n"
+        "if first_frame then\n"
+        "  first_frame = false\n"
+        "end\n"
+        "local id = 'greet'\n"
+        "local id2 = 'tone'\n"
+        "local alpha = 1\n"
+        "local tag = 'g(1)'\n";
+    std::string big;
+    big.reserve(120 * 1024);
+    for (int i = 0; i < 4300; ++i) {
+        big += "-- big replace fixture alpha line ";
+        big += std::to_string(i);
+        big += "\n";
+    }
+    std::string binary = "-- binary replace fixture\n";
+    binary.push_back('\0');
+    binary += "alpha hidden";
+    std::string many;
+    many.reserve(12000);
+    for (int i = 0; i < 5005; ++i) many += "x\n";
+    write_text_file(mod / "mod.ini", mod_ini);
+    write_text_file(mod / "main.lua", main_lua);
+    write_text_file(mod / "big.lua", big);
+    write_text_file(mod / "blob.lua", binary);
+    write_text_file(mod / "many.lua", many);
+    write_text_file(mod / "empty.lua", "");
+
+    auto replace_first = [](std::string text, const std::string& from, const std::string& to) {
+        const std::size_t pos = text.find(from);
+        if (pos != std::string::npos) text.replace(pos, from.size(), to);
+        return text;
+    };
+    auto replace_all_literal = [](std::string text, const std::string& from, const std::string& to) {
+        std::size_t pos = 0;
+        while ((pos = text.find(from, pos)) != std::string::npos) {
+            text.replace(pos, from.size(), to);
+            pos += to.size();
+        }
+        return text;
+    };
+    auto log_has = [&](const char* needle) { return state.log.find(needle) != std::string::npos; };
+
+    const std::vector<std::string> saved_mods = state.mods;
+    const int saved_selected = state.selected;
+    const std::string saved_file = state.selected_file;
+    const std::string saved_status = state.status;
+    state.mods.push_back(mod.u8string());
+    state.selected = static_cast<int>(state.mods.size()) - 1;
+    state.selected_file = "mod.ini";
+    load_manifest(state);
+    SELF_TEST_CHECK("replace", state.manifest_text == mod_ini && state.selected_file == "mod.ini", "replace fixture manifest loaded");
+
+    // ---- Manifest: literal replace current, undo/redo, regex $1, replace-all ----
+    {
+        state.manifest_find.query = "replace-mod";
+        state.manifest_find.replace_text = "replace-mod2";
+        state.manifest_find.regex_mode = false;
+        open_editor_find(state, state.manifest_find, manifest_find_text(state), "mod.ini");
+        SELF_TEST_CHECK("replace", state.manifest_find.open && state.manifest_find.matches.size() == 1 && state.manifest_find.current == 0 &&
+                                     state.status == "find 1/1: replace-mod",
+                        "manifest find before replace");
+        SELF_TEST_CHECK("replace", apply_editor_replace(state, state.manifest_find, "mod.ini", false, true, true), "manifest replace current succeeds");
+        SELF_TEST_CHECK("replace", state.manifest_text == replace_first(mod_ini, "id = replace-mod", "id = replace-mod2") && state.manifest_history.dirty() &&
+                                     state.manifest_history.can_undo() && state.manifest_history.undo_depth() == 1 && state.manifest_find.current == -1 &&
+                                     state.manifest_find.matches.size() == 1 && state.manifest_find.replace_notice == "replaced 1 match" &&
+                                     !state.manifest_find.replace_notice_error && state.status == "replace 1: replace-mod -> replace-mod2" &&
+                                     log_has("[replace] 1 match in mod.ini: 'replace-mod' -> 'replace-mod2' (next 0/1)"),
+                        "manifest replace updates buffer/history/notice/status/log");
+        SELF_TEST_CHECK("replace", manifest_undo_state(state) && state.manifest_text == mod_ini && !state.manifest_history.dirty(), "manifest undo restores baseline");
+        refresh_find_after_restore(state, true);
+        SELF_TEST_CHECK("replace", state.manifest_find.matches.size() == 1 && state.manifest_find.current == 0 && state.manifest_find.replace_notice.empty() &&
+                                     !state.manifest_history.dirty() && state.manifest_history.can_redo(),
+                        "manifest undo refreshes find state and clears replace notice");
+        SELF_TEST_CHECK("replace", manifest_redo_state(state) && state.manifest_text == replace_first(mod_ini, "id = replace-mod", "id = replace-mod2") &&
+                                     state.manifest_history.dirty(),
+                        "manifest redo reapplies the replace");
+        refresh_find_after_restore(state, true);
+        SELF_TEST_CHECK("replace", manifest_undo_state(state) && state.manifest_text == mod_ini && !state.manifest_history.dirty(), "manifest undo again");
+        refresh_find_after_restore(state, true);
+
+        // Regex $1 on mod.ini: id = replace-mod -> id = replace-renamed-mod.
+        state.manifest_find.query = "id = (\\w+)";
+        state.manifest_find.regex_mode = true;
+        state.manifest_find.replace_text = "id = $1-renamed";
+        open_editor_find(state, state.manifest_find, manifest_find_text(state), "mod.ini");
+        SELF_TEST_CHECK("replace", state.manifest_find.matches.size() == 1 && state.manifest_find.regex_error.empty() && state.status == "find 1/1: id = (\\w+)",
+                        "manifest regex find");
+        SELF_TEST_CHECK("replace", apply_editor_replace(state, state.manifest_find, "mod.ini", false, true, true), "manifest regex $1 replace succeeds");
+        SELF_TEST_CHECK("replace", state.manifest_text == replace_first(mod_ini, "id = replace-mod", "id = replace-renamed-mod") && state.manifest_history.dirty() &&
+                                     state.manifest_history.undo_depth() == 1 && state.manifest_find.current == -1 &&
+                                     state.status == "replace 1: id = (\\w+) -> id = $1-renamed",
+                        "manifest regex $1 expands and advances past the replacement");
+        SELF_TEST_CHECK("replace", manifest_undo_state(state) && state.manifest_text == mod_ini && !state.manifest_history.dirty(), "manifest regex undo");
+        refresh_find_after_restore(state, true);
+
+        // Literal replace-all on mod.ini: 3 ones -> 9, one undo step.
+        state.manifest_find.query = "1";
+        state.manifest_find.regex_mode = false;
+        state.manifest_find.replace_text = "9";
+        open_editor_find(state, state.manifest_find, manifest_find_text(state), "mod.ini");
+        SELF_TEST_CHECK("replace", state.manifest_find.matches.size() == 3 && state.manifest_find.current == 0, "manifest replace-all find");
+        SELF_TEST_CHECK("replace", apply_editor_replace(state, state.manifest_find, "mod.ini", true, true, true), "manifest replace-all succeeds");
+        SELF_TEST_CHECK("replace", state.manifest_text == replace_all_literal(mod_ini, "1", "9") && state.manifest_history.dirty() && state.manifest_history.undo_depth() == 1 &&
+                                     state.manifest_find.matches.empty() && state.manifest_find.current == -1 &&
+                                     state.manifest_find.replace_notice == "replaced all 3 matches" && state.status == "replace all 3: 1 -> 9" &&
+                                     log_has("[replace] all 3 in mod.ini: '1' -> '9'"),
+                        "manifest replace-all updates one snapshot/notice/status/log");
+        SELF_TEST_CHECK("replace", manifest_undo_state(state) && state.manifest_text == mod_ini && !state.manifest_history.dirty(), "manifest replace-all undo restores baseline");
+        refresh_find_after_restore(state, true);
+        SELF_TEST_CHECK("replace", state.manifest_find.matches.size() == 3 && state.manifest_find.current == 0 && state.manifest_find.replace_notice.empty() &&
+                                     state.manifest_history.undo_depth() == 0,
+                        "manifest replace-all undo brings all 3 matches back in one step");
+    }
+
+    // ---- Files editable main.lua: literal replace current (edit + preview selection) ----
+    state.selected_file = "main.lua";
+    load_file_preview(state);
+    SELF_TEST_CHECK("replace", state.file_editable && state.file_edit == main_lua && !state.file_modified && state.file_history.size() == 1 &&
+                                 !state.file_find.open && state.file_find.query.empty(),
+                    "replace fixture file load resets state");
+    {
+        state.file_find.query = "local";
+        state.file_find.replace_text = "let";
+        state.file_find.regex_mode = false;
+        open_editor_find(state, state.file_find, file_find_text(state), "main.lua");
+        SELF_TEST_CHECK("replace", state.file_find.matches.size() == 5 && state.file_find.current == 0 && state.status == "find 1/5: local", "main.lua 5 local matches");
+        SELF_TEST_CHECK("replace", apply_editor_replace(state, state.file_find, "main.lua", false, false, true), "file replace-current succeeds");
+        const std::string expected = replace_first(main_lua, "local", "let");
+        SELF_TEST_CHECK("replace", state.file_edit == expected && state.file_preview == expected && state.file_modified && state.file_history.dirty() &&
+                                     state.file_history.undo_depth() == 1 && state.file_find.matches.size() == 4 && state.file_find.current == 0 &&
+                                     state.file_find.select_start == static_cast<long>(state.file_find.matches[0].start) &&
+                                     state.file_find.select_end == static_cast<long>(state.file_find.matches[0].start + 5) && state.file_find.scroll_to_match &&
+                                     state.file_find.replace_notice == "replaced 1 match" && state.status == "replace 1: local -> let" &&
+                                     log_has("[replace] 1 match in main.lua: 'local' -> 'let' (next 1/4)"),
+                        "file replace-current updates buffer/history/next-selection/notice/status/log");
+        SELF_TEST_CHECK("replace", file_undo_state(state) && state.file_edit == main_lua && state.file_preview == main_lua && !state.file_modified &&
+                                     !state.file_history.dirty() && state.file_history.undo_depth() == 0 && state.file_history.can_redo(),
+                        "file undo restores pre-replace baseline");
+        refresh_find_after_restore(state, false);
+        SELF_TEST_CHECK("replace", state.file_find.matches.size() == 5 && state.file_find.current == 0 && state.file_find.select_start == -1 &&
+                                     state.file_find.replace_notice.empty() && state.file_find.scroll_to_match,
+                        "file undo refreshes matches/current, queues preview scroll, clears notice");
+        SELF_TEST_CHECK("replace", file_redo_state(state) && state.file_edit == expected && state.file_modified, "file redo reapplies the replace");
+        refresh_find_after_restore(state, false);
+        SELF_TEST_CHECK("replace", state.file_find.matches.size() == 4 && state.file_find.current == 0 && state.file_find.select_start == -1,
+                        "file redo refreshes matches (no editor selection in preview)");
+        SELF_TEST_CHECK("replace", file_undo_state(state) && state.file_edit == main_lua && !state.file_modified, "file undo again");
+        refresh_find_after_restore(state, false);
+
+        // Preview-mode replace (editor_visible=false): overlay scroll only, no InputText selection.
+        open_editor_find(state, state.file_find, file_find_text(state), "main.lua");
+        SELF_TEST_CHECK("replace", apply_editor_replace(state, state.file_find, "main.lua", false, false, false), "preview-mode replace-current succeeds");
+        SELF_TEST_CHECK("replace", state.file_edit == expected && state.file_find.matches.size() == 4 && state.file_find.current == 0 &&
+                                     state.file_find.select_start == -1 && state.file_find.select_end == -1 && state.file_find.scroll_to_match,
+                        "preview-mode replace advances current/scroll but queues no editor selection");
+        SELF_TEST_CHECK("replace", file_undo_state(state) && state.file_edit == main_lua && !state.file_modified, "undo preview-mode replace");
+        refresh_find_after_restore(state, false);
+    }
+
+    // ---- regex $1 / $& / zero-width / invalid regex + template / cap / read-only ----
+    load_file_preview(state);
+    SELF_TEST_CHECK("replace", state.file_edit == main_lua && !state.file_modified && state.file_history.size() == 1, "reload main.lua before regex tests");
+    {
+        // regex $1 replace-current: first_frame -> first_frame_ready; current advances to line 2.
+        state.file_find.query = "(first_frame)";
+        state.file_find.regex_mode = true;
+        state.file_find.replace_text = "$1_ready";
+        open_editor_find(state, state.file_find, file_find_text(state), "main.lua");
+        SELF_TEST_CHECK("replace", state.file_find.matches.size() == 3 && state.file_find.regex_error.empty() && state.file_find.current == 0 &&
+                                     state.status == "find 1/3: (first_frame)",
+                        "main.lua regex find 3 matches");
+        SELF_TEST_CHECK("replace", apply_editor_replace(state, state.file_find, "main.lua", false, false, false), "regex $1 replace-current succeeds");
+        const std::string expected = replace_first(main_lua, "first_frame", "first_frame_ready");
+        SELF_TEST_CHECK("replace", state.file_edit == expected && state.file_preview == expected && state.file_modified &&
+                                     state.file_find.matches.size() == 3 && state.file_find.current == 1 && state.file_find.select_start == -1 &&
+                                     state.file_find.scroll_to_match && state.status == "replace 1: (first_frame) -> $1_ready" &&
+                                     state.file_find.replace_notice == "replaced 1 match" &&
+                                     log_has("[replace] 1 match in main.lua: '(first_frame)' -> '$1_ready' (next 2/3)"),
+                        "regex $1 replace expands, keeps matches, advances to the next match (2/3)");
+        SELF_TEST_CHECK("replace", file_undo_state(state) && state.file_edit == main_lua && !state.file_modified && state.file_history.undo_depth() == 0,
+                        "undo regex $1 replace");
+        refresh_find_after_restore(state, false);
+        SELF_TEST_CHECK("replace", state.file_find.matches.size() == 3 && state.file_find.current == 1 && state.file_find.replace_notice.empty(),
+                        "undo refreshes regex matches and keeps the still-valid current index (line 2)");
+
+        // regex $& replace-current on alpha: alpha -> [alpha]; the only match is consumed.
+        state.file_find.query = "alpha";
+        state.file_find.regex_mode = true;
+        state.file_find.replace_text = "[$&]";
+        open_editor_find(state, state.file_find, file_find_text(state), "main.lua");
+        SELF_TEST_CHECK("replace", state.file_find.matches.size() == 1 && state.file_find.current == 0, "regex alpha find");
+        SELF_TEST_CHECK("replace", apply_editor_replace(state, state.file_find, "main.lua", false, false, false), "regex $& replace-current succeeds");
+        SELF_TEST_CHECK("replace", state.file_edit == replace_first(main_lua, "alpha", "[alpha]") && state.file_modified && state.file_find.matches.size() == 1 &&
+                                     state.file_find.current == -1 && editor::count_label(state.file_find) == "0/1" && state.status == "replace 1: alpha -> [$&]",
+                        "regex $& whole-match expansion and no-next current (0/1)");
+        SELF_TEST_CHECK("replace", file_undo_state(state) && state.file_edit == main_lua && !state.file_modified, "undo regex $& replace");
+        refresh_find_after_restore(state, false);
+
+        // Invalid regex: literal "(" matches the fixture's g(1); switching to regex makes it invalid.
+        state.file_find.regex_mode = false;
+        state.file_find.query = "(";
+        state.file_find.replace_text = "x";
+        open_editor_find(state, state.file_find, file_find_text(state), "main.lua");
+        SELF_TEST_CHECK("replace", state.file_find.matches.size() == 1 && state.file_find.regex_error.empty() && state.status == "find 1/1: (",
+                        "literal '(' still matches before the regex toggle");
+        state.file_find.regex_mode = true;
+        open_editor_find(state, state.file_find, file_find_text(state), "main.lua");
+        SELF_TEST_CHECK("replace", state.file_find.matches.empty() && state.file_find.current == -1 && !state.file_find.regex_error.empty() &&
+                                     state.status == "find regex invalid" && state.file_find.jump_level == 2 && state.file_find.jump_message == "invalid regex" &&
+                                     log_has("[find] invalid regex in main.lua: error_paren"),
+                        "regex toggle on '(' -> red invalid-regex state, no matches");
+        const std::size_t log_len_before = state.log.size();
+        apply_find_step(state, state.file_find, file_find_text(state), "main.lua", 1, true);
+        SELF_TEST_CHECK("replace", state.status == "find regex invalid" && state.file_find.select_start == -1 && state.file_find.current == -1 &&
+                                     state.log.size() > log_len_before && log_has("[find] invalid regex in main.lua"),
+                        "stepping an invalid regex reports the error and queues no selection");
+        SELF_TEST_CHECK("replace", !apply_editor_replace(state, state.file_find, "main.lua", false, false, true) &&
+                                     !apply_editor_replace(state, state.file_find, "main.lua", true, false, true) &&
+                                     state.file_edit == main_lua && !state.file_modified && state.file_history.undo_depth() == 0 &&
+                                     state.file_find.replace_notice_error && state.file_find.replace_notice.find("invalid regex") != std::string::npos &&
+                                     state.status == "replace regex invalid" && log_has("[replace]"),
+                        "replace refused while regex is invalid: no edits, no history, red notice");
+
+        // Invalid replacement templates are rejected before any edit.
+        state.file_find.regex_mode = true;
+        state.file_find.query = "(first_frame)";
+        state.file_find.replace_text = "$2";
+        open_editor_find(state, state.file_find, file_find_text(state), "main.lua");
+        SELF_TEST_CHECK("replace", state.file_find.matches.size() == 3 && state.file_find.regex_error.empty(), "regex find valid before invalid template");
+        SELF_TEST_CHECK("replace", !apply_editor_replace(state, state.file_find, "main.lua", true, false, true) &&
+                                     !apply_editor_replace(state, state.file_find, "main.lua", false, false, true) &&
+                                     state.file_edit == main_lua && !state.file_modified && state.file_history.undo_depth() == 0 &&
+                                     state.file_find.replace_notice.find("invalid replacement template") == 0 &&
+                                     state.file_find.replace_notice.find("group $2") != std::string::npos &&
+                                     state.status == "replace template invalid" && state.log.find("[replace] invalid replacement template") != std::string::npos,
+                        "invalid replacement template $2 rejected with no edit/history");
+        state.file_find.replace_text = "$0";
+        open_editor_find(state, state.file_find, file_find_text(state), "main.lua");
+        SELF_TEST_CHECK("replace", !apply_editor_replace(state, state.file_find, "main.lua", true, false, true) && state.file_edit == main_lua &&
+                                     state.file_find.replace_notice.find("unsupported '$0'") != std::string::npos && state.status == "replace template invalid",
+                        "$0 template rejected with red notice, no edit");
+        state.file_find.replace_text = "abc$";
+        open_editor_find(state, state.file_find, file_find_text(state), "main.lua");
+        SELF_TEST_CHECK("replace", !apply_editor_replace(state, state.file_find, "main.lua", true, false, true) && state.file_edit == main_lua &&
+                                     state.file_find.replace_notice.find("dangling '$'") != std::string::npos,
+                        "dangling $ template rejected with red notice, no edit");
+
+        // Zero-width regex replace-all: ^ inserts the prefix once at the text start.
+        state.file_find.query = "^";
+        state.file_find.replace_text = "-- ";
+        open_editor_find(state, state.file_find, file_find_text(state), "main.lua");
+        SELF_TEST_CHECK("replace", state.file_find.matches.size() == 1 && state.file_find.matches[0].length == 0 && state.file_find.current == 0,
+                        "zero-width ^ find");
+        SELF_TEST_CHECK("replace", apply_editor_replace(state, state.file_find, "main.lua", true, false, false), "zero-width replace-all succeeds (no loop)");
+        SELF_TEST_CHECK("replace", state.file_edit == "-- " + main_lua && state.file_modified && state.file_history.undo_depth() == 1 &&
+                                     state.file_find.matches.size() == 1 && state.file_find.current == 0 &&
+                                     state.file_find.replace_notice == "replaced all 1 matches" &&
+                                     state.status == "replace all 1: ^ -> -- ",
+                        "zero-width ^ replace-all inserts once and advances to the new match");
+        SELF_TEST_CHECK("replace", file_undo_state(state) && state.file_edit == main_lua && !state.file_modified, "undo zero-width replace-all");
+        refresh_find_after_restore(state, false);
+
+        // Literal replace-all: 4 local -> let in one undo step.
+        state.file_find.regex_mode = false;
+        state.file_find.query = "local";
+        state.file_find.replace_text = "let";
+        open_editor_find(state, state.file_find, file_find_text(state), "main.lua");
+        SELF_TEST_CHECK("replace", state.file_find.matches.size() == 5, "literal replace-all find");
+        SELF_TEST_CHECK("replace", apply_editor_replace(state, state.file_find, "main.lua", true, false, false), "literal replace-all succeeds");
+        const std::string all_expected = replace_all_literal(main_lua, "local", "let");
+        SELF_TEST_CHECK("replace", state.file_edit == all_expected && state.file_preview == all_expected && state.file_modified &&
+                                     state.file_history.undo_depth() == 1 && state.file_history.size() == 2 && state.file_find.matches.empty() &&
+                                     state.file_find.current == -1 && state.file_find.replace_notice == "replaced all 5 matches" &&
+                                     state.status == "replace all 5: local -> let" &&
+                                     log_has("[replace] all 5 in main.lua: 'local' -> 'let'"),
+                        "literal replace-all: one snapshot, 5 matches gone, notice/status/log");
+        SELF_TEST_CHECK("replace", file_undo_state(state) && state.file_edit == main_lua && !state.file_modified && state.file_history.undo_depth() == 0 &&
+                                     state.file_history.can_redo(),
+                        "single undo restores all 4 replaced matches");
+        refresh_find_after_restore(state, false);
+        SELF_TEST_CHECK("replace", state.file_find.matches.size() == 5 && state.file_find.current == 0 && state.file_find.replace_notice.empty() &&
+                                     state.file_find.scroll_to_match,
+                        "undoing replace-all brings the matches back and clears the notice");
+
+        // Empty replacement deletes the match.
+        state.file_find.query = "alpha";
+        state.file_find.replace_text = "";
+        open_editor_find(state, state.file_find, file_find_text(state), "main.lua");
+        SELF_TEST_CHECK("replace", apply_editor_replace(state, state.file_find, "main.lua", false, false, false), "empty replacement delete succeeds");
+        SELF_TEST_CHECK("replace", state.file_edit == replace_first(main_lua, "alpha", "") && state.file_modified && state.file_find.matches.empty() &&
+                                     state.file_find.current == -1 && state.file_find.replace_notice == "replaced 1 match",
+                        "empty replacement deletes the current match (allowed)");
+        SELF_TEST_CHECK("replace", file_undo_state(state) && state.file_edit == main_lua && !state.file_modified, "undo empty replacement");
+        refresh_find_after_restore(state, false);
+    }
+
+    // ---- read-only >96KB preview: replace refused, nothing changes ----
+    state.selected_file = "big.lua";
+    load_file_preview(state);
+    SELF_TEST_CHECK("replace", !state.file_editable && file_preview_is_text(state) && state.file_highlight_view && file_find_text(state).size() > 96 * 1024,
+                    "big.lua loads as read-only text preview");
+    {
+        state.file_find.query = "alpha";
+        state.file_find.replace_text = "beta";
+        state.file_find.regex_mode = false;
+        open_editor_find(state, state.file_find, file_find_text(state), "big.lua");
+        SELF_TEST_CHECK("replace", state.file_find.matches.size() > 1000 && state.file_find.current == 0, "read-only preview finds matches");
+        const std::string preview_before = state.file_preview;
+        const std::string edit_before = state.file_edit;
+        SELF_TEST_CHECK("replace", !apply_editor_replace(state, state.file_find, "big.lua", false, false, false) &&
+                                     !apply_editor_replace(state, state.file_find, "big.lua", true, false, false) &&
+                                     state.file_preview == preview_before && state.file_edit == edit_before && state.file_find.matches.size() > 1000 &&
+                                     state.file_history.size() == 1 && state.file_history.undo_depth() == 0 && !state.file_modified &&
+                                     state.file_find.replace_notice_error &&
+                                     state.file_find.replace_notice.find("read-only") != std::string::npos && state.status == "replace unavailable" &&
+                                     log_has("[replace] read-only preview"),
+                        "read-only >96KB preview refuses replace with a red notice and no buffer/history change");
+    }
+
+    // ---- binary (NUL): not searchable/copyable, replace refused ----
+    state.selected_file = "blob.lua";
+    load_file_preview(state);
+    SELF_TEST_CHECK("replace", !state.file_editable && !file_preview_is_text(state) && file_find_text(state).empty(), "binary file has no searchable text");
+    {
+        state.file_find.query = "alpha";
+        state.file_find.replace_text = "beta";
+        state.file_find.regex_mode = false;
+        open_editor_find(state, state.file_find, file_find_text(state), "blob.lua");
+        SELF_TEST_CHECK("replace", state.file_find.matches.empty() && state.status == "find 0/0: alpha", "binary file find 0/0");
+        const std::string placeholder = state.file_preview;
+        SELF_TEST_CHECK("replace", !apply_editor_replace(state, state.file_find, "blob.lua", false, false, false) &&
+                                     !apply_editor_replace(state, state.file_find, "blob.lua", true, false, false) &&
+                                     state.file_preview == placeholder && state.file_find.replace_notice_error && state.status == "replace unavailable" &&
+                                     log_has("[replace] read-only preview"),
+                        "binary file refuses replace (not editable), placeholder untouched");
+    }
+
+    // ---- empty editable file: no matches, no edits ----
+    state.selected_file = "empty.lua";
+    load_file_preview(state);
+    SELF_TEST_CHECK("replace", state.file_editable && state.file_edit.empty() && state.file_history.size() == 1, "empty file is editable");
+    {
+        state.file_find.query = "x";
+        state.file_find.replace_text = "y";
+        state.file_find.regex_mode = false;
+        open_editor_find(state, state.file_find, file_find_text(state), "empty.lua");
+        SELF_TEST_CHECK("replace", state.file_find.matches.empty() && state.status == "find 0/0: x", "empty file find 0/0");
+        SELF_TEST_CHECK("replace", !apply_editor_replace(state, state.file_find, "empty.lua", true, false, false) &&
+                                     !apply_editor_replace(state, state.file_find, "empty.lua", false, false, false) && state.file_edit.empty() &&
+                                     state.file_history.size() == 1 && !state.file_modified &&
+                                     state.file_find.replace_notice == "no matches to replace" && state.status == "replace no matches",
+                        "replace on empty file: no matches, no edit/history");
+        state.file_find.query = "";
+        open_editor_find(state, state.file_find, file_find_text(state), "empty.lua");
+        SELF_TEST_CHECK("replace", state.status == "find 0/0" && state.file_find.replace_notice.empty(), "empty query find 0/0");
+        SELF_TEST_CHECK("replace", !apply_editor_replace(state, state.file_find, "empty.lua", true, false, false) && state.file_edit.empty() &&
+                                     state.file_history.size() == 1 && state.file_find.replace_notice == "nothing to replace (empty query)" &&
+                                     state.status == "replace no matches",
+                        "replace with empty query refused without edit");
+    }
+
+    // ---- 5000-match cap: replace-all refused, single replace allowed ----
+    state.selected_file = "many.lua";
+    load_file_preview(state);
+    SELF_TEST_CHECK("replace", state.file_editable && state.file_edit == many && state.file_history.size() == 1, "many.lua loads editable");
+    {
+        state.file_find.query = "x";
+        state.file_find.replace_text = "y";
+        state.file_find.regex_mode = false;
+        open_editor_find(state, state.file_find, file_find_text(state), "many.lua");
+        SELF_TEST_CHECK("replace", state.file_find.matches.size() == 5000 && state.file_find.matches_truncated && state.file_find.current == 0 &&
+                                     editor::count_label(state.file_find) == "1/5000+" && state.status == "find 1/5000+: x",
+                        "5005 matches capped at 5000 with truncated flag and 1/5000+ status");
+        SELF_TEST_CHECK("replace", !apply_editor_replace(state, state.file_find, "many.lua", true, false, false) &&
+                                     state.file_edit == many && state.file_history.size() == 1 && !state.file_modified &&
+                                     state.file_find.replace_notice_error && state.file_find.replace_notice.find("too many matches") != std::string::npos &&
+                                     state.status == "replace too many matches" && log_has("[replace]"),
+                        "replace-all over the 5000 cap is refused (no partial replacement)");
+        SELF_TEST_CHECK("replace", apply_editor_replace(state, state.file_find, "many.lua", false, false, false), "single replace still works over the cap");
+        SELF_TEST_CHECK("replace", state.file_edit == "y\n" + many.substr(2) && state.file_modified && state.file_history.undo_depth() == 1 &&
+                                     state.file_find.matches.size() == 5000 && state.file_find.matches_truncated && state.file_find.current == 0 &&
+                                     state.status == "replace 1: x -> y",
+                        "single replace on capped matches edits once and keeps 5000+ matches");
+        SELF_TEST_CHECK("replace", file_undo_state(state) && state.file_edit == many && !state.file_modified, "undo single replace over cap");
+        refresh_find_after_restore(state, false);
+        SELF_TEST_CHECK("replace", state.file_find.matches.size() == 5000 && state.file_find.matches_truncated && state.file_find.current == 0,
+                        "undo over cap restores capped matches");
+    }
+
+    // Cleanup + restore the real examples selection.
+    fs::remove_all(mod, ec);
+    state.mods = saved_mods;
+    state.selected = saved_selected;
+    if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) state.selected = state.mods.empty() ? -1 : 0;
+    state.selected_file = saved_file;
+    state.status = saved_status;
+    load_manifest(state);
+    return true;
+}
+
+// --------------------------------------------------------------------------- multi-file workspace search self-test
+
+// Create the .work/workbench-selftest/multfind-ws fixture: alpha (with nested
+// lib/locales files, skipped .git/.work/build/obj dirs, a binary/NUL .lua, a
+// non-text .png, a long line and many.lua), beta (case variant) and gamma (no
+// hits); `outside` is a sibling mod outside the workspace.  Also used by the
+// state/click test.
+void write_multfind_fixture(const fs::path& ws, const fs::path& outside) {
+    std::error_code ec;
+    fs::remove_all(ws, ec);
+    fs::remove_all(outside, ec);
+    fs::create_directories(ws, ec);
+    fs::create_directories(outside, ec);
+    auto put = [](const fs::path& path, const std::string& text) {
+        std::error_code sec;
+        fs::create_directories(path.parent_path(), sec);
+        write_text_file(path, text);
+    };
+    put(ws / "alpha" / "mod.ini", "[mod]\nid = alpha\nname = Alpha Mod\nversion = 1.0.0\nkind = lua\nlua = main.lua\n");
+    put(ws / "alpha" / "main.lua", "local alpha = 1\nlocal beta = 2\n-- alpha again\n");
+    put(ws / "alpha" / "lib" / "util.lua", "local alpha = 3\n");
+    put(ws / "alpha" / "locales" / "en.ini", "label.alpha = Alpha\n");
+    put(ws / "alpha" / "notes.md", "# Alpha notes\nSearch\talpha here\n");
+    put(ws / "alpha" / "data.json", "{\"alpha\": true}\n");
+    put(ws / "alpha" / "other.c", "int alpha = 1;\n");
+    put(ws / "alpha" / "other.h", "int alpha;\n");
+    put(ws / "alpha" / "other.cpp", "int alpha() { return 0; }\n");
+    put(ws / "alpha" / "readme.txt", std::string(200, 'x') + "alpha" + std::string(60, 'y') + "\n");
+    put(ws / "alpha" / "many.lua", [] {
+        std::string many;
+        many.reserve(8000);
+        for (int i = 0; i < 1005; ++i) many += "needle\n";
+        return many;
+    }());
+    put(ws / "alpha" / ".git" / "secret.lua", "alpha secret git\n");
+    put(ws / "alpha" / ".work" / "tmp.lua", "alpha secret work\n");
+    put(ws / "alpha" / "build" / "gen.lua", "alpha secret build\n");
+    put(ws / "alpha" / "obj" / "gen.lua", "alpha secret obj\n");
+    put(ws / "alpha" / "skip.png", "alpha\n");
+    std::string binary = "alpha";
+    binary.push_back('\0');
+    binary += "hidden\n";
+    put(ws / "alpha" / "binary.lua", binary);
+    put(ws / "beta" / "mod.ini", "[mod]\nid = beta\nname = Beta Mod\nversion = 1.0.0\nkind = lua\nlua = main.lua\n");
+    put(ws / "beta" / "main.lua", "local alpha = 4\nlocal ALPHA = 5\n");
+    put(ws / "gamma" / "mod.ini", "[mod]\nid = gamma\nname = Gamma Mod\nversion = 1.0.0\nkind = lua\nlua = main.lua\n");
+    put(ws / "gamma" / "main.lua", "no hit here\n");
+    put(outside / "mod.ini", "[mod]\nid = outside\nname = Outside Mod\nversion = 1.0.0\nkind = lua\nlua = main.lua\n");
+    put(outside / "main.lua", "alpha outside\n");
+}
+
+// Pure workspace-search helpers: extension/dir filters, snippet trimming /
+// UTF-8 window, file reading (binary/NUL, per-file size), the fixture scan
+// (mod/file/line/column/snippet/summary, skip dirs, binary, outside mod),
+// literal vs regex vs case, zero-width regex, invalid regex/empty query, and
+// the caps (hits/files/total bytes/per-file large) with truncated flags.
+bool self_test_search_pure() {
+    std::error_code ec;
+    const fs::path base = fs::current_path(ec) / ".work" / "workbench-selftest";
+    const fs::path ws = base / "multfind-ws";
+    const fs::path outside = base / "multfind-outside";
+    write_multfind_fixture(ws, outside);
+    auto remove_fixtures = [&] {
+        std::error_code rec;
+        fs::remove_all(ws, rec);
+        fs::remove_all(outside, rec);
+        fs::remove_all(base / "multfind-caps", rec);
+        fs::remove_all(base / "multfind-caps-mod", rec);
+        fs::remove_all(base / "multfind-hit-mod", rec);
+    };
+    auto finish = [&](bool ok) {
+        remove_fixtures();
+        return ok;
+    };
+    auto put = [](const fs::path& path, const std::string& text) {
+        std::error_code sec;
+        fs::create_directories(path.parent_path(), sec);
+        write_text_file(path, text);
+    };
+    const std::vector<std::string> mods = {(ws / "alpha").u8string(), (ws / "beta").u8string(), (ws / "gamma").u8string(), outside.u8string()};
+
+    // ---- filters ----
+    SELF_TEST_CHECK("multfind", editor::search_extension_allowed("a.lua") && editor::search_extension_allowed("a.ini") && editor::search_extension_allowed("a.json") &&
+                                   editor::search_extension_allowed("a.c") && editor::search_extension_allowed("a.h") && editor::search_extension_allowed("a.cpp") &&
+                                   editor::search_extension_allowed("a.md") && editor::search_extension_allowed("a.txt") && editor::search_extension_allowed("A.LUA"),
+                    "allowed search extensions");
+    SELF_TEST_CHECK("multfind", !editor::search_extension_allowed("a.png") && !editor::search_extension_allowed("a.rs") && !editor::search_extension_allowed("a.toml") &&
+                                   !editor::search_extension_allowed("a.jsonc") && !editor::search_extension_allowed("a") && !editor::search_extension_allowed("a.lua.bak"),
+                    "rejected search extensions");
+    SELF_TEST_CHECK("multfind", editor::search_dir_skipped(".git") && editor::search_dir_skipped(".work") && editor::search_dir_skipped("build") &&
+                                   editor::search_dir_skipped("obj") && editor::search_dir_skipped("node_modules") && editor::search_dir_skipped("target") &&
+                                   editor::search_dir_skipped("Target") && editor::search_dir_skipped("__pycache__") && editor::search_dir_skipped("dist") &&
+                                   !editor::search_dir_skipped("src") && !editor::search_dir_skipped("locales") && !editor::search_dir_skipped("lib"),
+                    "skipped directory names (case-insensitive)");
+
+    // ---- snippet construction ----
+    {
+        SELF_TEST_CHECK("multfind", editor::make_search_snippet("plain line", 0) == "plain line", "short snippet unchanged");
+        SELF_TEST_CHECK("multfind", editor::make_search_snippet("tab\there\r", 0) == "tab here", "snippet expands tab to one space and strips CR");
+        const std::string long_line = std::string(200, 'x') + "alpha" + std::string(60, 'y');
+        const std::string snip = editor::make_search_snippet(long_line, 200);
+        SELF_TEST_CHECK("multfind", snip.size() <= 190 && snip.find("alpha") != std::string::npos && snip.rfind("\xE2\x80\xA6", 0) == 0,
+                        "long-line snippet is a <=180-byte '…' window containing the match");
+        SELF_TEST_CHECK("multfind", editor::make_search_snippet(long_line, 0).size() <= 190 && editor::make_search_snippet(long_line, 0).size() > 180 &&
+                                     editor::make_search_snippet(long_line, 0).find("alpha") == std::string::npos,
+                        "long-line snippet from the start keeps <=180 bytes + ellipsis (no window shift)");
+        std::string cjk;
+        for (int i = 0; i < 80; ++i) cjk += "中";  // 240 bytes, no spaces
+        const std::string cjk_snip = editor::make_search_snippet(cjk + "tail", cjk.size());
+        auto valid_utf8 = [](const std::string& s) {
+            for (std::size_t i = 0; i < s.size();) {
+                const unsigned char c = static_cast<unsigned char>(s[i]);
+                std::size_t need = 0;
+                if (c < 0x80) need = 0;
+                else if ((c & 0xE0) == 0xC0) need = 1;
+                else if ((c & 0xF0) == 0xE0) need = 2;
+                else if ((c & 0xF8) == 0xF0) need = 3;
+                else return false;
+                if (i + need >= s.size() + 0 && need > 0 && i + need > s.size() - 1) return false;
+                for (std::size_t k = 1; k <= need; ++k) {
+                    if (i + k >= s.size() || (static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) return false;
+                }
+                i += need + 1;
+            }
+            return true;
+        };
+        SELF_TEST_CHECK("multfind", valid_utf8(cjk_snip) && cjk_snip.find("tail") != std::string::npos && cjk_snip.rfind("\xE2\x80\xA6", 0) == 0,
+                        "CJK long-line snippet keeps UTF-8 boundaries");
+    }
+
+    // ---- file reading: binary/NUL, per-file size, unreadable ----
+    {
+        auto read = editor::read_search_text_file(ws / "alpha" / "main.lua", editor::kSearchMaxFileBytes);
+        SELF_TEST_CHECK("multfind", read.ok && !read.binary && !read.too_large && read.text == "local alpha = 1\nlocal beta = 2\n-- alpha again\n", "read text file");
+        read = editor::read_search_text_file(ws / "alpha" / "binary.lua", editor::kSearchMaxFileBytes);
+        SELF_TEST_CHECK("multfind", !read.ok && read.binary && read.text.empty(), "NUL file is binary, text discarded");
+        read = editor::read_search_text_file(ws / "alpha" / "main.lua", 8);
+        SELF_TEST_CHECK("multfind", !read.ok && read.too_large && read.text.empty(), "file over the byte cap is too_large");
+        read = editor::read_search_text_file(base / "multfind-missing-file", editor::kSearchMaxFileBytes);
+        SELF_TEST_CHECK("multfind", !read.ok && !read.binary && !read.too_large && !read.error.empty(), "missing file reports an error");
+    }
+
+    // ---- literal scan on the fixture (case-insensitive / case-sensitive) ----
+    {
+        const auto result = editor::run_workspace_search(ws.u8string(), mods, "alpha", false, false);
+        SELF_TEST_CHECK("multfind", result.ok && !result.truncated && result.hits.size() == 16 && result.files_scanned == 15 && result.files_matched == 11 &&
+                                       result.mods_matched == 2 && result.skipped_binary == 1 && result.skipped_outside == 1 && result.skipped_large == 0 &&
+                                       result.skipped_unreadable == 0,
+                        "fixture scan: 16 hits / 11 files / 2 mods / 15 scanned; binary + outside skipped; not truncated");
+        auto find_hit = [&](const char* mod_label, const char* file, std::size_t line) -> const editor::SearchHit* {
+            for (const auto& hit : result.hits) {
+                if (hit.mod_label == mod_label && hit.file == file && hit.line == line) return &hit;
+            }
+            return nullptr;
+        };
+        const editor::SearchHit* main_hit = find_hit("alpha", "main.lua", 2);
+        SELF_TEST_CHECK("multfind", main_hit != nullptr && main_hit->column == 3 && main_hit->length == 5 && main_hit->snippet == "-- alpha again" &&
+                                     main_hit->mod_path == (ws / "alpha").u8string(),
+                        "hit carries mod path/label, file, 0-based line/column, length and snippet");
+        const editor::SearchHit* ini_hit = find_hit("alpha", "mod.ini", 1);
+        SELF_TEST_CHECK("multfind", ini_hit != nullptr && ini_hit->column == 5 && ini_hit->snippet == "id = alpha", "mod.ini hit");
+        const editor::SearchHit* notes_hit = find_hit("alpha", "notes.md", 1);
+        SELF_TEST_CHECK("multfind", notes_hit != nullptr && notes_hit->column == 7 && notes_hit->snippet == "Search alpha here", "tab snippet normalization in hit");
+        const editor::SearchHit* readme_hit = find_hit("alpha", "readme.txt", 0);
+        SELF_TEST_CHECK("multfind", readme_hit != nullptr && readme_hit->column == 200 && readme_hit->snippet.size() <= 190 &&
+                                     readme_hit->snippet.find("alpha") != std::string::npos && readme_hit->snippet.rfind("\xE2\x80\xA6", 0) == 0,
+                        "long-line hit keeps a windowed snippet around column 200");
+        bool skipped_dir_hit = false;
+        bool outside_hit = false;
+        for (const auto& hit : result.hits) {
+            if (hit.file.find(".git/") != std::string::npos || hit.file.find(".work/") != std::string::npos || hit.file.find("build/") != std::string::npos ||
+                hit.file.find("obj/") != std::string::npos || hit.file == "binary.lua" || hit.file == "skip.png" || hit.file == "many.lua")
+                skipped_dir_hit = true;
+            if (hit.mod_label == "outside" || hit.mod_path == outside.u8string()) outside_hit = true;
+        }
+        SELF_TEST_CHECK("multfind", !skipped_dir_hit && !outside_hit, "no hits from skipped dirs, binary, non-text or outside-workspace mods");
+
+        const auto sensitive = editor::run_workspace_search(ws.u8string(), mods, "ALPHA", false, true);
+        SELF_TEST_CHECK("multfind", sensitive.ok && sensitive.hits.size() == 1 && sensitive.hits[0].mod_label == "beta" && sensitive.hits[0].file == "main.lua" &&
+                                       sensitive.hits[0].line == 1 && sensitive.hits[0].column == 6 && sensitive.hits[0].snippet == "local ALPHA = 5" &&
+                                       sensitive.files_matched == 1 && sensitive.mods_matched == 1 && !sensitive.truncated,
+                        "case-sensitive scan finds only the exact ALPHA in beta/main.lua:2");
+        const auto lower = editor::run_workspace_search(ws.u8string(), mods, "alpha", false, true);
+        SELF_TEST_CHECK("multfind", lower.ok && lower.hits.size() == 12 && lower.files_matched == 11 && lower.mods_matched == 2,
+                        "case-sensitive lowercase alpha hits 12 matches in 11 files (no ALPHA/Alpha)");
+    }
+
+    // ---- regex scan, zero-width regex, invalid regex / empty query / workspace ----
+    {
+        auto result = editor::run_workspace_search(ws.u8string(), mods, "alpha\\s*=\\s*\\d+", true, true);
+        SELF_TEST_CHECK("multfind", result.ok && result.hits.size() == 4 && result.files_matched == 4 && result.mods_matched == 2 && !result.truncated,
+                        "regex + case scan finds 4 lowercase assignments in 4 files across 2 mods");
+        bool has_c = false;
+        for (const auto& hit : result.hits) {
+            if (hit.mod_label == "alpha" && hit.file == "other.c" && hit.line == 0 && hit.snippet == "int alpha = 1;") has_c = true;
+        }
+        SELF_TEST_CHECK("multfind", has_c, "regex hit carries the matched line snippet");
+        result = editor::run_workspace_search(ws.u8string(), mods, "alpha\\s*=\\s*\\d+", true, false);
+        bool has_beta_upper = false;
+        for (const auto& hit : result.hits) {
+            if (hit.mod_label == "beta" && hit.file == "main.lua" && hit.line == 1 && hit.snippet == "local ALPHA = 5") has_beta_upper = true;
+        }
+        SELF_TEST_CHECK("multfind", result.ok && result.hits.size() == 5 && result.files_matched == 4 && result.mods_matched == 2 && has_beta_upper,
+                        "regex icase scan also matches ALPHA (5 hits)");
+
+        result = editor::run_workspace_search(ws.u8string(), mods, "^", true, true);
+        SELF_TEST_CHECK("multfind", result.ok && !result.truncated && result.files_scanned == 15 && result.hits.size() == result.files_scanned &&
+                                       result.hits.size() == 15 && result.hits[0].length == 0 && result.hits[0].column == 0 && result.hits[0].line == 0,
+                        "zero-width ^ regex returns one empty match per scanned file (finite, no loop)");
+
+        result = editor::run_workspace_search(ws.u8string(), mods, "(", true, true);
+        SELF_TEST_CHECK("multfind", !result.ok && result.hits.empty() && result.files_scanned == 0 && !result.error.empty() && !result.error_code.empty() &&
+                                       result.error.find("error_paren") != std::string::npos,
+                        "invalid regex in workspace search reported before scanning");
+        result = editor::run_workspace_search(ws.u8string(), mods, "", false, false);
+        SELF_TEST_CHECK("multfind", !result.ok && result.hits.empty() && result.error_code == "empty_query" && result.files_scanned == 0,
+                        "empty workspace query reported before scanning");
+        result = editor::run_workspace_search((base / "multfind-missing-ws").u8string(), mods, "alpha", false, false);
+        SELF_TEST_CHECK("multfind", !result.ok && result.hits.empty() && result.error_code == "workspace", "missing workspace reported");
+        result = editor::run_workspace_search(ws.u8string(), {}, "alpha", false, false);
+        SELF_TEST_CHECK("multfind", result.ok && result.hits.empty() && result.files_scanned == 0 && result.truncated == false,
+                        "empty mod list -> ok, 0 hits, 0 scanned (empty state)");
+
+        editor::SearchState search;
+        editor::open_search(search);
+        SELF_TEST_CHECK("multfind", search.open && search.focus_query && search.query.empty() && !search.ran && search.selected == -1, "open_search state");
+        search.query = "alpha";
+        search.regex_mode = true;
+        search.selected = 2;
+        editor::close_search(search);
+        SELF_TEST_CHECK("multfind", !search.open && !search.focus_query && search.selected == 2 && search.query == "alpha" && search.regex_mode,
+                        "close_search keeps query/toggles/results selection for reopening");
+        editor::reset_search(search);
+        SELF_TEST_CHECK("multfind", !search.open && search.query.empty() && !search.regex_mode && !search.ran && search.selected == -1 &&
+                                     search.result.hits.empty() && search.notice.empty(),
+                        "reset_search clears everything (workspace rescan)");
+    }
+
+    // ---- caps: hit cap, hit cap exact, file cap, total byte cap, large file ----
+    {
+        const fs::path hit_mod = base / "multfind-hit-mod";
+        put(hit_mod / "only.lua", "needle needle needle needle needle\n");
+        const std::vector<std::string> hit_mods = {hit_mod.u8string()};
+        editor::SearchCaps caps;
+        caps.max_hits = 5;
+        auto result = editor::run_workspace_search(base.u8string(), hit_mods, "needle", false, false, caps);
+        SELF_TEST_CHECK("multfind", result.ok && result.hits.size() == 5 && !result.truncated && result.files_matched == 1 && result.mods_matched == 1,
+                        "exactly max_hits matches is not truncated");
+        caps.max_hits = 3;
+        result = editor::run_workspace_search(base.u8string(), hit_mods, "needle", false, false, caps);
+        SELF_TEST_CHECK("multfind", result.ok && result.hits.size() == 3 && result.truncated && result.files_matched == 1 && result.mods_matched == 1 &&
+                                       result.hits[2].column == 14,
+                        "hit cap stops at max_hits and sets truncated");
+        caps.max_hits = 3;
+        result = editor::run_workspace_search(base.u8string(), hit_mods, "needle", true, false, caps);
+        SELF_TEST_CHECK("multfind", result.ok && result.hits.size() == 3 && result.truncated, "regex hit cap sets truncated");
+
+        const fs::path file_mod = base / "multfind-caps-mod";
+        put(file_mod / "a.lua", "needle\n");
+        put(file_mod / "b.lua", "needle\n");
+        put(file_mod / "c.lua", "needle\n");
+        caps = editor::SearchCaps{};
+        caps.max_files = 2;
+        result = editor::run_workspace_search(base.u8string(), {file_mod.u8string()}, "needle", false, false, caps);
+        SELF_TEST_CHECK("multfind", result.ok && result.truncated && result.files_scanned == 2 && result.hits.size() == 2 && result.files_matched == 2,
+                        "file cap stops after max_files files and sets truncated");
+
+        put(file_mod / "a.lua", "needle" + std::string(94, 'x') + "\n");
+        put(file_mod / "b.lua", "needle" + std::string(94, 'x') + "\n");
+        put(file_mod / "c.lua", "needle" + std::string(94, 'x') + "\n");
+        caps = editor::SearchCaps{};
+        caps.max_total_bytes = 150;
+        result = editor::run_workspace_search(base.u8string(), {file_mod.u8string()}, "needle", false, false, caps);
+        SELF_TEST_CHECK("multfind", result.ok && result.truncated && result.files_scanned == 1 && result.bytes_scanned == 101 && result.hits.size() == 1,
+                        "total byte cap stops scanning with truncated");
+
+        const fs::path large_mod = base / "multfind-caps";
+        put(large_mod / "large.lua", "needle\n" + std::string(520 * 1024, 'x'));
+        put(large_mod / "small.lua", "needle\n");
+        result = editor::run_workspace_search(base.u8string(), {large_mod.u8string()}, "needle", false, false);
+        SELF_TEST_CHECK("multfind", result.ok && result.truncated && result.skipped_large == 1 && result.hits.size() == 1 && result.hits[0].file == "small.lua" &&
+                                       result.files_scanned == 1,
+                        "file over 512KB is skipped, sets truncated and is counted in skipped_large");
+    }
+    return finish(true);
+}
+
+// State-level workspace-search / click-open test on .work/workbench-selftest/
+// multfind-ws: run the search into AppState (summary/notice/status/log, no
+// writes), click results in beta and alpha (mod switch + file open + line
+// highlight + read-only preview), invalid/empty/truncated states, missing mod
+// refusal and workspace-rescan reset.
+bool self_test_search_state(AppState& state, const fs::path& selftest_dir) {
+    std::error_code ec;
+    const fs::path ws = selftest_dir / "multfind-ws";
+    const fs::path outside = selftest_dir / "multfind-outside";
+    write_multfind_fixture(ws, outside);
+    const std::vector<std::string> saved_mods = state.mods;
+    const int saved_selected = state.selected;
+    const std::string saved_file = state.selected_file;
+    const std::string saved_status = state.status;
+    const std::string saved_workspace = state.workspace;
+    auto log_has = [&](const char* needle) { return state.log.find(needle) != std::string::npos; };
+    const std::string beta_lua = "local alpha = 4\nlocal ALPHA = 5\n";
+    const std::string alpha_lua = "local alpha = 1\nlocal beta = 2\n-- alpha again\n";
+
+    state.workspace = ws.u8string();
+    state.mods = {(ws / "alpha").u8string(), (ws / "beta").u8string(), (ws / "gamma").u8string(), outside.u8string()};
+    state.selected = 0;
+    state.selected_file = "mod.ini";
+    load_manifest(state);
+    editor::reset_search(state.workspace_search);
+
+    // ---- run search action: 16 hits / 11 files / 2 mods, outside skipped ----
+    {
+        state.workspace_search.query = "alpha";
+        state.workspace_search.regex_mode = false;
+        state.workspace_search.case_sensitive = false;
+        editor::open_search(state.workspace_search);
+        SELF_TEST_CHECK("multfind", run_workspace_search_action(state), "workspace search action succeeds");
+        const auto& search = state.workspace_search;
+        SELF_TEST_CHECK("multfind", search.ran && search.result.ok && search.result.hits.size() == 16 && search.result.files_matched == 11 &&
+                                       search.result.mods_matched == 2 && search.result.files_scanned == 15 && search.result.skipped_outside == 1 &&
+                                       !search.result.truncated && search.selected == -1 && search.notice.rfind("read-only scan", 0) == 0 &&
+                                       !search.notice_error && state.status == "search 16 hits" && log_has("[search] 'alpha': 16 hits / 11 files / 2 mods") &&
+                                       state.selected_file == "mod.ini" && !state.file_modified && state.file_history.size() == 1,
+                        "search action fills the panel state without touching the editor/writes");
+        SELF_TEST_CHECK("multfind", read_text_file(ws / "alpha" / "main.lua") == alpha_lua && read_text_file(ws / "beta" / "main.lua") == beta_lua,
+                        "search is read-only (fixture files unchanged)");
+    }
+
+    // ---- click a beta hit: switch mod, open file in read-only highlight preview at the hit line ----
+    int beta_line0 = -1;
+    int beta_line1 = -1;
+    int alpha_line2 = -1;
+    {
+        const auto& hits = state.workspace_search.result.hits;
+        for (int i = 0; i < static_cast<int>(hits.size()); ++i) {
+            if (hits[i].mod_label == "beta" && hits[i].file == "main.lua" && hits[i].line == 0) beta_line0 = i;
+            if (hits[i].mod_label == "beta" && hits[i].file == "main.lua" && hits[i].line == 1) beta_line1 = i;
+            if (hits[i].mod_label == "alpha" && hits[i].file == "main.lua" && hits[i].line == 2) alpha_line2 = i;
+        }
+        SELF_TEST_CHECK("multfind", beta_line0 >= 0 && beta_line1 >= 0 && alpha_line2 >= 0, "fixture hits present for click tests");
+    }
+    {
+        SELF_TEST_CHECK("multfind", open_search_result_action(state, beta_line0), "click beta hit opens");
+        SELF_TEST_CHECK("multfind", state.active_tab == TabFiles && state.selected == 1 && state.selected_file == "main.lua" && state.file_editable &&
+                                     state.file_edit == beta_lua && state.file_preview == beta_lua && !state.file_modified && state.file_history.size() == 1 &&
+                                     state.file_highlight_view && !state.file_find.open && state.file_find.highlight_line == 0 && state.file_find.scroll_line == 0 &&
+                                     state.file_find.scroll_to_match == false && state.file_find.matches.empty() &&
+                                     state.workspace_search.selected == beta_line0 && state.workspace_search.notice.find("opened beta/main.lua:1") != std::string::npos &&
+                                     state.status == "open match beta/main.lua:1" && log_has("[search] opened beta/main.lua:1"),
+                        "clicking a result selects its mod/file, opens read-only highlight preview and jumps to line 1");
+        SELF_TEST_CHECK("multfind", read_text_file(ws / "beta" / "main.lua") == beta_lua, "opening a hit does not write the file");
+
+        SELF_TEST_CHECK("multfind", open_search_result_action(state, beta_line1), "click second beta hit opens");
+        SELF_TEST_CHECK("multfind", state.selected == 1 && state.selected_file == "main.lua" && state.file_find.highlight_line == 1 &&
+                                     state.file_find.scroll_line == 1 && state.workspace_search.selected == beta_line1 &&
+                                     state.status == "open match beta/main.lua:2" && log_has("[search] opened beta/main.lua:2"),
+                        "second hit updates the jump highlight line");
+
+        SELF_TEST_CHECK("multfind", open_search_result_action(state, alpha_line2), "click alpha hit switches mod back");
+        SELF_TEST_CHECK("multfind", state.selected == 0 && state.selected_file == "main.lua" && state.file_edit == alpha_lua && state.file_highlight_view &&
+                                     state.file_find.highlight_line == 2 && state.file_find.scroll_line == 2 && state.workspace_search.selected == alpha_line2 &&
+                                     state.status == "open match alpha/main.lua:3" && log_has("[search] opened alpha/main.lua:3"),
+                        "clicking a hit in another mod switches the mod + opens its file at line 3");
+        SELF_TEST_CHECK("multfind", !open_search_result_action(state, -1) && !open_search_result_action(state, 999) && !open_search_result_action(state, 100000) &&
+                                     state.selected == 0 && state.selected_file == "main.lua" && state.workspace_search.selected == alpha_line2,
+                        "out-of-range result indexes are refused without state changes");
+    }
+
+    // ---- missing mod refusal (mod removed from state.mods after the search) ----
+    {
+        state.mods = {(ws / "alpha").u8string(), (ws / "gamma").u8string(), outside.u8string()};
+        const std::size_t log_len = state.log.size();
+        SELF_TEST_CHECK("multfind", !open_search_result_action(state, beta_line0) && state.selected == 0 && state.selected_file == "main.lua" &&
+                                     state.workspace_search.notice_error && state.workspace_search.notice.find("no longer in the workspace") != std::string::npos &&
+                                     state.status == "search open failed" && state.log.size() > log_len && log_has("[search] open failed"),
+                        "clicking a hit whose mod disappeared reports an error and keeps the open file");
+        state.mods = {(ws / "alpha").u8string(), (ws / "beta").u8string(), (ws / "gamma").u8string(), outside.u8string()};
+    }
+
+    // ---- invalid regex / empty query / truncated / regex+case / zero hits ----
+    {
+        state.workspace_search.query = "(";
+        state.workspace_search.regex_mode = true;
+        state.workspace_search.selected = 2;
+        SELF_TEST_CHECK("multfind", !run_workspace_search_action(state), "invalid regex search action fails");
+        SELF_TEST_CHECK("multfind", state.workspace_search.ran && !state.workspace_search.result.ok && state.workspace_search.result.hits.empty() &&
+                                     state.workspace_search.selected == -1 && state.workspace_search.notice_error &&
+                                     state.workspace_search.notice.find("invalid regex") != std::string::npos && state.workspace_search.notice.find("error_paren") != std::string::npos &&
+                                     state.status == "search regex invalid" && log_has("[search] "),
+                        "invalid regex search reports a red notice/status and clears hits");
+
+        state.workspace_search.regex_mode = false;
+        state.workspace_search.query = "";
+        SELF_TEST_CHECK("multfind", !run_workspace_search_action(state) && state.workspace_search.notice_error &&
+                                     state.workspace_search.notice == "enter a search query" && state.status == "search empty query" &&
+                                     state.workspace_search.ran && state.workspace_search.result.hits.empty(),
+                        "empty query search reports 'enter a search query'");
+
+        state.workspace_search.query = "needle";
+        SELF_TEST_CHECK("multfind", run_workspace_search_action(state), "truncated search succeeds");
+        SELF_TEST_CHECK("multfind", state.workspace_search.result.ok && state.workspace_search.result.hits.size() == 1000 && state.workspace_search.result.truncated &&
+                                     state.workspace_search.result.files_matched == 1 && state.workspace_search.result.mods_matched == 1 &&
+                                     state.workspace_search.notice_warn && state.workspace_search.notice.find("truncated") != std::string::npos &&
+                                     state.status == "search 1000 hits (truncated)" &&
+                                     log_has("[search] 'needle': 1000 hits / 1 files / 1 mods") && log_has("truncated"),
+                        "truncated state: 1000 hits, warning notice/status, truncated flag + log");
+
+        state.workspace_search.query = "alpha\\s*=\\s*\\d+";
+        state.workspace_search.regex_mode = true;
+        state.workspace_search.case_sensitive = true;
+        SELF_TEST_CHECK("multfind", run_workspace_search_action(state) && state.workspace_search.result.hits.size() == 4 &&
+                                     state.workspace_search.result.files_matched == 4 && state.workspace_search.result.mods_matched == 2 &&
+                                     state.status == "search 4 hits" && !state.workspace_search.notice_warn,
+                        "regex + case search action: 4 hits / 4 files / 2 mods");
+
+        state.workspace_search.query = "zzz-no-such-token";
+        state.workspace_search.regex_mode = false;
+        state.workspace_search.case_sensitive = false;
+        SELF_TEST_CHECK("multfind", run_workspace_search_action(state), "zero-hit search succeeds");
+        SELF_TEST_CHECK("multfind", state.workspace_search.result.ok && state.workspace_search.result.hits.empty() && state.workspace_search.result.files_scanned == 15 &&
+                                     state.workspace_search.notice_warn && state.workspace_search.notice.find("no matches") == 0 &&
+                                     state.status == "search 0 hits",
+                        "empty state: 0 hits, 15 scanned, warning notice/status");
+    }
+
+    // ---- workspace rescan clears the panel state ----
+    {
+        state.workspace_search.query = "alpha";
+        state.workspace_search.open = true;
+        state.workspace_search.selected = 1;
+        scan_mods(state);
+        SELF_TEST_CHECK("multfind", !state.workspace_search.open && state.workspace_search.query.empty() && !state.workspace_search.ran &&
+                                     state.workspace_search.result.hits.empty() && state.workspace_search.selected == -1 && state.mods.size() == 3,
+                        "workspace rescan resets the search panel state (stale hits can never be opened)");
+    }
+
+    // Cleanup + restore the real examples selection.
+    fs::remove_all(ws, ec);
+    fs::remove_all(outside, ec);
+    state.workspace = saved_workspace;
+    state.mods = saved_mods;
+    state.selected = saved_selected;
+    if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) state.selected = state.mods.empty() ? -1 : 0;
+    state.selected_file = saved_file;
+    state.status = saved_status;
+    load_manifest(state);
+    return true;
+}
+
 #undef SELF_TEST_CHECK
 
 // --------------------------------------------------------------------------- release archive / verify self-test helpers
@@ -10941,12 +12340,24 @@ int self_test(AppState& state) {
     // tokens/order stay unchanged.
     if (!self_test_agent(state, selftest_dir)) return 1;
 
+    // Replace / regex (`替换` / `全部替换` / `正则`, $1/$&/$$ templates, one-step
+    // undo, read-only refusal, 5000-match cap) + multi-file workspace search
+    // (`工作区搜索`: read-only scan of mod text files, click-open into
+    // Files/Manifest state).  Pure helpers + fixtures under
+    // .work/workbench-selftest/replace-mod and /multfind-ws.  The new tokens
+    // `replace=ok multfind=ok` are appended after `agent=ok`; older tokens/order
+    // stay unchanged.
+    if (!self_test_replace_pure()) return 1;
+    if (!self_test_replace_state(state, selftest_dir)) return 1;
+    if (!self_test_search_pure()) return 1;
+    if (!self_test_search_state(state, selftest_dir)) return 1;
+
     fs::remove_all(selftest_dir, ec);
     const std::string ports_suffix = state.bridge.ports.empty()
         ? std::string()
         : (" ports=" + std::to_string(ports_count) + " ports_check=ok ports_render=ok ports_cmd=ok");
     std::printf(
-        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok builder=ok api_matches=%zu explain=ok locale=ok %s %s %s%s %s builder_fields=ok coexist=ok overview=ok editor=ok highlight=ok graph=ok find=ok archive=ok archive_sign=ok release_pack=ok index_verify=ok agent=ok\n",
+        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok builder=ok api_matches=%zu explain=ok locale=ok %s %s %s%s %s builder_fields=ok coexist=ok overview=ok editor=ok highlight=ok graph=ok find=ok archive=ok archive_sign=ok release_pack=ok index_verify=ok agent=ok replace=ok multfind=ok\n",
         state.mods.size(),
         relative_label(state, state.mods[chosen]).c_str(),
         state.catalog["hooks"].size(),
@@ -11001,11 +12412,12 @@ ImVec4 status_color(const std::string& status) {
         has("unavailable") || has("missing") || has("parse error") || has("no mod selected") || has("nothing to copy") || has("unmatched") ||
         has("refused"))
         return ui::g_pal.err;
-    if (has("issue") || has("warning") || has("pending") || has("cancelled") || has("empty") || has("partial") || has("clamped"))
+    if (has("issue") || has("warning") || has("pending") || has("cancelled") || has("empty") || has("partial") || has("clamped") ||
+        has("no matches") || has("too many") || has("truncated") || has("0 hits"))
         return ui::g_pal.warn;
     if (has("ok") || has("ready") || has("complete") || has("loaded") || has("saved") || has("scanned") || has("copied") || has("inserted") ||
         has("filled") || has("written") || has("launched") || has("opened") || has("refreshed") || has("selected") || has("modules") ||
-        has("command") || has("jump"))
+        has("command") || has("jump") || has("replace ") || has("search ") || has("open match"))
         return ui::g_pal.ok;
     return ui::g_pal.info;
 }
@@ -11090,6 +12502,28 @@ std::string status_label(const std::string& status) {
     if (status.rfind("saved ", 0) == 0) return "已保存 " + status.substr(6);
     if (status.rfind("undo ", 0) == 0) return "已撤销 " + status.substr(5);
     if (status.rfind("redo ", 0) == 0) return "已重做 " + status.substr(5);
+    if (status == "find regex invalid") return "查找：正则无效";
+    if (status.rfind("replace all ", 0) == 0) return "已全部替换 " + status.substr(12);
+    if (status.rfind("replace 1: ", 0) == 0) return "已替换 1 处：" + status.substr(11);
+    if (status == "replace regex invalid") return "替换：正则无效";
+    if (status == "replace template invalid") return "替换：替换模板无效";
+    if (status == "replace no matches") return "替换：没有可替换的匹配";
+    if (status == "replace too many matches") return "替换：匹配超过上限 5000（已取消）";
+    if (status == "replace unavailable") return "替换不可用（只读预览）";
+    if (status == "search empty query") return "搜索：请输入搜索关键词";
+    if (status == "search regex invalid") return "搜索：正则无效";
+    if (status == "search workspace missing") return "搜索：工作区不存在";
+    if (status == "search open failed") return "搜索：无法打开结果";
+    if (status == "search 0 hits") return "搜索：无匹配";
+    if (status.rfind("search ", 0) == 0) {
+        const std::string n = status.substr(7);
+        const std::string truncated = " (truncated)";
+        if (n.size() > truncated.size() && n.compare(n.size() - truncated.size(), truncated.size(), truncated) == 0)
+            return "搜索：" + n.substr(0, n.size() - truncated.size()) + " 个匹配（已截断）";
+        return "搜索：" + n.substr(0, n.rfind(" hits")) + " 个匹配";
+    }
+    if (status.rfind("open match ", 0) == 0) return "已打开匹配 " + status.substr(11);
+    if (status.rfind("replace ", 0) == 0) return "已替换 " + status.substr(8);
     if (status.rfind("find ", 0) == 0) return "查找 " + status.substr(5);
     if (status.rfind("jump line ", 0) == 0) return "已定位到第 " + status.substr(10) + " 行";
     if (status.rfind("jump clamped ", 0) == 0) return "行号超出范围，已定位到最后一行（第 " + status.substr(13) + " 行）";
@@ -12155,15 +13589,44 @@ void apply_pending_editor_selection(editor::FindState& find, bool editor_active,
 // Draws the always-visible tools row and, when find.open, the inline find bar
 // below it. `refresh_find` runs on query/case edits; Enter / Shift+Enter step
 // matches; the preview consumes match/jump overlay state when the body draws.
+// Shared "Find | Replace | Line jump | Copy" control rows for the Files /
+// Manifest panes.
+//   `id`             stable widget ID prefix ("file" / "manifest")
+//   `label`          file name used in statuses/logs ("main.lua" / "mod.ini")
+//   `text`           what find searches (editable buffer / preview text / mod.ini)
+//   `copy_text`      content for 复制全部 (empty -> disabled: binary/unreadable or empty)
+//   `copy_path`      absolute file path for 复制路径 (empty -> disabled)
+//   `editor_visible` true while the editable InputTextMultiline is the body:
+//                    find/jump/replace queue a selection for it instead of only
+//                    driving the preview overlay
+//   `searchable`     false for binary/unreadable Files previews (find/jump disabled)
+//   `editable`       true when the buffer behind `text` can be edited/replaced:
+//                    editable Files buffer (even in highlight-preview view) and
+//                    the Manifest mod.ini buffer; false for read-only >96KB /
+//                    binary Files previews -> replace input + buttons disabled
+//                    with an explanatory tooltip and a red refusal if forced.
+//   `manifest`       true for the Manifest pane (selects the mod.ini buffer and
+//                    the manifest UndoStack in apply_editor_replace)
+// Draws the always-visible tools row and, when find.open, the inline find bar
+// (row 2: query / count / prev / next / case / hint; row 3: replace input /
+// 替换 / 全部替换 / 正则 / replace feedback) below it. Row 2 keeps the old
+// layout/coordinates so earlier QA scripts stay valid; the replace row is new.
+// `refresh_find` runs on query / case / regex edits; Enter / Shift+Enter step
+// matches; Enter in the replacement box replaces the current match; the
+// preview consumes match/jump overlay state when the body draws.
 void draw_editor_find_controls(AppState& state, editor::FindState& find, const char* id, const std::string& label, const std::string& text,
                                const std::string& copy_text, const std::string& copy_path, bool editor_visible, bool searchable,
-                               bool* controls_active = nullptr) {
+                               bool editable, bool manifest, bool* controls_active = nullptr) {
     ImGui::PushID(id);
     ImGuiStyle& style = ImGui::GetStyle();
     const float row_h = ImGui::GetFrameHeight();
     const float gap = 8.0f;
     bool jump_active = false;
     bool query_active = false;
+    bool replace_active = false;
+    bool query_changed = false;
+    bool step_action = false;
+    const bool had_regex_error = !find.regex_error.empty();
 
     // ---- Row 1: Find | Line [input] Go | Copy all | Copy path | feedback ----
     const char* find_label = tr("Find", "查找");
@@ -12181,8 +13644,8 @@ void draw_editor_find_controls(AppState& state, editor::FindState& find, const c
     if (ui::secondary_button(find_label, ImVec2(find_w, row_h))) open_editor_find(state, find, text, label);
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip("%s", searchable ? tr("Open the find bar and focus the query (Ctrl+F); Enter / Shift+Enter step matches",
-                                                "打开查找栏并聚焦关键词输入（Ctrl+F）；Enter / Shift+Enter 切换匹配")
+        ImGui::SetTooltip("%s", searchable ? tr("Open the find/replace bar and focus the query (Ctrl+F); Enter / Shift+Enter step matches",
+                                                "打开查找/替换栏并聚焦关键词输入（Ctrl+F）；Enter / Shift+Enter 切换匹配")
                                           : tr("No searchable text (binary or unreadable file)", "当前文件不可搜索（二进制或不可读）"));
     }
     ImGui::SameLine(0.0f, gap);
@@ -12257,7 +13720,17 @@ void draw_editor_find_controls(AppState& state, editor::FindState& find, const c
         const float min_query = 150.0f;
         const bool show_normal_hint = normal_hint_w <= avail - min_query - others - 8.0f;
         const bool show_zero_hint = zero_hint_w <= avail - min_query - others - 8.0f;
-        const float fixed = others + (show_normal_hint ? normal_hint_w + gap : 0.0f);
+        const std::string error_hint_before =
+            had_regex_error ? std::string(tr("invalid regex", "正则无效")) + (find.regex_error_code.empty() ? std::string() : " (" + find.regex_error_code + ")") : std::string();
+        float error_hint_w = 0.0f;
+        if (!error_hint_before.empty()) {
+            ui::push_font(ui::small_font());
+            error_hint_w = ui::text_width(error_hint_before.c_str(), ui::small_font());
+            ui::pop_font(ui::small_font());
+        }
+        const bool show_error_hint = !error_hint_before.empty() && error_hint_w <= avail - min_query - others - 8.0f;
+        const float hint_w = had_regex_error ? (show_error_hint ? error_hint_w : 0.0f) : (show_normal_hint ? normal_hint_w : 0.0f);
+        const float fixed = others + (hint_w > 0.0f ? hint_w + gap : 0.0f);
         const float query_w = std::clamp(avail - fixed - 4.0f, 120.0f, 300.0f);
 
         if (find.focus_query) ImGui::SetKeyboardFocusHere();
@@ -12273,22 +13746,33 @@ void draw_editor_find_controls(AppState& state, editor::FindState& find, const c
             find.focus_query = false;
         }
         const bool query_edited = ImGui::IsItemEdited();
-        bool query_changed = false;
         if (query_edited) {
             editor::refresh_find(find, text);
             query_changed = true;
         }
+        const bool regex_invalid = !find.regex_error.empty();
         const std::size_t total = find.matches.size();
         const std::string count_text = editor::count_label(find);
-        const bool no_matches = !find.query.empty() && total == 0;
-        const ImVec4 count_color = total > 0 ? ui::g_pal.ok : (no_matches ? ui::g_pal.warn : ui::g_pal.muted);
-        const char* count_tip = total > 0
-            ? (find.current < 0 ? tr("No current match (jump cleared the selection) / total matches", "未选中当前匹配（跳转已清除选区）/ 总匹配数")
-                                : tr("Current match / total matches", "当前匹配 / 总匹配数"))
-            : (no_matches ? tr("No matches for the current query", "当前关键词没有匹配") : tr("Type a query to search", "输入关键词开始查找"));
+        const bool no_matches = !find.query.empty() && total == 0 && !regex_invalid;
+        const ImVec4 count_color = total > 0 ? ui::g_pal.ok : (regex_invalid ? ui::g_pal.err : (no_matches ? ui::g_pal.warn : ui::g_pal.muted));
+        std::string count_tip;
+        if (regex_invalid) {
+            count_tip = tr("Invalid regex: no matches; the buffer is not modified", "正则无效：无匹配，且不会修改内容");
+        } else if (total > 0) {
+            if (find.matches_truncated)
+                count_tip = tr("Current match / first 5000+ matches (match cap 5000)", "当前匹配 / 前 5000+ 处匹配（上限 5000 处）");
+            else if (find.current < 0)
+                count_tip = tr("No current match (jump cleared the selection) / total matches", "未选中当前匹配（跳转已清除选区）/ 总匹配数");
+            else
+                count_tip = tr("Current match / total matches", "当前匹配 / 总匹配数");
+        } else if (no_matches) {
+            count_tip = tr("No matches for the current query", "当前关键词没有匹配");
+        } else {
+            count_tip = tr("Type a query to search", "输入关键词开始查找");
+        }
         ImGui::SameLine(0.0f, gap);
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (row_h - ui::pill_size(count_text.c_str(), false).y) * 0.5f);
-        ui::pill(count_text.c_str(), count_color, false, count_tip);
+        ui::pill(count_text.c_str(), count_color, false, count_tip.c_str());
 
         bool go_prev = false;
         bool go_next = false;
@@ -12312,24 +13796,33 @@ void draw_editor_find_controls(AppState& state, editor::FindState& find, const c
             query_changed = true;
         }
         if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("%s", tr("ASCII case-sensitive matching (non-ASCII bytes always compare exactly)",
-                                       "区分 ASCII 字母大小写（非 ASCII 字节始终按原样比较）"));
-        }
-        if (query_changed) {
-            const std::size_t t = find.matches.size();
-            if (t == 0) state.status = find.query.empty() ? "find 0/0" : "find 0/0: " + find.query;
-            else state.status = "find " + std::to_string(std::max(find.current, 0) + 1) + "/" + std::to_string(t) + ": " + find.query;
+            ImGui::SetTooltip("%s", tr("ASCII case-sensitive matching (non-ASCII bytes always compare exactly; regex icase folds ASCII only)",
+                                       "区分 ASCII 字母大小写（非 ASCII 字节始终按原样比较；正则 icase 也仅折叠 ASCII）"));
         }
         if (query_enter) {
+            step_action = true;
             if (find.query.empty()) state.status = "find 0/0";
             else apply_find_step(state, find, text, label, ImGui::GetIO().KeyShift ? -1 : 1, editor_visible);
         } else if (go_next) {
+            step_action = true;
             apply_find_step(state, find, text, label, 1, editor_visible);
         } else if (go_prev) {
+            step_action = true;
             apply_find_step(state, find, text, label, -1, editor_visible);
         }
-        const bool zero_state = !find.query.empty() && find.matches.empty();
-        if (zero_state ? show_zero_hint : show_normal_hint) {
+        const bool regex_invalid_now = !find.regex_error.empty();
+        const bool zero_state = !find.query.empty() && find.matches.empty() && !regex_invalid_now;
+        if (regex_invalid_now) {
+            if (show_error_hint) {
+                const std::string hint = std::string(tr("invalid regex", "正则无效")) + (find.regex_error_code.empty() ? std::string() : " (" + find.regex_error_code + ")");
+                ImGui::SameLine(0.0f, gap);
+                const float sfs = ui::font_size(ui::small_font());
+                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + std::max(0.0f, (row_h - sfs) * 0.5f));
+                ui::push_font(ui::small_font());
+                ImGui::TextColored(ui::g_pal.err, "%s", hint.c_str());
+                ui::pop_font(ui::small_font());
+            }
+        } else if (zero_state ? show_zero_hint : show_normal_hint) {
             ImGui::SameLine(0.0f, gap);
             const float sfs = ui::font_size(ui::small_font());
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() + std::max(0.0f, (row_h - sfs) * 0.5f));
@@ -12339,11 +13832,289 @@ void draw_editor_find_controls(AppState& state, editor::FindState& find, const c
             ui::pop_font(ui::small_font());
         }
     }
-    if (controls_active) *controls_active = (find.open && query_active) || jump_active;
+
+    // ---- Row 3 (when open): Replace with [input] | Replace | Replace all | Regex | feedback ----
+    if (find.open) {
+        const float avail = ImGui::GetContentRegionAvail().x;
+        const char* with_label = tr("Replace with", "替换为");
+        const char* replace_label = tr("Replace", "替换");
+        const char* replace_all_label = tr("Replace all", "全部替换");
+        const char* regex_label = tr("Regex", "正则");
+        const float replace_btn_w = ui::button_width(replace_label);
+        const float replace_all_w = ui::button_width(replace_all_label);
+        const float regex_w = row_h + 6.0f + ui::text_width(regex_label, ui::body_font());
+        const float input_w = std::clamp(avail * 0.26f, 150.0f, 240.0f);
+        const bool regex_invalid = !find.regex_error.empty();
+        const bool has_matches = !find.matches.empty();
+        const bool replace_ready = editable && !find.query.empty() && has_matches && !regex_invalid;
+        const bool replace_all_ready = replace_ready && !find.matches_truncated;
+        const char* read_only_tip = tr("Read-only preview: replacement is disabled (editable Files/Manifest only)", "只读预览不可替换（仅可编辑的 Files 与 Manifest 可用）");
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("%s", with_label);
+        ImGui::SameLine(0.0f, 6.0f);
+        ImGui::BeginDisabled(!editable);
+        ImGui::SetNextItemWidth(input_w);
+        const bool replace_enter = ImGui::InputTextWithHint("##replace", tr("replacement (empty = delete)", "替换内容（留空 = 删除）"), &find.replace_text,
+                                                            ImGuiInputTextFlags_EnterReturnsTrue);
+        replace_active = ImGui::IsItemActive();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("%s", editable ? tr("Replacement text; in regex mode $1-$9 (capture groups), $& (whole match) and $$ (literal $) are expanded; leave empty to delete matches",
+                                                 "替换内容；正则模式下支持 $1–$9（捕获组）、$&（整个匹配）、$$（字面 $）；留空表示删除匹配")
+                                             : read_only_tip);
+        }
+        ImGui::EndDisabled();
+        bool do_replace = false;
+        bool do_replace_all = false;
+        ImGui::SameLine(0.0f, gap);
+        ImGui::BeginDisabled(!replace_ready);
+        if (ui::secondary_button(replace_label, ImVec2(replace_btn_w, row_h))) do_replace = true;
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            const char* tip = !editable ? read_only_tip
+                              : regex_invalid ? tr("Invalid regex: fix the pattern first", "正则无效：请先修正表达式")
+                              : find.query.empty() ? tr("Type a search query first", "请先输入查找关键词")
+                              : !has_matches ? tr("No matches to replace", "没有可替换的匹配")
+                              : tr("Replace the current match and advance to the next one (Enter in the replacement box; undoable with Ctrl+Z)",
+                                   "替换当前匹配并前进到下一处（在替换框按 Enter 同样生效；Ctrl+Z 可撤销）");
+            ImGui::SetTooltip("%s", tip);
+        }
+        ImGui::SameLine(0.0f, gap);
+        ImGui::BeginDisabled(!replace_all_ready);
+        if (ui::secondary_button(replace_all_label, ImVec2(replace_all_w, row_h))) do_replace_all = true;
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            const char* tip = !editable ? read_only_tip
+                              : regex_invalid ? tr("Invalid regex: fix the pattern first", "正则无效：请先修正表达式")
+                              : find.query.empty() ? tr("Type a search query first", "请先输入查找关键词")
+                              : !has_matches ? tr("No matches to replace", "没有可替换的匹配")
+                              : find.matches_truncated ? tr("More than 5000 matches: replace-all is cancelled; narrow the query", "匹配超过上限 5000 处：已取消全部替换，请缩小查询范围")
+                              : tr("Replace all matches in one undo step (Ctrl+Z restores); supports $1/$& in regex mode; cancelled when more than 5000 matches",
+                                   "一次替换全部匹配（单步撤销，Ctrl+Z 恢复）；正则模式支持 $1/$&；超过 5000 处时取消");
+            ImGui::SetTooltip("%s", tip);
+        }
+        ImGui::SameLine(0.0f, gap);
+        if (ImGui::Checkbox(regex_label, &find.regex_mode)) {
+            editor::refresh_find(find, text);
+            query_changed = true;
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s", tr("Use an ECMAScript regular expression for find and replace (^/$ anchor the whole text, . matches one byte, ASCII case folding when Match case is off)",
+                                       "使用 ECMAScript 正则表达式（同时作用于查找与替换；^/$ 锚定整段文本，. 匹配一个字节，关闭「区分大小写」时仅 ASCII 字母忽略大小写）"));
+        }
+        if (query_changed && !step_action) {
+            if (!find.regex_error.empty()) {
+                note_find_regex_feedback(state, find, label, !had_regex_error);
+            } else {
+                const std::size_t t = find.matches.size();
+                if (t == 0) state.status = find.query.empty() ? "find 0/0" : "find 0/0: " + find.query;
+                else
+                    state.status = "find " + std::to_string(std::max(find.current, 0) + 1) + "/" + std::to_string(t) +
+                                   (find.matches_truncated ? "+" : "") + ": " + find.query;
+            }
+        }
+        if (replace_enter && replace_ready) do_replace = true;
+        if (do_replace || do_replace_all) apply_editor_replace(state, find, label, do_replace_all, manifest, editor_visible);
+        // Replace feedback: action notice > regex error detail > read-only hint > usage hint.
+        std::string feedback;
+        int fb_kind = 0;  // 0 muted, 1 ok, 2 error
+        if (!find.replace_notice.empty()) {
+            feedback = find.replace_notice;
+            fb_kind = find.replace_notice_error ? 2 : 1;
+        } else if (!find.regex_error.empty()) {
+            feedback = std::string(tr("invalid regex: ", "正则无效：")) + find.regex_error;
+            fb_kind = 2;
+        } else if (!editable) {
+            feedback = tr("read-only preview: replacement disabled", "只读预览：替换已禁用");
+        } else {
+            feedback = tr("Enter replaces current · regex $1/$&/$$ · replace-all = one undo step", "Enter 替换当前 · 正则 $1/$&/$$ · 全部替换一步撤销");
+        }
+        if (!feedback.empty()) {
+            ImGui::SameLine(0.0f, 12.0f);
+            const float sfs = ui::font_size(ui::small_font());
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + std::max(0.0f, (row_h - sfs) * 0.5f));
+            const float rem = std::max(40.0f, ImGui::GetContentRegionAvail().x);
+            const std::string shown = ui::elide_tail(feedback, rem, ui::small_font());
+            ui::push_font(ui::small_font());
+            if (fb_kind == 2) ImGui::TextColored(ui::g_pal.err, "%s", shown.c_str());
+            else if (fb_kind == 1) ImGui::TextColored(ui::g_pal.ok, "%s", shown.c_str());
+            else ImGui::TextDisabled("%s", shown.c_str());
+            ui::pop_font(ui::small_font());
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", feedback.c_str());
+        }
+    }
+    if (controls_active) *controls_active = (find.open && (query_active || replace_active)) || jump_active;
     ImGui::PopID();
 }
 
+// Multi-file workspace search panel for the Files tab (read-only): query +
+// regex/case toggles + Search/Close; summary "N 匹配 / M 文件 / K 模组"; a
+// scrollable results table (mod / file:line / snippet) whose rows open the
+// hit in the Files editor for that mod.  Clicking a row calls
+// open_search_result_action(): selects the mod, opens the file in the
+// read-only highlight preview and jump-highlights the hit line; the panel
+// stays open with the row selected.  No file is ever written here.
+void draw_workspace_search_panel(AppState& state) {
+    editor::SearchState& search = state.workspace_search;
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ui::g_pal.panel_alt);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10, 8));
+    ImGui::BeginChild("workspace-search-panel", ImVec2(0.0f, 214.0f), ImGuiChildFlags_Borders);
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
+    const float row_h = ImGui::GetFrameHeight();
+    const float gap = 8.0f;
+    const float avail = ImGui::GetContentRegionAvail().x;
+    const char* run_label = tr("Search", "搜索");
+    const char* close_label = tr("Close", "关闭");
+    const char* regex_label = tr("Regex", "正则");
+    const char* case_label = tr("Match case", "区分大小写");
+    const float run_w = ui::button_width(run_label);
+    const float close_w = ui::button_width(close_label);
+
+    // ---- Row 1: query | Regex | Match case | Search | Close ----
+    if (search.focus_query) ImGui::SetKeyboardFocusHere();
+    ImGui::SetNextItemWidth(300.0f);
+    const bool query_enter = ImGui::InputTextWithHint("##ws-query", tr("Search workspace text files...", "搜索工作区文本文件…"), &search.query,
+                                                      ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
+    state.workspace_search_active = ImGui::IsItemActive();
+    if (search.focus_query && state.workspace_search_active) search.focus_query = false;
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", tr("Query for the read-only workspace scan (mods under the workspace; .lua/.ini/.json/.c/.h/.cpp/.md/.txt; caps: 512KB per file, 32MB total, 1000 hits). Enter runs the search.",
+                                   "只读工作区扫描的查询（工作区下的模组；.lua/.ini/.json/.c/.h/.cpp/.md/.txt；上限：单文件 512KB、总计 32MB、1000 条）。按 Enter 开始搜索。"));
+    }
+    bool run = query_enter;
+    ImGui::SameLine(0.0f, gap);
+    ImGui::Checkbox(regex_label, &search.regex_mode);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", tr("Use an ECMAScript regular expression for the workspace search (byte-oriented; ASCII case folding when Match case is off)",
+                                   "使用 ECMAScript 正则表达式搜索工作区（按字节匹配；关闭「区分大小写」时仅 ASCII 字母忽略大小写）"));
+    }
+    ImGui::SameLine(0.0f, gap);
+    ImGui::Checkbox(case_label, &search.case_sensitive);
+    ImGui::SameLine(0.0f, gap);
+    const bool run_clicked = ui::primary_button(run_label, ImVec2(run_w, row_h));
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Scan the text files of every mod under the workspace (read-only; no writes)", "扫描工作区下每个模组的文本文件（只读；不写文件）"));
+    run = run || run_clicked;
+    ImGui::SameLine(0.0f, gap);
+    if (ui::secondary_button(close_label, ImVec2(close_w, row_h))) {
+        editor::close_search(search);
+        state.workspace_search_active = false;
+        ImGui::EndChild();
+        return;
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Close the workspace search panel (results are kept for reopening)", "收起工作区搜索面板（结果保留，再次打开仍可见）"));
+    if (run) run_workspace_search_action(state);
+
+    // ---- Row 2: notice/empty/error/truncated state (left) + summary (right) ----
+    const bool has_result = search.ran && search.result.ok;
+    const std::size_t hit_count = has_result ? search.result.hits.size() : 0;
+    std::string summary;
+    if (has_result) {
+        summary = std::to_string(hit_count) + tr(" matches / ", " 匹配 / ") + std::to_string(search.result.files_matched) + tr(" files / ", " 文件 / ") +
+                  std::to_string(search.result.mods_matched) + tr(" mods", " 模组");
+        if (search.result.truncated) summary += tr(" (truncated)", "（已截断）");
+    }
+    std::string notice = search.notice;
+    if (notice.empty() && !search.ran) {
+        notice = tr("Scans .lua/.ini/.json/.c/.h/.cpp/.md/.txt files under the workspace mods (read-only; caps: 512KB/file, 32MB total, 1000 hits)",
+                    "扫描工作区模组下的 .lua/.ini/.json/.c/.h/.cpp/.md/.txt 文件（只读；上限：单文件 512KB、总计 32MB、1000 条）");
+    }
+    ImVec4 notice_col = ui::g_pal.muted;
+    if (!search.notice.empty()) {
+        if (search.notice_error) notice_col = ui::g_pal.err;
+        else if (search.notice_warn) notice_col = ui::g_pal.warn;
+        else notice_col = ui::g_pal.ok;
+    }
+    {
+        const float sfs = ui::font_size(ui::small_font());
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.0f);
+        const float summary_w = summary.empty() ? 0.0f : ui::text_width(summary.c_str(), ui::small_font());
+        const std::string shown_notice = ui::elide_tail(notice, std::max(80.0f, avail - summary_w - 18.0f), ui::small_font());
+        ui::push_font(ui::small_font());
+        if (!notice.empty()) {
+            ImGui::TextColored(notice_col, "%s", shown_notice.c_str());
+            if (ImGui::IsItemHovered() && notice != shown_notice) ImGui::SetTooltip("%s", notice.c_str());
+        }
+        if (!summary.empty()) {
+            if (!notice.empty()) ImGui::SameLine(0.0f, 16.0f);
+            else ImGui::SetCursorPosX(avail - summary_w);
+            ImGui::TextColored(search.result.truncated ? ui::g_pal.warn : ui::g_pal.ok, "%s", summary.c_str());
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s", tr("Matches / files / mods; caps: 1000 hits, 5000 files, 32MB total, 512KB per file; skipped directories: .git .svn .hg .work build obj node_modules target __pycache__ dist; symlinks and binary/NUL files are skipped",
+                                           "匹配数 / 文件数 / 模组数；上限：1000 条、5000 文件、总计 32MB、单文件 512KB；跳过目录：.git .svn .hg .work build obj node_modules target __pycache__ dist；符号链接与二进制/NUL 文件跳过"));
+            }
+        }
+        ui::pop_font(ui::small_font());
+        (void)sfs;
+    }
+
+    // ---- Results table: mod | file:line | snippet ----
+    const float mod_w = 122.0f;
+    const float file_w = 190.0f;
+    const float snippet_x = mod_w + file_w + 14.0f;
+    {
+        const float hdr_h = 18.0f;
+        const ImVec2 hp = ImGui::GetCursorScreenPos();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        ImFont* sf = ui::small_font();
+        const float sfs = ui::font_size(sf);
+        const ImU32 hc = ImGui::GetColorU32(ui::g_pal.muted);
+        const float ty = hp.y + (hdr_h - sfs) * 0.5f;
+        dl->AddText(sf, sfs, ImVec2(hp.x + 6.0f, ty), hc, tr("Mod", "模组"));
+        dl->AddText(sf, sfs, ImVec2(hp.x + mod_w + 8.0f, ty), hc, tr("File:line", "文件:行"));
+        dl->AddText(sf, sfs, ImVec2(hp.x + snippet_x, ty), hc, tr("Snippet", "片段"));
+        ImGui::Dummy(ImVec2(avail, hdr_h));
+    }
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::BeginChild("ws-search-results", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None);
+    const std::vector<editor::SearchHit>& hits = search.result.hits;
+    if (hits.empty()) {
+        if (!search.ran) {
+            ImGui::TextDisabled("%s", tr("Type a query and press Search (or Enter).", "输入关键词后点击「搜索」（或按 Enter）。"));
+        } else if (!search.result.ok) {
+            ImGui::TextDisabled("%s", tr("Fix the query or regex and press Search again.", "请修正关键词或正则后重新搜索。"));
+        } else {
+            ImGui::TextDisabled("%s", tr("No matches in the scanned text files.", "已扫描的文本文件中没有匹配。"));
+        }
+    } else {
+        ImFont* tf = ui::tab_font();
+        const float fs = ui::font_size(tf);
+        for (int i = 0; i < static_cast<int>(hits.size()); ++i) {
+            const editor::SearchHit& hit = hits[static_cast<std::size_t>(i)];
+            ImGui::PushID(i);
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            const float w = std::max(80.0f, ImGui::GetContentRegionAvail().x);
+            const float h = 24.0f;
+            ImGui::InvisibleButton("##ws-row", ImVec2(w, h));
+            const bool hovered = ImGui::IsItemHovered();
+            const bool clicked = ImGui::IsItemClicked();
+            const bool selected = search.selected == i;
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            if (selected) dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), ImGui::GetColorU32(ui::g_pal.row_selected), 5.0f);
+            else if (hovered) dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), ImGui::GetColorU32(ui::g_pal.row_hover), 5.0f);
+            const float ty = p.y + (h - fs) * 0.5f;
+            const std::string file_line = hit.file + ":" + std::to_string(hit.line + 1);
+            const std::string mod_shown = ui::elide_tail(hit.mod_label, mod_w - 12.0f, tf);
+            const std::string file_shown = ui::elide_tail(file_line, file_w - 12.0f, tf);
+            const std::string snip_shown = ui::elide_tail(hit.snippet, std::max(60.0f, w - snippet_x - 8.0f), tf);
+            dl->AddText(tf, fs, ImVec2(p.x + 6.0f, ty), ImGui::GetColorU32(selected ? ui::g_pal.text : ui::g_pal.info), mod_shown.c_str());
+            dl->AddText(tf, fs, ImVec2(p.x + mod_w + 8.0f, ty), ImGui::GetColorU32(ui::g_pal.text), file_shown.c_str());
+            dl->AddText(tf, fs, ImVec2(p.x + snippet_x, ty), ImGui::GetColorU32(selected ? ui::g_pal.text : ui::g_pal.muted), snip_shown.c_str());
+            if (hovered) {
+                ImGui::SetTooltip("%s\n%s/%s:%d  (col %zu, %zu bytes)\n%s\n%s", hit.mod_label.c_str(), hit.mod_label.c_str(), hit.file.c_str(),
+                                  static_cast<int>(hit.line + 1), hit.column, hit.length, hit.snippet.c_str(),
+                                  tr("Click to open this hit in the Files editor (read-only preview with line highlight; no writes)", "点击在 Files 编辑器中打开该命中（只读预览并高亮所在行；不写文件）"));
+            }
+            if (clicked) open_search_result_action(state, i);
+            ImGui::PopID();
+        }
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    ImGui::EndChild();
+}
+
 void draw_files_tab(AppState& state) {
+    state.workspace_search_active = false;
     if (state.selected < 0) {
         ui::empty_state(tr("Select a mod first", "请先选择模组"), tr("Pick a mod in the left panel to browse and edit its files.", "请先在左侧选择一个模组，再浏览和编辑其文件。"));
         return;
@@ -12356,11 +14127,13 @@ void draw_files_tab(AppState& state) {
     const char* open_editor_label = tr("Open in editor", "用编辑器打开");
     const char* refresh_label = tr("Refresh files", "刷新文件");
     const char* open_folder_label = tr("Open folder", "打开目录");
+    const char* ws_search_label = tr("Workspace search", "工作区搜索");
     const float open_editor_w = ui::button_width(open_editor_label);
     const float refresh_w = ui::button_width(refresh_label);
     const float open_folder_w = ui::button_width(open_folder_label);
+    const float ws_search_w = ui::button_width(ws_search_label);
     const float browse_w = 30.0f;
-    const float buttons_w = browse_w + 8.0f + open_editor_w + 8.0f + refresh_w + 8.0f + open_folder_w;
+    const float buttons_w = browse_w + 8.0f + open_editor_w + 8.0f + refresh_w + 8.0f + open_folder_w + 8.0f + ws_search_w;
     const float input_w = std::clamp(row_w - buttons_w - 10.0f, 150.0f, 430.0f);
     ImGui::SetCursorScreenPos(ImVec2(row_x, row_y));
     ImGui::SetNextItemWidth(input_w);
@@ -12390,9 +14163,29 @@ void draw_files_tab(AppState& state) {
     bx += refresh_w + 8.0f;
     ImGui::SetCursorScreenPos(ImVec2(bx, row_y));
     if (ui::secondary_button(open_folder_label, ImVec2(open_folder_w, row_h))) open_path(state, fs::u8path(state.mods[state.selected]), "mod folder");
+    bx += open_folder_w + 8.0f;
+    ImGui::SetCursorScreenPos(ImVec2(bx, row_y));
+    if (ui::secondary_button(ws_search_label, ImVec2(ws_search_w, row_h))) {
+        if (state.workspace_search.open) {
+            editor::close_search(state.workspace_search);
+        } else {
+            editor::open_search(state.workspace_search);
+            state.workspace_search.focus_query = false;  // open via button: no keyboard focus steal
+        }
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", state.workspace_search.open
+                                  ? tr("Collapse the workspace search panel (query/results are kept)", "收起工作区搜索结果面板（查询与结果保留）")
+                                  : tr("Search text files (.lua/.ini/.json/.c/.h/.cpp/.md/.txt) across all mods under the workspace (read-only; click a result to open the file at that line)",
+                                       "在工作区所有模组的文本文件（.lua/.ini/.json/.c/.h/.cpp/.md/.txt）中搜索（只读；点击结果可打开对应文件并定位到该行）"));
+    }
     ImGui::SetCursorScreenPos(ImVec2(row_x, row_y + row_h + style.ItemSpacing.y));
     small_hint(tr("Built-in editor: edit/save (explicit Save only; ≤96KB) · Ctrl+Z undo / Ctrl+Y redo · highlight preview: line numbers · switching files discards unsaved edits",
                   "内置编辑器：可编辑/保存文本文件（仅点击保存才写文件；≤96KB）· Ctrl+Z 撤销 / Ctrl+Y 或 Ctrl+Shift+Z 重做 · 高亮预览带行号（Lua/JSON/INI）· 切换文件会丢弃未保存修改"));
+
+    // Multi-file workspace search panel (Files tab, read-only; collapsible via
+    // the toolbar toggle above). Sits above the file list/preview split.
+    if (state.workspace_search.open) draw_workspace_search_panel(state);
 
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ui::g_pal.panel_alt);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8, 8));
@@ -12507,7 +14300,9 @@ void draw_files_tab(AppState& state) {
             if (ui::secondary_button(undo_label, ImVec2(undo_w, ph))) {
                 if (file_undo_state(state)) {
                     reload_active_file_input(state);
+                    refresh_find_after_restore(state, false);
                     state.status = "undo " + state.selected_file;
+                    append_log(state, "[editor] undo " + state.selected_file);
                 }
             }
             ImGui::EndDisabled();
@@ -12523,7 +14318,9 @@ void draw_files_tab(AppState& state) {
             if (ui::secondary_button(redo_label, ImVec2(redo_w, ph))) {
                 if (file_redo_state(state)) {
                     reload_active_file_input(state);
+                    refresh_find_after_restore(state, false);
                     state.status = "redo " + state.selected_file;
+                    append_log(state, "[editor] redo " + state.selected_file);
                 }
             }
             ImGui::EndDisabled();
@@ -12580,7 +14377,7 @@ void draw_files_tab(AppState& state) {
     const bool searchable = state.file_editable || text_preview;
     const std::string file_abs = (fs::u8path(state.mods[state.selected]) / fs::u8path(state.selected_file)).u8string();
     draw_editor_find_controls(state, state.file_find, "file", state.selected_file, file_find_text(state), file_copy_text(state), file_abs,
-                              editor_visible, searchable, &state.file_controls_active);
+                              editor_visible, searchable, state.file_editable, false, &state.file_controls_active);
     const ImVec2 avail = ImGui::GetContentRegionAvail();
     const float body_h = std::max(80.0f, avail.y - 2.0f);
     if (editor_visible) {
@@ -12673,7 +14470,9 @@ void draw_manifest_tab(AppState& state) {
     if (ui::secondary_button(undo_label, ImVec2(undo_w, row_h))) {
         if (manifest_undo_state(state)) {
             reload_active_manifest_input(state);
+            refresh_find_after_restore(state, true);
             state.status = "undo mod.ini";
+            append_log(state, "[editor] undo mod.ini");
         }
     }
     ImGui::EndDisabled();
@@ -12688,7 +14487,9 @@ void draw_manifest_tab(AppState& state) {
     if (ui::secondary_button(redo_label, ImVec2(redo_w, row_h))) {
         if (manifest_redo_state(state)) {
             reload_active_manifest_input(state);
+            refresh_find_after_restore(state, true);
             state.status = "redo mod.ini";
+            append_log(state, "[editor] redo mod.ini");
         }
     }
     ImGui::EndDisabled();
@@ -12723,7 +14524,7 @@ void draw_manifest_tab(AppState& state) {
     // row + inline find bar); `editor_visible` = plain mod.ini editor shown.
     const bool manifest_editor_visible = !state.manifest_highlight_view;
     draw_editor_find_controls(state, state.manifest_find, "manifest", "mod.ini", manifest_find_text(state), manifest_copy_text(state), mod_ini,
-                              manifest_editor_visible, true, &state.manifest_controls_active);
+                              manifest_editor_visible, true, true, true, &state.manifest_controls_active);
     const ImVec2 avail = ImGui::GetContentRegionAvail();
     const float body_h = std::max(120.0f, avail.y - 4.0f);
     if (state.manifest_highlight_view) {
@@ -18149,6 +19950,7 @@ void draw_ui(AppState& state) {
         state.files_path_active = false;
         state.file_edit_active = false;
         state.file_controls_active = false;
+        state.workspace_search_active = false;
     }
     if (state.active_tab != TabManifest) {
         state.manifest_active = false;
@@ -18182,17 +19984,21 @@ void draw_ui(AppState& state) {
             const bool redo_pressed = ImGui::IsKeyPressed(ImGuiKey_Y, true) || (io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Z, true));
             if (undo_pressed || redo_pressed) {
                 if (state.active_tab == TabFiles && state.selected >= 0 && state.file_editable && !state.files_path_active &&
-                    !state.file_controls_active) {
+                    !state.file_controls_active && !state.workspace_search_active) {
                     const bool changed = undo_pressed ? file_undo_state(state) : file_redo_state(state);
                     if (changed) {
                         reload_active_file_input(state);
+                        refresh_find_after_restore(state, false);
                         state.status = std::string(undo_pressed ? "undo " : "redo ") + state.selected_file;
+                        append_log(state, std::string(undo_pressed ? "[editor] undo " : "[editor] redo ") + state.selected_file);
                     }
                 } else if (state.active_tab == TabManifest && state.selected >= 0 && !state.manifest_controls_active) {
                     const bool changed = undo_pressed ? manifest_undo_state(state) : manifest_redo_state(state);
                     if (changed) {
                         reload_active_manifest_input(state);
+                        refresh_find_after_restore(state, true);
                         state.status = undo_pressed ? "undo mod.ini" : "redo mod.ini";
+                        append_log(state, undo_pressed ? "[editor] undo mod.ini" : "[editor] redo mod.ini");
                     }
                 }
             }
@@ -18285,7 +20091,11 @@ void print_usage() {
         "  --file PATH          preselect a file in the Files tab (relative to the selected mod; implies --tab files unless --tab is given)\n"
         "  --file-preview       start with the highlighted read-only preview (Files selected file / Manifest mod.ini)\n"
         "  --editor-demo        simulate an unsaved demo edit + undo/redo history on the Files/Manifest editor (never writes; for screenshots/QA)\n"
-        "  --find QUERY         open the Files/Manifest find bar with QUERY (first match selected; preview highlights all + current; never writes)\n"
+        "  --find QUERY         open the Files/Manifest find/replace bar with QUERY (first match selected; preview highlights all + current; never writes)\n"
+        "  --replace TEXT       prefill the find/replace bar's replacement box (with --find; regex mode expands $1-$9/$&/$$; never writes)\n"
+        "  --regex              start the find/replace bar (or --multifind) in ECMAScript regex mode\n"
+        "  --match-case         start the find/replace bar (or --multifind) with case-sensitive matching\n"
+        "  --multifind QUERY    open the Files workspace-search panel and run a read-only multi-file search for QUERY on startup (combine with --regex/--match-case; click a result to open mod+file+line)\n"
         "  --jump-line N|:N     jump to line N in the active editor context (preview scroll/highlight, or editor caret; clamps out-of-range)\n"
         "  --copy-demo          copy the active editor content to the clipboard and show the copied feedback (never writes files; for screenshots/QA)\n"
         "  --verify-archive FILE  open Release, fill 校验发布归档 with FILE and run `rmtool release --verify-archive FILE --json` on startup (read-only; no Relink checkout or mod needed)\n"
@@ -18309,7 +20119,7 @@ void print_usage() {
         "  --agent-probe        open the Agent (AI/MCP) tab and run one read-only `rmtool agent call presets --args '{}' --json` probe on startup (no writes; for screenshots/QA)\n"
         "  --tab NAME|N         start on a detail tab; N is the visual position 0..15 (0 manifest, 1 check, 2 load-plan, 3 audit, 4 inspect, 5 files, 6 locales, 7 builder, 8 pack, 9 catalog, 10 ports, 11 run, 12 diagnostics, 13 release, 14 coexist, 15 agent)\n"
         "                       NAME: manifest check load-plan audit inspect files locales builder pack catalog ports run diagnostics release coexist agent (aliases: ai, mcp)\n"
-        "  --self-test          headless check of catalog + snippet insertion + checks/audit/diagnostics + release review/archive/verify/index/sign/pack-only/index-verify + agent/MCP manifest/config/read-only-probe/write-gate + pack/install/launch/builder + ports forms + editor undo/redo + syntax tokenizer + find/jump/copy helpers (no window; for CI)\n"
+        "  --self-test          headless check of catalog + snippet insertion + checks/audit/diagnostics + release review/archive/verify/index/sign/pack-only/index-verify + agent/MCP manifest/config/read-only-probe/write-gate + pack/install/launch/builder + ports forms + editor undo/redo + syntax tokenizer + find/replace/regex + multi-file search helpers (no window; for CI)\n"
         "  --self-test-authoring  read-only template and dependency checks; prints `authoring self-test OK: mods=... ready=... templates=... available=... edges=... problems=...`\n"
         "  --load-plan          check all scanned mods (alias: --deps-report)\n"
         "  --graph              start Load plan in the dependency-graph view (`rmtool deps --json <workspace>`; implies --tab load-plan)\n"
@@ -18507,6 +20317,50 @@ void qa_dump_clipboard(const char* tag, const AppState& state, bool expect_path)
                  clip.c_str());
 }
 
+// ---- RM_WB_QA=replace/replaceall/badregex/multfind state dumps ----
+// QA-only replace/regex state dump: find bar fields, regex error, replacement
+// notice, buffer/history/modified state and the specific markers used by the
+// QA scripts on hello-f1/main.lua (first_frame_ready / local first_frame /
+// let first_frame) plus log markers.
+void qa_dump_replace(const char* tag, const AppState& state, bool manifest) {
+    const editor::FindState& find = manifest ? state.manifest_find : state.file_find;
+    const std::string& buffer = manifest ? state.manifest_text : state.file_edit;
+    const editor::UndoStack& history = manifest ? state.manifest_history : state.file_history;
+    const bool modified = manifest ? history.dirty() : state.file_modified;
+    const std::string log = state.log;
+    auto has_log = [&](const char* needle) { return log.find(needle) != std::string::npos; };
+    std::fprintf(stderr,
+                 "qa[%s] file=%s open=%d query='%s' regex=%d replace='%s' current=%d matches=%zu count=%s truncated=%d regex_error=%d regex_code='%s' "
+                 "notice='%s' notice_error=%d modified=%d undo_depth=%zu redo_depth=%zu buffer_bytes=%zu first_frame_ready=%d local_first=%d let_first=%d "
+                 "status='%s' log_replace=%d log_undo=%d log_redo=%d log_badregex=%d log_opened=%d\n",
+                 tag, manifest ? "mod.ini" : state.selected_file.c_str(), find.open ? 1 : 0, find.query.c_str(), find.regex_mode ? 1 : 0,
+                 find.replace_text.c_str(), find.current, find.matches.size(), editor::count_label(find).c_str(), find.matches_truncated ? 1 : 0,
+                 find.regex_error.empty() ? 0 : 1, find.regex_error_code.c_str(), find.replace_notice.c_str(),
+                 find.replace_notice_error ? 1 : 0, modified ? 1 : 0, history.undo_depth(), history.redo_depth(), buffer.size(),
+                 buffer.find("first_frame_ready") != std::string::npos ? 1 : 0, buffer.find("local first_frame") != std::string::npos ? 1 : 0,
+                 buffer.find("let first_frame") != std::string::npos ? 1 : 0, state.status.c_str(), has_log("[replace]") ? 1 : 0,
+                 has_log("[editor] undo") ? 1 : 0, has_log("[editor] redo") ? 1 : 0, has_log("[find] invalid regex") ? 1 : 0,
+                 has_log("[find] opened") ? 1 : 0);
+}
+
+// QA-only workspace-search panel state dump: results/summary/selection,
+// opened mod/file/line and the read-only preview state.
+void qa_dump_search(const char* tag, const AppState& state) {
+    const editor::SearchState& search = state.workspace_search;
+    const std::string log = state.log;
+    auto has_log = [&](const char* needle) { return log.find(needle) != std::string::npos; };
+    const std::string mod = state.selected >= 0 && state.selected < static_cast<int>(state.mods.size()) ? relative_label(state, state.mods[state.selected])
+                                                                                                      : std::string();
+    std::fprintf(stderr,
+                 "qa[%s] open=%d query='%s' regex=%d case=%d ran=%d ok=%d hits=%zu files=%zu mods=%zu scanned=%zu truncated=%d selected=%d notice='%s' "
+                 "status='%s' mod='%s' file='%s' highlight=%ld scroll_line=%ld preview_view=%d modified=%d log_search=%d log_opened=%d\n",
+                 tag, search.open ? 1 : 0, search.query.c_str(), search.regex_mode ? 1 : 0, search.case_sensitive ? 1 : 0, search.ran ? 1 : 0,
+                 search.result.ok ? 1 : 0, search.result.hits.size(), search.result.files_matched, search.result.mods_matched, search.result.files_scanned,
+                 search.result.truncated ? 1 : 0, search.selected, search.notice.c_str(), state.status.c_str(), mod.c_str(),
+                 state.selected_file.c_str(), state.file_find.highlight_line, state.file_find.scroll_line, state.file_highlight_view ? 1 : 0,
+                 state.file_modified ? 1 : 0, has_log("[search] ") ? 1 : 0, has_log("[search] opened") ? 1 : 0);
+}
+
 // QA-only SDL event script for the find / jump / copy flows. Coordinates are
 // for the fixed 1360x860 offscreen window; the mode is selected by RM_WB_QA and
 // matches the evidence commands in docs/evidence/2026-12-30-workbench-find.md.
@@ -18530,6 +20384,27 @@ void inject_find_script(SDL_Window* window, AppState& state, int frame) {
     const float m_tools_y = 221.0f;
     const float m_find_y = 259.0f;
     auto click = [&](float x, float y, int down_frame) {
+        if (frame == down_frame - 1) push_move(window, x, y);
+        else if (frame == down_frame) push_button(window, x, y, true);
+        else if (frame == down_frame + 1) push_button(window, x, y, false);
+    };
+    // New (replace / regex / workspace-search) controls, calibrated from the
+    // 1360x860 Chinese dark offscreen pixels: replace row center y=352
+    // (replace input 610..815, 替换 822..872, 全部替换 880..947, 正则 953..1012);
+    // search panel row 1 center y=230 (query 340..643, 搜索 812..866, 关闭
+    // 866..910); result rows are 24px high with 8px spacing (centers y=308,
+    // 340, 372, 404 for rows 1..4).
+    const float f_row3_y = 352.0f;
+    const float f_replace_in_x = 700.0f;
+    const float f_replace_btn_x = 847.0f;
+    const float f_replace_all_x = 913.0f;
+    const float f_regex_x = 970.0f;
+    const float s_query_y = 230.0f;
+    const float s_search_x = 838.0f;
+    const float s_row_x = 500.0f;
+    const float s_row1_y = 308.0f;
+    const float s_row2_y = 340.0f;
+    auto click3 = [&](float x, float y, int down_frame) {
         if (frame == down_frame - 1) push_move(window, x, y);
         else if (frame == down_frame) push_button(window, x, y, true);
         else if (frame == down_frame + 1) push_button(window, x, y, false);
@@ -18708,10 +20583,80 @@ void inject_find_script(SDL_Window* window, AppState& state, int frame) {
         }
         return;
     }
+
+    // RM_WB_QA=replace (Files preview, --find "(first_frame)" literal -> 0):
+    // click 正则 (regex on -> 3 matches), click replace input, type "$1_ready",
+    // click 替换 -> first_frame -> first_frame_ready, advances to match 2/3.
+    if (std::strcmp(script, "replace") == 0) {
+        switch (frame) {
+            case 3: case 4: case 5: click3(f_regex_x, f_row3_y, 4); break;
+            case 8: qa_dump_replace("regex-on", state, false); break;
+            case 10: case 11: case 12: click3(f_replace_in_x, f_row3_y, 11); break;
+            case 14: push_text(window, "$1_ready"); break;
+            case 16: qa_dump_replace("typed", state, false); break;
+            case 18: case 19: case 20: click3(f_replace_btn_x, f_row3_y, 19); break;
+            case 23: qa_dump_replace("after-replace", state, false); break;
+            case 25: push_move(window, 1310.0f, 500.0f); break;
+            default: break;
+        }
+        return;
+    }
+
+    // RM_WB_QA=replaceall (Files preview, --find local --replace let):
+    // click 全部替换 (4 replacements, one snapshot, matches 0/0) -> dump;
+    // Ctrl+Z (restores 4 matches, clean, matches 4, current 0, notice cleared)
+    // -> dump; Ctrl+Y (re-applies) -> dump; final frame is the redo state.
+    if (std::strcmp(script, "replaceall") == 0) {
+        switch (frame) {
+            case 3: case 4: case 5: click3(f_replace_all_x, f_row3_y, 4); break;
+            case 8: qa_dump_replace("all", state, false); break;
+            case 10: push_chord(window, SDLK_Z, SDL_SCANCODE_Z, true, false, true); break;
+            case 11: push_chord(window, SDLK_Z, SDL_SCANCODE_Z, true, false, false); break;
+            case 14: qa_dump_replace("undo", state, false); break;
+            case 16: push_chord(window, SDLK_Y, SDL_SCANCODE_Y, true, false, true); break;
+            case 17: push_chord(window, SDLK_Y, SDL_SCANCODE_Y, true, false, false); break;
+            case 20: qa_dump_replace("redo", state, false); break;
+            case 22: push_move(window, 1310.0f, 500.0f); break;
+            default: break;
+        }
+        return;
+    }
+
+    // RM_WB_QA=badregex (Files preview, --find "(" literal matches -> 0):
+    // click 正则 -> invalid regex (red error, 0/0, buffer/history untouched);
+    // hover the disabled 全部替换 button to show its tooltip; dumps confirm no
+    // edit and no [replace] log.
+    if (std::strcmp(script, "badregex") == 0) {
+        switch (frame) {
+            case 3: case 4: case 5: click3(f_regex_x, f_row3_y, 4); break;
+            case 8: qa_dump_replace("bad", state, false); break;
+            case 11: push_move(window, f_replace_all_x, f_row3_y); break;
+            case 20: qa_dump_replace("after-hover", state, false); break;
+            default: break;
+        }
+        return;
+    }
+
+    // RM_WB_QA=multfind (Files, --file main.lua --file-preview --multifind
+    // rm.log): click 搜索 to rerun the scan, then click result row 2
+    // (dep-user/main.lua:7) -> switches mod, opens the file in the read-only
+    // highlight preview, jump-highlights line 7; the panel row stays selected.
+    if (std::strcmp(script, "multfind") == 0) {
+        switch (frame) {
+            case 3: case 4: case 5: click3(s_search_x, s_query_y, 4); break;
+            case 8: qa_dump_search("rerun", state); break;
+            case 10: case 11: case 12: click3(s_row_x, s_row2_y, 11); break;
+            case 15: qa_dump_search("opened", state); break;
+            case 17: push_move(window, 1310.0f, 500.0f); break;
+            default: break;
+        }
+        return;
+    }
     (void)m_jump_x;
     (void)m_tools_y;
     (void)f_prev_x;
     (void)f_go_x;
+    (void)s_row1_y;
 }
 
 }  // namespace qa
@@ -18762,6 +20707,12 @@ int main(int argc, char** argv) {
     bool find_flag = false;
     bool jump_flag = false;
     bool copy_demo_flag = false;
+    std::string initial_replace;
+    bool replace_flag = false;
+    bool regex_flag = false;
+    bool match_case_flag = false;
+    std::string initial_search;
+    bool search_flag = false;
     bool explicit_tab = false;
     bool graph_flag = false;
     // Release archive / verify screenshots + QA: `--verify-archive FILE` fills
@@ -18888,6 +20839,16 @@ int main(int argc, char** argv) {
             jump_flag = true;
         } else if (arg == "--copy-demo") {
             copy_demo_flag = true;
+        } else if (arg == "--replace") {
+            if (!next(initial_replace)) return 2;
+            replace_flag = true;
+        } else if (arg == "--regex") {
+            regex_flag = true;
+        } else if (arg == "--match-case") {
+            match_case_flag = true;
+        } else if (arg == "--multifind") {
+            if (!next(initial_search)) return 2;
+            search_flag = true;
         } else if (arg == "--verify-archive") {
             if (!next(initial_verify_archive)) return 2;
             verify_archive_flag = true;
@@ -19023,6 +20984,10 @@ int main(int argc, char** argv) {
     if (agent_probe_flag && !explicit_tab) {
         state.active_tab = TabAgent;
         state.pending_tab = TabAgent;
+    }
+    if (search_flag && !explicit_tab) {
+        state.active_tab = TabFiles;
+        state.pending_tab = TabFiles;
     }
 
     if (test_install) return rmwb::test_install();
@@ -19188,12 +21153,13 @@ int main(int argc, char** argv) {
     if (verify_archive_flag) run_release_verify(state);
     if (agent_probe_flag) state.agent_probe_requested = true;
 
-    // --find / --jump-line / --copy-demo: screenshot/QA state on the active
-    // editor context (Manifest tab -> mod.ini, otherwise the selected Files
-    // file). Applied after catalog/ports so the topbar status shows the
-    // find/jump/copy result; never writes files (copy only touches the
-    // clipboard, find/jump only move UI state/selection).
-    if (find_flag || jump_flag || copy_demo_flag) {
+    // --find / --replace / --regex / --match-case / --jump-line / --copy-demo:
+    // screenshot/QA state on the active editor context (Manifest tab ->
+    // mod.ini, otherwise the selected Files file). Applied after catalog/ports
+    // so the topbar status shows the find/replace/jump/copy result; never
+    // writes files (copy only touches the clipboard, find/replace/jump only
+    // move UI state/selection/history).
+    if (find_flag || replace_flag || jump_flag || copy_demo_flag) {
         const bool manifest_context = state.active_tab == TabManifest;
         editor::FindState& find = manifest_context ? state.manifest_find : state.file_find;
         const std::string& text = manifest_context ? manifest_find_text(state) : file_find_text(state);
@@ -19207,12 +21173,18 @@ int main(int argc, char** argv) {
         const bool searchable = manifest_context ? state.selected >= 0 : (state.selected >= 0 && (state.file_editable || file_preview_is_text(state)));
         const bool editor_visible =
             manifest_context ? (state.selected >= 0 && !state.manifest_highlight_view) : (state.selected >= 0 && state.file_editable && !state.file_highlight_view);
-        if (find_flag) {
+        if (find_flag || replace_flag) {
+            // --regex / --match-case configure the find bar; --replace prefills
+            // the replacement box.  --replace without --find opens the bar with
+            // an empty query (0/0) so the replacement UI is visible.
+            find.regex_mode = regex_flag;
+            find.case_sensitive = match_case_flag;
+            if (replace_flag) find.replace_text = initial_replace;
+            if (find_flag) find.query = initial_find;
             if (searchable) {
-                find.query = initial_find;
                 open_editor_find(state, find, text, label);
             } else {
-                std::fprintf(stderr, "rmworkbench: --find ignored: no searchable file/mod selected\n");
+                std::fprintf(stderr, "rmworkbench: %s ignored: no searchable file/mod selected\n", find_flag ? "--find" : "--replace");
             }
         }
         if (jump_flag) {
@@ -19230,6 +21202,19 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "rmworkbench: --copy-demo ignored: no copyable file/mod selected\n");
             }
         }
+    }
+    // --multifind QUERY: open the Files workspace-search panel and run the
+    // read-only scan once on startup (combines with --regex / --match-case;
+    // never writes).  Results stay clickable; `--tab files` is implied unless
+    // an explicit --tab was given.
+    if (search_flag) {
+        editor::SearchState& search = state.workspace_search;
+        search.query = initial_search;
+        search.regex_mode = regex_flag;
+        search.case_sensitive = match_case_flag;
+        editor::open_search(search);
+        search.focus_query = false;
+        run_workspace_search_action(state);
     }
 
     bool done = false;
