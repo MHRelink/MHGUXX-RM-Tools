@@ -2829,7 +2829,9 @@ def check_town_assets(
         f"--assets-dir/assets_dir {base} is missing required private town archive(s) "
         f"(closest layout: {best_label}):"
     ]
-    lines.extend(f"  - {path}" for path in best_missing)
+    # Show POSIX-style paths relative to the supplied assets directory so error
+    # messages are stable across platforms (tests/docs use ``<mod>/<key>/npc.arc``).
+    lines.extend(f"  - {path.relative_to(base).as_posix()}" for path in best_missing)
     lines.append(
         "Place v.arc and a00.arc (plus npc.arc when npc is true) under "
         "romfs/nativeNX/arc/rtown/<mod_id>/<key>/ inside the mod folder; --assets-dir may point at "
