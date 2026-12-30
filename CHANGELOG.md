@@ -2,7 +2,7 @@
 
 本文件记录 `MHGUXX-RM-Tools` 的公开里程碑；详细证据见 `docs/evidence/`、完整功能见 `README.md`、计划见 `docs/ROADMAP.md`。
 
-## 0.1.0 — 2026-12-30/31（首个公开预览）
+## 0.1.0 — 2026-12-30/31（首个公开预览；2026-12-31 仓库转为公开）
 
 **定位**：只服务 `MHGUXX-Relink` **Runtime Mods（RM API）** 的模组开发工具链（CLI + Workbench；不含 Forge/MHguSDK，不含资产/模型编辑器，不含游戏数据）。
 

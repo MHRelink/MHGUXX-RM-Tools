@@ -192,7 +192,7 @@
 ## 公开仓库（2026-12-31）
 
 - `MHRelink/MHGUXX-RM-Tools` 由私有转为 **public**；`CONTRIBUTING.md` 改为公开贡献约定（727 tests、Actions/PR 模板、密钥/数据禁止项），新增 `SECURITY.md`、`CHANGELOG.md`、`.github/ISSUE_TEMPLATE/{bug_report,feature_request}.yml` 与 `.github/pull_request_template.md`；README 增加 CI/许可徽章与英文 TL;DR；非证据文档中的个人临时仓库名改为 `OWNER/...` 占位（`docs/evidence/` 保留历史记录）。
-- 公开前审计：无密钥/私钥/令牌/构建产物/`ed25519.key`/`*.b64`/`.work` 入库；无个人绝对路径进入新增文档（历史证据截图/日志除外）；`.gitignore` 覆盖 `.work/`/`build/`/`dist/`/`*.rmod`/`runtime_mods/`/`keys/`/`*.egg-info`；`LICENSE`（Mulan PSL v2）与 `third_party/` 许可说明保持；CI 在公开仓库 Actions 上运行（tests 6/6、Workbench build 2/2）；公开后用匿名 clone 复验 `make test`（727）与 `rmtool --help`/`doctor`。
+- 公开前审计：无密钥/私钥/令牌/构建产物/`ed25519.key`/`*.b64`/`.work` 入库；无个人绝对路径进入新增文档（历史证据截图/日志除外）；`.gitignore` 覆盖 `.work/`/`build/`/`dist/`/`*.rmod`/`runtime_mods/`/`keys/`/`*.egg-info`；`LICENSE`（Mulan PSL v2）与 `third_party/` 许可说明保持；CI 在公开仓库 Actions 上运行（`aa740c5`：tests `52800545360` 6/6、Workbench build `52800545401` 2/2）；公开后匿名 clone（`aa740c5`）复验 `727 tests`、`rmtool --version`/`doctor`；private vulnerability reporting 已启用；详见 [`evidence/2026-12-31-public-release.md`](evidence/2026-12-31-public-release.md)。
 - 仓库元数据：描述双语化、topics（`mhgu`/`monster-hunter-generations-ultimate`/`runtime-mods`/`modding-tools`/`python`/`imgui`/`sdl3`/`mhgu-relink`）；主页指向 `MHGUXX-Relink`。
 
 ## 跨里程碑原则
