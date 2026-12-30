@@ -7615,8 +7615,8 @@ bool self_test_release_complete_pure() {
         std::error_code ec;
         fs::remove_all(fs::u8path(scratch), ec);
         const ReleaseKeygenCheck fresh = release_keygen_options_check(scratch, false, "/relink");
-        RC_PURE(fresh.error.empty() && fresh.key_path == scratch + "/ed25519.key" && fresh.pub_path == scratch + "/ed25519.pub" && !fresh.key_exists &&
-                    !fresh.pub_exists,
+        RC_PURE(fresh.error.empty() && generic_path(fresh.key_path) == generic_path(scratch + "/ed25519.key") &&
+                    generic_path(fresh.pub_path) == generic_path(scratch + "/ed25519.pub") && !fresh.key_exists && !fresh.pub_exists,
                 "fresh keygen dir must be allowed");
         RC_PURE(release_keygen_options_check("/relink/sdk/keys", false, "/relink").error.find("Relink checkout") != std::string::npos,
                 "keygen inside Relink must be refused");
@@ -7638,11 +7638,18 @@ bool self_test_release_complete_pure() {
     RC_PURE(index_verify_options_error("/idx/index.json", "  ") == "--pub PUBLIC.pem is required to verify an index signature",
             "missing pub pre-validation mismatch");
     RC_PURE(index_verify_options_error("/idx/index.json", "/pub").empty(), "index+pub must be allowed");
-    RC_PURE(resolve_abs_path_field("  ", "/cwd").empty() && resolve_abs_path_field("out/index.json", "/cwd") == "/cwd/out/index.json" &&
-                resolve_abs_path_field("/abs/index.json", "/cwd") == "/abs/index.json",
-            "index-verify path resolution mismatch");
-    RC_PURE(derived_index_verify_sig("/out/index.json") == "/out/index.json.sig" && derived_index_verify_sig("").empty(),
-            "derived index-verify signature path mismatch");
+    {
+        const std::string abs_index = (fs::current_path() / "abs-index.json").u8string();
+        const auto generic_path = [](const std::string& value) {
+            return fs::u8path(value).lexically_normal().generic_u8string();
+        };
+        RC_PURE(resolve_abs_path_field("  ", "/cwd").empty() &&
+                    generic_path(resolve_abs_path_field("out/index.json", "/cwd")) == "/cwd/out/index.json" &&
+                    generic_path(resolve_abs_path_field(abs_index, "/cwd")) == generic_path(abs_index),
+                "index-verify path resolution mismatch");
+        RC_PURE(generic_path(derived_index_verify_sig("/out/index.json")) == "/out/index.json.sig" && derived_index_verify_sig("").empty(),
+                "derived index-verify signature path mismatch");
+    }
     RC_PURE(build_index_verify_args("/out/index.json", {}, "/keys/ed25519.pub") ==
                 Args({"index-verify", "/out/index.json", "--pub", "/keys/ed25519.pub", "--json"}),
             "index-verify argv with default sig mismatch");
@@ -7849,7 +7856,8 @@ bool self_test_release_complete(AppState& state, const fs::path& selftest_dir) {
                      "release pack OK: " + rmod + " (" + std::to_string(pack.size) + " bytes, sha256 " + pack.sha256 +
                          ") · signed=false verified=false · no release ZIP (pack only)",
                  "pack-only inline line mismatch");
-        const std::string cmd_prefix = "[release] command: release " + mod + " --out " + pack_out.u8string() + " --siblings " + siblings_dir.u8string();
+        const std::string cmd_prefix = "[release] command: release " + mod + " " + format_command_line({"--out", pack_out.u8string()}) +
+                                       " " + format_command_line({"--siblings", siblings_dir.u8string()});
         RC_CHECK(state.log.find("[release] hello-f1: READY (pack-only, rc=0)") != std::string::npos &&
                      state.log.find("[release] archive: " + rmod + " (sha256 " + pack.sha256 + ", " + std::to_string(pack.size) +
                                     " bytes, signed=false, verified=false)") != std::string::npos,
@@ -8086,14 +8094,13 @@ bool self_test_release_complete(AppState& state, const fs::path& selftest_dir) {
                  "signed archive outputs missing");
         const size_t cmd_pos = state.log.rfind("[release] command: ");
         const std::string archive_cmd = cmd_pos == std::string::npos ? std::string() : state.log.substr(cmd_pos);
-        RC_CHECK(archive_cmd.find("release " + mod + " --archive --with-index --archive-name selftest-complete.zip --out " + signed_out.u8string() +
-                                  " --siblings " + siblings_dir.u8string() + " --key " + key_path + " --pub " + pub_path + " --force") == std::string::npos,
-                 "signed archive command unexpectedly passed --force");
-        RC_CHECK(archive_cmd.find("--archive") != std::string::npos && archive_cmd.find("--with-index") != std::string::npos &&
-                     archive_cmd.find("--archive-name selftest-complete.zip") != std::string::npos &&
-                     archive_cmd.find("--out " + signed_out.u8string()) != std::string::npos &&
-                     archive_cmd.find("--siblings " + siblings_dir.u8string()) != std::string::npos &&
-                     archive_cmd.find("--key " + key_path) != std::string::npos && archive_cmd.find("--pub " + pub_path) != std::string::npos,
+        const std::string signed_cmd_expected =
+            "release " + mod + " --archive --with-index --archive-name selftest-complete.zip " +
+            format_command_line({"--out", signed_out.u8string()}) + " " +
+            format_command_line({"--siblings", siblings_dir.u8string()}) + " " +
+            format_command_line({"--key", key_path}) + " " + format_command_line({"--pub", pub_path});
+        RC_CHECK(archive_cmd.find(" --force") == std::string::npos, "signed archive command unexpectedly passed --force");
+        RC_CHECK(archive_cmd.find(signed_cmd_expected) != std::string::npos && archive_cmd.find(" --json") != std::string::npos,
                  "signed archive command echo mismatch");
         RC_CHECK(!leaks_key(state.log) && !leaks_key(state.release_archive_log) && !leaks_key(release_summary(state)),
                  "signed archive leaked key material");
@@ -8142,8 +8149,10 @@ bool self_test_release_complete(AppState& state, const fs::path& selftest_dir) {
             RC_CHECK(state.release_index_verify_log == "index-verify OK: " + idx + " (sha256 " + iv.index_sha256 + ", " +
                                                            std::to_string(iv.index_size) + " bytes, 1 mods, ed25519 verified, signature " + sig + ")",
                      "index-verify OK log line mismatch");
+            const std::string expected_iv_cmd =
+                "[index-verify] command: " + format_command_line({"index-verify", idx, "--pub", pub_path, "--json"});
             RC_CHECK(state.log.find("[index-verify] index-verify OK: ") != std::string::npos &&
-                         state.log.find("[index-verify] command: index-verify " + idx + " --pub " + pub_path + " --json") != std::string::npos,
+                         state.log.find(expected_iv_cmd) != std::string::npos,
                      "index-verify OK log/command echo mismatch");
             RC_CHECK(state.log.rfind("[index-verify] command: ") != std::string::npos &&
                          state.log.substr(state.log.rfind("[index-verify] command: ")).find("--relink") == std::string::npos &&
@@ -8155,7 +8164,7 @@ bool self_test_release_complete(AppState& state, const fs::path& selftest_dir) {
         state.release_index_verify_sig = sig;
         RC_CHECK(run_index_verify(state) && state.release_index_verify_ok, "index-verify explicit --sig failed");
         RC_CHECK(state.log.rfind("[index-verify] command: ") != std::string::npos &&
-                     state.log.substr(state.log.rfind("[index-verify] command: ")).find("--sig " + sig) != std::string::npos,
+                     state.log.substr(state.log.rfind("[index-verify] command: ")).find(format_command_line({"--sig", sig})) != std::string::npos,
                  "index-verify explicit --sig command echo mismatch");
 
         // Tampered signature payload: flip one base64 character -> rc1 mismatch.
