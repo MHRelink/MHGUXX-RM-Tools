@@ -53,6 +53,37 @@ Capabilities
   ``mhgu.recipe(..., {native=true, ...})`` into a native weapon declared in
   the same mod (``native`` gunsmith shop/forge/upgrade/derive).  Native
   monster rows are intentionally not emitted (see the limits below).
+* Native ``amulet`` bundles (``--type amulet --amulet-file FILE`` / batch
+  ``{"type": "amulet", "native": {...}}``): emit one raw ``amulets`` object
+  (``tiers`` + ``skill_pools`` + ``slot_pools``) through
+  ``mhgu.native_rows({ amulets = {...} })``.  Field/range rules mirror
+  ``runtime/gu/src/equipment/manifest.rs`` (``AmuletsSectionJson`` &
+  friends) and ``runtime/gu/bindings/src/amulet.rs``: tier id 11..255 (0..10
+  reserved for built-in GU tiers), price u32, rarity u8, required name and
+  details; skill pools 0..7 with ``skill_type`` u16 and i8
+  ``min_value``/``max_value`` (builder also requires ``min <= max``); slot
+  pools 0..3 with exactly four probabilities 0..255 summing <= 100.  Multiple
+  batch ``amulet`` entries are merged into one ``amulets`` object (one per
+  batch, as ``mhgu.lua`` requires) and duplicate tier IDs are rejected.
+* RM content presets (``--type effect_preset|trait_preset`` /
+  batch ``{"type": "effect_preset", "template": ..., "params": {...}}``):
+  emit one named entry in the native ``effect_presets``/``trait_presets`` map
+  through ``mhgu.native_rows``.  Each preset stores only
+  ``{template|preset, params?}``; the content key IS the preset name.
+  ``mhgu:*`` template names are checked against the backend's builtin
+  template set (``runtime/gu/src/equipment/{effects,traits}/builtin.rs``),
+  non-builtin providers pass through, and preset chains are checked for
+  cycles / max depth 8 / cross-store references.  ``params`` mirrors
+  ``mhgu.lua`` ``native_json`` limits (no null, no empty objects, numbers
+  within +-4294967295, table depth < 16).  Presets are registered, not
+  applied: bind them from armor ``effects``/``traits`` (same or another mod)
+  or hand-written equipment rows.
+* Armor ``effects`` / ``traits`` bindings (``--effects``/``--traits`` or
+  batch ``"effects": [...]``/``"traits": [...]``): emitted inside the native
+  ``armor`` row as ``EffectBindingJson`` arrays.  Bare strings in ``effects``
+  are preset references (``BindingRef::Preset``); bare strings in ``traits``
+  use the backend Auto shorthand (trait preset first, then template name).
+  Detailed ``{template|preset, params?}`` objects are emitted as provided.
 * Localized names and descriptions: upstream accepts either a plain string or a
   locale table (``name = { en = "...", zh = "..." }``,
   ``description = { ... }``).  ``name_locales`` / ``description_locales`` emit
@@ -102,15 +133,15 @@ README for single-entry builds. JSON batches enforce them before staging any fil
 
 Out of scope (verified against ``mhgu.lua`` / the GU backend and documented in
 the generated README and ``docs/AUTHORING.md``): custom monsters (native
-``monsters`` rows require species resources and a controller/behavior graph;
-the builder only emits monster metadata), amulets (one ``amulets`` native row
-combines ``tiers`` + ``skill_pools`` + ``slot_pools``), effect/trait presets
-(``effect_presets``/``trait_presets`` only store template references; no
-template provider is bundled and multiple entries must be merged into one
-``mhgu.native_rows`` object), standalone controllers (the backend rejects an
-unbound controller; use ``--controller registered`` on a custom style),
-``gauge``/``commands``/Lua callbacks and hand-written native weapons/armor
-outside the builder.  See ``docs/ROADMAP.md``.
+``monsters`` rows require species resources, a template/behavior or
+controller/action graph plus asset files; the builder only emits monster
+metadata), standalone controllers (the backend rejects an unbound controller;
+use ``--controller registered`` on a custom style), template *implementations*
+for custom presets (the backend builtin ``mhgu:*`` templates are always
+available, other providers must come from another mod), effect/trait bindings
+on items/native weapons (only armor rows carry ``effects``/``traits`` through
+``mhgu.equipment``), ``gauge``/``commands``/Lua callbacks and hand-written
+native weapons/armor outside the builder.  See ``docs/ROADMAP.md``.
 """
 
 from __future__ import annotations
@@ -141,9 +172,23 @@ METADATA_TYPES = ("quest", "map", "monster", "recipe")
 #: New declaration types that also accept a native row (``--native`` / batch ``native``).
 NATIVE_ROW_TYPES = ("quest", "map", "recipe")
 
+#: Native bundle type: one ``amulets`` object (``tiers`` + ``skill_pools`` +
+#: ``slot_pools``) submitted atomically through ``mhgu.native_rows``.
+AMULET_TYPE = "amulet"
+
+#: RM content preset types: each entry registers one named preset in the native
+#: ``effect_presets`` / ``trait_presets`` map through ``mhgu.native_rows``.
+PRESET_TYPES = ("effect_preset", "trait_preset")
+
+#: Content types that contribute raw ``mhgu.native_rows`` fragments.  Multiple
+#: batch entries of the same family are merged into one object per batch key
+#: because ``mhgu.lua`` accepts at most one ``amulets``/``effect_presets``/
+#: ``trait_presets`` object per finalization.
+NATIVE_BUNDLE_TYPES = (AMULET_TYPE,) + PRESET_TYPES
+
 #: Every type accepted by ``content new --type`` and ``content batch`` entries.
 #: ``CONTENT_TYPES`` stays the legacy item/armor/weapon/style tuple for compatibility.
-BUILDER_TYPES = CONTENT_TYPES + METADATA_TYPES
+BUILDER_TYPES = CONTENT_TYPES + METADATA_TYPES + NATIVE_BUNDLE_TYPES
 
 #: Relink native style controllers (``mhgu.lua`` ``validate_style`` / ``Binding::valid``).
 CUSTOM_CONTROLLERS = ("stock", "swap_x_a", "registered")
@@ -205,6 +250,58 @@ NATIVE_QUEST_AREA_RANGE = (0, 12)
 QUEST_CATEGORIES = ("village", "hub", "arena", "training", "special_permit")
 QUEST_UNLOCK_KINDS = ("always", "locked", "mirror")
 MAP_NAME_SLOTS = 9
+
+#: Native ``amulets`` bundle schema mirrored from ``mhgu.lua`` ``native_batch``
+#: (raw pass-through through ``mhgu.native_rows``), ``runtime/gu/src/equipment/
+#: manifest.rs`` (``AmuletsSectionJson`` / ``AmuletTierJson`` / ``AmuletSkillJson``
+#: / ``AmuletSlotJson``) and ``runtime/gu/bindings/src/amulet.rs`` constants
+#: (``NATIVE_AMULET_TIER_COUNT = 11``, ``AMULET_SKILL_POOLS = 8``,
+#: ``AMULET_SLOT_POOLS = 4``).  ``amulets`` is one atomic object per batch.
+AMULET_TIER_ID_RANGE = (11, 255)
+AMULET_TIER_PRICE_RANGE = (0, 0xFFFFFFFF)  # Rust u32
+AMULET_TIER_RARITY_RANGE = (0, 255)  # Rust u8
+AMULET_TIER_FIELDS = ("id", "name", "details", "price", "rarity")
+AMULET_SKILL_POOL_RANGE = (0, 7)
+AMULET_SKILL_TYPE_RANGE = (0, 0xFFFF)
+AMULET_SKILL_VALUE_RANGE = (-128, 127)  # Rust i8
+AMULET_SKILL_FIELDS = ("pool", "skill_type", "min_value", "max_value")
+AMULET_SLOT_POOL_RANGE = (0, 3)
+AMULET_SLOT_PROB_RANGE = (0, 255)  # Rust u8
+AMULET_SLOT_PROBS_LEN = 4
+AMULET_SLOT_SUM_MAX = 100
+AMULET_SLOT_FIELDS = ("pool", "probs")
+AMULET_SECTION_FIELDS = ("tiers", "skill_pools", "slot_pools")
+
+#: RM equipment effect/trait preset schema mirrored from ``runtime/gu/src/
+#: equipment/manifest.rs`` (``EffectPresetJson`` / ``EffectBindingJson`` /
+#: ``validate_effect_identifier`` / ``compile_effect_ref_and_params`` /
+#: ``compile_binding_list``) and ``runtime/gu/src/equipment/schema.rs``
+#: (``BindingRef`` / ``PresetStore`` / ``MAX_PRESET_DEPTH``).
+PRESET_SECTIONS = {"effect_preset": "effect_presets", "trait_preset": "trait_presets"}
+PRESET_TEMPLATE_FIELDS = ("template", "preset", "params")
+BINDING_FIELDS = PRESET_TEMPLATE_FIELDS
+PRESET_IDENTIFIER_MAX_BYTES = 127  # backend rejects raw.len() >= 128
+PRESET_MAX_DEPTH = 8  # schema.rs MAX_PRESET_DEPTH
+#: Builtin equipment templates always registered at GU startup by
+#: ``runtime/gu/src/equipment/manager.rs::install`` (``effects/builtin.rs`` /
+#: ``traits/builtin.rs``).  ``mhgu:`` is reserved for these providers:
+#: ``bindings.rs::validate_template_descriptor`` rejects every other ``mhgu:*``
+#: template name, so an unknown ``mhgu:*`` reference can never resolve.
+BUILTIN_EFFECT_TEMPLATES = (
+    "mhgu:draw_group", "mhgu:material_anim", "mhgu:bone_gimmick",
+    "mhgu:sound_bank", "mhgu:particle",
+)
+BUILTIN_TRAIT_TEMPLATES = (
+    "mhgu:bladescale", "mhgu:evade_reload", "mhgu:chaotic_affinity",
+    "mhgu:deviant_gauge", "mhgu:enhanced_close_coating",
+)
+BUILTIN_TEMPLATE_NAMES = BUILTIN_EFFECT_TEMPLATES + BUILTIN_TRAIT_TEMPLATES
+
+#: ``mhgu.lua`` ``native_json`` limits for raw native rows: numbers must be
+#: integers/floats with ``math.abs(value) <= 4294967295`` and table nesting is
+#: asserted ``depth < 16`` from the batch root (batch object = depth 0).
+NATIVE_JSON_MAX_ABS = 4294967295
+NATIVE_JSON_MAX_DEPTH = 15  # a table at depth 15 is accepted; depth 16 fails
 
 #: ``META_*`` fields are always allowed on metadata-only declarations.
 METADATA_FIELDS = set(META_NUM_RANGES) | set(META_STR_FIELDS) | {"content_id"}
@@ -390,6 +487,15 @@ class Declaration:
     meta: tuple[tuple[str, object], ...] = ()
     # Weapon level count (used to validate native recipe upgrade/derive levels).
     level_count: int | None = None
+    # Raw ``mhgu.native_rows`` fragments for amulet/preset declarations:
+    # ``(("amulets", {tiers, skill_pools, slot_pools}),)`` or
+    # ``(("effect_presets", {preset_name: {template|preset, params?}}),)``.
+    # ``write_mod`` merges fragments from all entries into one call.
+    native_rows: tuple[tuple[str, object], ...] = ()
+    # Normalized armor ``effects`` / ``traits`` bindings (preset/template name
+    # strings or ``{"template"|"preset": name, "params"?: {...}}`` dicts).
+    effects: tuple[object, ...] = ()
+    traits: tuple[object, ...] = ()
 
 
 def lua_string(value: str) -> str:
@@ -1767,6 +1873,536 @@ def _normalize_materials(value: object, *, native: bool, label: str = "materials
     return tuple(out)
 
 
+def _binding_identifier(label: str, value: object) -> str:
+    """Validate a preset/template reference name (backend ``validate_effect_identifier``)."""
+    if not isinstance(value, str) or not value or "\x00" in value:
+        raise ContentError(
+            f"{label} must be a non-empty preset/template name string without NUL: {value!r}"
+        )
+    if len(value.encode("utf-8")) > PRESET_IDENTIFIER_MAX_BYTES:
+        raise ContentError(
+            f"{label} must be shorter than 128 UTF-8 bytes (backend EffectPresetJson/EffectBindingJson "
+            f"identifier limit): {value!r}"
+        )
+    return value
+
+
+def _check_template_reference(label: str, name: str, *, store: str) -> str:
+    """Validate a template reference against the builtin ``mhgu:*`` template set.
+
+    ``runtime/gu/src/equipment/manager.rs::install`` always registers the
+    builtin effect/trait templates; ``bindings.rs::validate_template_descriptor``
+    rejects every non-builtin ``mhgu:*`` template registration, so an unknown
+    ``mhgu:*`` name can never resolve.  Non-``mhgu:*`` template names belong to
+    provider mods and are passed through.
+    """
+    if not name.startswith("mhgu:"):
+        return name
+    builtins = BUILTIN_EFFECT_TEMPLATES if store == "effect" else BUILTIN_TRAIT_TEMPLATES
+    other = BUILTIN_TRAIT_TEMPLATES if store == "effect" else BUILTIN_EFFECT_TEMPLATES
+    if name in builtins:
+        return name
+    if name in other:
+        raise ContentError(
+            f"{label}: {name!r} is a builtin {'trait' if store == 'effect' else 'effect'} template, "
+            f"not a {store} template (builtin {store} templates: {', '.join(builtins)})"
+        )
+    raise ContentError(
+        f"{label}: unknown builtin mhgu:* template {name!r}; builtin {store} templates: {', '.join(builtins)}. "
+        "The mhgu: namespace is reserved for builtin templates (the backend rejects non-builtin mhgu:* template "
+        "registrations), so use a custom provider template name instead (a template provided by another mod)"
+    )
+
+
+def _check_preset_reference(label: str, name: str) -> str:
+    """Reject ``mhgu:*`` preset references (reserved for builtin templates)."""
+    if name.startswith("mhgu:"):
+        raise ContentError(
+            f"{label}: {name!r} uses the reserved mhgu:* namespace, which only holds builtin template names; "
+            "reference builtin templates with the `template` field/key instead of `preset`"
+        )
+    return name
+
+
+def _native_json_value(label: str, value: object, *, depth: int) -> object:
+    """Validate a value that ``mhgu.lua`` ``native_json`` must encode.
+
+    Mirrors ``native_json``: numbers must be integers/floats with
+    ``math.abs(value) <= 4294967295``, strings must not contain NUL, objects
+    need string keys, and tables are asserted ``depth < 16`` from the batch
+    root.  JSON ``null`` cannot survive a Lua table literal (``{k = nil}`` is
+    no key at all), so it is rejected instead of silently dropped.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and (value != value or value in (float("inf"), float("-inf"))):
+            raise ContentError(f"{label} must be a finite number: {value!r}")
+        if abs(value) > NATIVE_JSON_MAX_ABS:
+            raise ContentError(
+                f"{label} numeric magnitude exceeds 4294967295 (mhgu.lua native_json only encodes numbers with "
+                f"math.abs(value) <= 4294967295): {value!r}"
+            )
+        return value
+    if isinstance(value, str):
+        if "\x00" in value:
+            raise ContentError(f"{label} must not contain NUL (native JSON strings are C strings): {value!r}")
+        return value
+    if isinstance(value, Mapping):
+        if not value:
+            raise ContentError(
+                f"{label} must not be an empty object/table: mhgu.lua native_json encodes an empty Lua table as JSON "
+                "[] (array), not {}, so the backend would reject it where an object is required (e.g. params); omit "
+                "the key instead"
+            )
+        if depth > NATIVE_JSON_MAX_DEPTH:
+            raise ContentError(
+                f"{label}: table nesting exceeds mhgu.lua native_json depth limit (tables are asserted depth < 16 "
+                f"from the batch root; reached depth {depth + 1})"
+            )
+        out: dict[str, object] = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ContentError(f"{label}: object keys must be strings: {key!r}")
+            if "\x00" in key:
+                raise ContentError(f"{label}: object keys must not contain NUL (Lua/native JSON keys are C strings): {key!r}")
+            if item is None:
+                raise ContentError(
+                    f"{label}.{key} must not be null: JSON null cannot be represented in a Lua table through "
+                    "mhgu.native_rows (omit the key instead)"
+                )
+            out[key] = _native_json_value(f"{label}.{key}", item, depth=depth + 1)
+        return out
+    if isinstance(value, (list, tuple)):
+        if depth > NATIVE_JSON_MAX_DEPTH:
+            raise ContentError(
+                f"{label}: table nesting exceeds mhgu.lua native_json depth limit (tables are asserted depth < 16 "
+                f"from the batch root; reached depth {depth + 1})"
+            )
+        out_list: list[object] = []
+        for index, item in enumerate(value, 1):
+            if item is None:
+                raise ContentError(
+                    f"{label}[{index}] must not be null: JSON null cannot be represented in a Lua table through "
+                    "mhgu.native_rows (remove the entry instead)"
+                )
+            out_list.append(_native_json_value(f"{label}[{index}]", item, depth=depth + 1))
+        return out_list
+    raise ContentError(
+        f"{label} has a value mhgu.lua native_json cannot encode ({type(value).__name__}): {value!r}"
+    )
+
+
+def _normalize_params(label: str, value: object, *, base_depth: int) -> dict[str, object]:
+    """Validate a preset/binding ``params`` JSON object (Lua ``native_json`` limits)."""
+    if not isinstance(value, Mapping):
+        raise ContentError(f"{label} must be a JSON object/table of template parameters: {value!r}")
+    for key in value:
+        if not isinstance(key, str):
+            raise ContentError(f"{label}: parameter names must be strings: {key!r}")
+    normalized = _native_json_value(label, value, depth=base_depth)
+    assert isinstance(normalized, dict)
+    return normalized
+
+
+def _normalize_bindings(kind: str, value: object, *, owner: str) -> tuple[object, ...]:
+    """Validate armor ``effects``/``traits`` bindings (backend ``EffectBindingJson``).
+
+    A bare string in ``effects`` is a preset reference
+    (``BindingRef::Preset``); a bare string in ``traits`` is the Auto shorthand
+    (trait preset if registered, otherwise template name).  Detailed objects
+    carry exactly one of ``template``/``preset`` plus optional ``params``.
+    """
+    label = f"{owner}.{kind}"
+    if value is None:
+        return ()
+    if isinstance(value, (str, bytes, bytearray, Mapping)) or not isinstance(value, Sequence):
+        raise ContentError(
+            f"{label} must be an array of preset/template names or {{template|preset, params?}} objects: {value!r}"
+        )
+    store = "effect" if kind == "effects" else "trait"
+    out: list[object] = []
+    for index, raw in enumerate(value, 1):
+        item_label = f"{label}[{index}]"
+        if isinstance(raw, str):
+            name = _binding_identifier(item_label, raw)
+            if kind == "effects":
+                if name.startswith("mhgu:"):
+                    raise ContentError(
+                        f"{item_label}: bare effect bindings resolve as effect presets only (backend "
+                        "BindingRef::Preset); mhgu:* names are builtin templates, not presets — bind a preset "
+                        "(effect_preset) or use a detailed binding object {template = ..., params = ...}"
+                    )
+            elif name.startswith("mhgu:"):
+                _check_template_reference(item_label, name, store="trait")
+            out.append(name)
+            continue
+        entry = _require_mapping(item_label, raw)
+        _reject_unknown(item_label, entry, BINDING_FIELDS)
+        template_raw = entry.get("template")
+        preset_raw = entry.get("preset")
+        if template_raw is not None and preset_raw is not None:
+            raise ContentError(
+                f"{item_label}: cannot specify both template and preset (backend compile_effect_ref_and_params)"
+            )
+        if template_raw is None and preset_raw is None:
+            raise ContentError(
+                f"{item_label}: must specify either template or preset (backend compile_effect_ref_and_params)"
+            )
+        normalized: dict[str, object] = {}
+        if template_raw is not None:
+            template = _binding_identifier(f"{item_label}.template", template_raw)
+            _check_template_reference(f"{item_label}.template", template, store=store)
+            normalized["template"] = template
+        else:
+            preset = _binding_identifier(f"{item_label}.preset", preset_raw)
+            _check_preset_reference(f"{item_label}.preset", preset)
+            normalized["preset"] = preset
+        params_raw = entry.get("params")
+        if params_raw is not None:
+            # batch(0) -> armor(1) -> row(2) -> effects/traits array(3) -> binding(4) -> params(5)
+            normalized["params"] = _normalize_params(f"{item_label}.params", params_raw, base_depth=5)
+        out.append(normalized)
+    return tuple(out)
+
+
+def _reject_stray_bundle_args(
+    ctype: str,
+    *,
+    effects: object,
+    traits: object,
+    template: object,
+    preset: object,
+    params: object,
+) -> None:
+    """Reject armor/preset-only keyword arguments on other bundle/metadata types."""
+    if template is not None or preset is not None or params is not None:
+        raise ContentError(
+            f"--template/--preset/--params are only valid with --type effect_preset or --type trait_preset "
+            f"(got --type {ctype})"
+        )
+    if effects is not None or traits is not None:
+        raise ContentError(f"--effects/--traits are only valid with --type armor (got --type {ctype})")
+
+
+def _normalize_preset_binding(
+    key: str,
+    *,
+    template: object,
+    preset: object,
+    params: object,
+    store: str,
+    label: str,
+) -> dict[str, object]:
+    """Validate one preset definition ``{template|preset, params?}``."""
+    if template is not None and preset is not None:
+        raise ContentError(
+            f"{label} {key!r}: cannot specify both template and preset (backend compile_effect_ref_and_params)"
+        )
+    if template is None and preset is None:
+        raise ContentError(
+            f"{label} {key!r}: must specify either template or preset (backend compile_effect_ref_and_params)"
+        )
+    binding: dict[str, object] = {}
+    if template is not None:
+        name = _binding_identifier(f"{label} {key!r}.template", template)
+        _check_template_reference(f"{label} {key!r}.template", name, store=store)
+        binding["template"] = name
+    else:
+        name = _binding_identifier(f"{label} {key!r}.preset", preset)
+        _check_preset_reference(f"{label} {key!r}.preset", name)
+        binding["preset"] = name
+    if params is not None:
+        # batch(0) -> effect_presets/trait_presets(1) -> entry object(2) -> params(3)
+        binding["params"] = _normalize_params(f"{label} {key!r}.params", params, base_depth=3)
+    return binding
+
+
+def _normalize_amulet_bundle(raw: object, *, label: str = "amulet native") -> dict[str, list[dict[str, object]]]:
+    """Validate one native ``amulets`` bundle (``tiers`` + ``skill_pools`` + ``slot_pools``).
+
+    Mirrors ``runtime/gu/src/equipment/manifest.rs`` ``AmuletsSectionJson``
+    (``deny_unknown_fields``, tier id 11..255, skill pool 0..7, slot pool 0..3,
+    exactly four probabilities each 0..255 summing <= 100) plus the builder's
+    semantic guard ``min_value <= max_value`` (the GU backend only checks the
+    i8 range).
+    """
+    data = _require_mapping(label, raw)
+    _reject_unknown(label, data, AMULET_SECTION_FIELDS)
+    out: dict[str, list[dict[str, object]]] = {"tiers": [], "skill_pools": [], "slot_pools": []}
+    tiers_raw = data.get("tiers")
+    if tiers_raw is not None:
+        if isinstance(tiers_raw, (str, bytes, bytearray, Mapping)) or not isinstance(tiers_raw, Sequence):
+            raise ContentError(f"{label}.tiers must be an array of tier objects: {tiers_raw!r}")
+        seen_ids: set[int] = set()
+        for index, raw_tier in enumerate(tiers_raw, 1):
+            tier_label = f"{label}.tiers[{index}]"
+            tier = _require_mapping(tier_label, raw_tier)
+            _reject_unknown(tier_label, tier, AMULET_TIER_FIELDS)
+            if "id" not in tier:
+                raise ContentError(f"{tier_label}.id is required (native amulet tier index 11..255)")
+            tier_id = _int_value(f"{tier_label}.id", tier["id"], *AMULET_TIER_ID_RANGE)
+            if tier_id in seen_ids:
+                raise ContentError(f"{label}: duplicate amulet tier id {tier_id} (tier indices must be unique)")
+            seen_ids.add(tier_id)
+            name_raw = tier.get("name")
+            if not isinstance(name_raw, str) or not name_raw:
+                raise ContentError(
+                    f"{tier_label}.name must be a non-empty plain string (native amulet rows store strings; "
+                    f"localized tables are not emitted by the builder): {name_raw!r}"
+                )
+            if "\x00" in name_raw:
+                raise ContentError(f"{tier_label}.name must not contain NUL: {name_raw!r}")
+            details_raw = tier.get("details")
+            if details_raw is None:
+                details_raw = name_raw
+            if not isinstance(details_raw, str) or "\x00" in details_raw:
+                raise ContentError(
+                    f"{tier_label}.details must be a plain string without NUL (defaults to name when omitted): "
+                    f"{details_raw!r}"
+                )
+            price = _int_value(f"{tier_label}.price", tier.get("price", 0), *AMULET_TIER_PRICE_RANGE)
+            rarity = _int_value(f"{tier_label}.rarity", tier.get("rarity", 1), *AMULET_TIER_RARITY_RANGE)
+            out["tiers"].append(
+                {"id": tier_id, "name": name_raw, "details": details_raw, "price": price, "rarity": rarity}
+            )
+    skill_raw = data.get("skill_pools")
+    if skill_raw is not None:
+        if isinstance(skill_raw, (str, bytes, bytearray, Mapping)) or not isinstance(skill_raw, Sequence):
+            raise ContentError(f"{label}.skill_pools must be an array of skill pool objects: {skill_raw!r}")
+        for index, raw_skill in enumerate(skill_raw, 1):
+            skill_label = f"{label}.skill_pools[{index}]"
+            skill = _require_mapping(skill_label, raw_skill)
+            _reject_unknown(skill_label, skill, AMULET_SKILL_FIELDS)
+            missing = [field for field in AMULET_SKILL_FIELDS if field not in skill]
+            if missing:
+                raise ContentError(
+                    f"{skill_label}: missing required field(s): {', '.join(missing)} "
+                    f"(native amulet skill rows need pool, skill_type, min_value, max_value)"
+                )
+            pool = _int_value(f"{skill_label}.pool", skill["pool"], *AMULET_SKILL_POOL_RANGE)
+            skill_type = _int_value(f"{skill_label}.skill_type", skill["skill_type"], *AMULET_SKILL_TYPE_RANGE)
+            min_value = _int_value(f"{skill_label}.min_value", skill["min_value"], *AMULET_SKILL_VALUE_RANGE)
+            max_value = _int_value(f"{skill_label}.max_value", skill["max_value"], *AMULET_SKILL_VALUE_RANGE)
+            if min_value > max_value:
+                raise ContentError(
+                    f"{skill_label}: min_value {min_value} must be <= max_value {max_value} "
+                    "(builder guard; the GU backend only checks the i8 range -128..127)"
+                )
+            out["skill_pools"].append(
+                {"pool": pool, "skill_type": skill_type, "min_value": min_value, "max_value": max_value}
+            )
+    slot_raw = data.get("slot_pools")
+    if slot_raw is not None:
+        if isinstance(slot_raw, (str, bytes, bytearray, Mapping)) or not isinstance(slot_raw, Sequence):
+            raise ContentError(f"{label}.slot_pools must be an array of slot pool objects: {slot_raw!r}")
+        for index, raw_slot in enumerate(slot_raw, 1):
+            slot_label = f"{label}.slot_pools[{index}]"
+            slot = _require_mapping(slot_label, raw_slot)
+            _reject_unknown(slot_label, slot, AMULET_SLOT_FIELDS)
+            missing = [field for field in AMULET_SLOT_FIELDS if field not in slot]
+            if missing:
+                raise ContentError(
+                    f"{slot_label}: missing required field(s): {', '.join(missing)} "
+                    "(native amulet slot rows need pool and probs)"
+                )
+            pool = _int_value(f"{slot_label}.pool", slot["pool"], *AMULET_SLOT_POOL_RANGE)
+            probs_raw = slot["probs"]
+            if isinstance(probs_raw, (str, bytes, bytearray, Mapping)) or not isinstance(probs_raw, Sequence):
+                raise ContentError(
+                    f"{slot_label}.probs must be an array of exactly {AMULET_SLOT_PROBS_LEN} integers 0..255: "
+                    f"{probs_raw!r}"
+                )
+            if len(probs_raw) != AMULET_SLOT_PROBS_LEN:
+                raise ContentError(
+                    f"{slot_label}.probs must contain exactly {AMULET_SLOT_PROBS_LEN} probabilities for 0..3 slots: "
+                    f"got {len(probs_raw)}"
+                )
+            probs = [
+                _int_value(f"{slot_label}.probs[{position}]", value, *AMULET_SLOT_PROB_RANGE)
+                for position, value in enumerate(probs_raw, 1)
+            ]
+            total = sum(probs)
+            if total > AMULET_SLOT_SUM_MAX:
+                raise ContentError(
+                    f"{slot_label}: probs sum {total} > {AMULET_SLOT_SUM_MAX} "
+                    "(slot probabilities for 0..3 slots must sum to at most 100)"
+                )
+            out["slot_pools"].append({"pool": pool, "probs": probs})
+    if not (out["tiers"] or out["skill_pools"] or out["slot_pools"]):
+        raise ContentError(
+            f"{label}: amulets bundle is empty; provide at least one non-empty tiers/skill_pools/slot_pools entry "
+            "(an empty amulets object does not count as content for the GU backend)"
+        )
+    return out
+
+
+def _native_rows_lua(rows: Sequence[tuple[str, object]]) -> str:
+    """Render one deterministic ``mhgu.native_rows({...})`` call for amulet/preset fragments."""
+    lines = ["mhgu.native_rows({"]
+    for key, payload in rows:
+        if key == "amulets":
+            if not isinstance(payload, Mapping):  # pragma: no cover - internal shape
+                raise ContentError("internal: amulets native_rows payload must be an object")
+            lines.append("    amulets = {")
+            for section in AMULET_SECTION_FIELDS:
+                values = payload.get(section)
+                if not values:
+                    continue
+                lines.append(f"        {section} = {{")
+                lines.extend(f"            {_lua_value(row)}," for row in values)
+                lines.append("        },")
+            lines.append("    },")
+        elif key in ("effect_presets", "trait_presets"):
+            if not isinstance(payload, Mapping):  # pragma: no cover - internal shape
+                raise ContentError(f"internal: {key} native_rows payload must be an object")
+            lines.append(f"    {key} = {{")
+            for name, binding in payload.items():
+                lines.append(f"        {_lua_key(str(name))} = {_lua_value(binding)},")
+            lines.append("    },")
+        else:  # pragma: no cover - internal shape
+            raise ContentError(f"internal: unsupported native_rows key {key!r}")
+    lines.append("})")
+    return "\n".join(lines)
+
+
+def _preset_chain_errors(section: str, presets: Mapping[str, object], other: Mapping[str, object], other_section: str) -> list[str]:
+    """Return static preset-chain errors (cross-store refs, cycles, max depth)."""
+    errors: list[str] = []
+    for name, raw_binding in presets.items():
+        binding = raw_binding if isinstance(raw_binding, Mapping) else {}
+        ref = binding.get("preset")
+        if isinstance(ref, str) and ref in other and ref not in presets:
+            errors.append(
+                f"{section} entry {name!r} references preset {ref!r}, which is declared in {other_section} "
+                f"(effect and trait presets use separate resolution stores); define it in {section} or reference a template"
+            )
+    for start in presets:
+        seen: list[str] = []
+        name = start
+        while name in presets:
+            if name in seen:
+                chain = " -> ".join(seen[seen.index(name):] + [name])
+                errors.append(f"cyclic preset reference in {section}: {chain} (backend PresetStore rejects cycles at resolve time)")
+                break
+            seen.append(name)
+            if len(seen) > PRESET_MAX_DEPTH:
+                errors.append(
+                    f"preset chain in {section} exceeds max depth {PRESET_MAX_DEPTH}: "
+                    + " -> ".join(seen)
+                    + " (backend schema.rs MAX_PRESET_DEPTH rejects chains longer than 8 presets)"
+                )
+                break
+            raw_binding = presets[name]
+            binding = raw_binding if isinstance(raw_binding, Mapping) else {}
+            next_ref = binding.get("preset")
+            if not isinstance(next_ref, str):
+                break
+            name = next_ref
+    return errors
+
+
+def validate_native_bundle(entries: Sequence[Declaration]) -> tuple[tuple[str, object], ...]:
+    """Merge amulet/preset ``native_rows`` fragments and validate cross-entry references.
+
+    ``mhgu.lua`` accepts at most one ``amulets``/``effect_presets``/
+    ``trait_presets`` object per finalized batch, so multiple batch entries are
+    merged here: amulet bundles concatenate ``tiers``/``skill_pools``/
+    ``slot_pools`` (duplicate tier IDs are rejected, mirroring backend
+    ``validate_extras``), presets merge into one map per store (duplicate names
+    are rejected).  Also checks preset chains (cycles, max depth 8, cross-store
+    references) and armor ``effects``/``traits`` references against presets
+    declared in the same batch (effect and trait stores are separate).
+    """
+    amulet_bundles: list[tuple[str, Mapping[str, object]]] = []
+    preset_maps: dict[str, dict[str, object]] = {"effect_presets": {}, "trait_presets": {}}
+    preset_owner: dict[tuple[str, str], str] = {}
+    tier_owner: dict[int, str] = {}
+    for entry in entries:
+        for key, payload in entry.native_rows:
+            if key == "amulets":
+                if not isinstance(payload, Mapping):  # pragma: no cover - internal shape
+                    raise ContentError(f"{entry.key}: internal: amulets payload must be an object")
+                for section in AMULET_SECTION_FIELDS:
+                    for row in payload.get(section, ()):
+                        if section != "tiers":
+                            continue
+                        tier_id = int(row["id"])
+                        first = tier_owner.setdefault(tier_id, entry.key)
+                        if first != entry.key:
+                            raise ContentError(
+                                f"duplicate amulet tier id {tier_id}: declared by {first!r} and {entry.key!r} "
+                                "(the GU backend rejects duplicate tier indices in one batch)"
+                            )
+                amulet_bundles.append((entry.key, payload))
+            elif key in preset_maps:
+                if not isinstance(payload, Mapping):  # pragma: no cover - internal shape
+                    raise ContentError(f"{entry.key}: internal: {key} payload must be an object")
+                for name, binding in payload.items():
+                    first = preset_owner.get((key, name))
+                    if first is not None:
+                        raise ContentError(
+                            f"duplicate {key} entry {name!r}: declared by {first!r} and {entry.key!r} "
+                            "(the GU backend rejects duplicate equipment presets in one batch)"
+                        )
+                    preset_owner[(key, name)] = entry.key
+                    preset_maps[key][name] = binding
+            else:  # pragma: no cover - internal shape
+                raise ContentError(f"{entry.key}: internal: unsupported native_rows key {key!r}")
+    rows: list[tuple[str, object]] = []
+    if amulet_bundles:
+        merged: dict[str, list[object]] = {section: [] for section in AMULET_SECTION_FIELDS}
+        for _owner, payload in amulet_bundles:
+            for section in AMULET_SECTION_FIELDS:
+                merged[section].extend(payload.get(section, ()))
+        rows.append(("amulets", merged))
+    for section in ("effect_presets", "trait_presets"):
+        if preset_maps[section]:
+            rows.append((section, preset_maps[section]))
+    errors = _preset_chain_errors(
+        "effect_presets", preset_maps["effect_presets"], preset_maps["trait_presets"], "trait_presets"
+    )
+    errors += _preset_chain_errors(
+        "trait_presets", preset_maps["trait_presets"], preset_maps["effect_presets"], "effect_presets"
+    )
+    # Armor bindings: a same-batch reference to the other store can never resolve
+    # (BindingRef::Preset / Auto resolve only within their own store).
+    effect_map = preset_maps["effect_presets"]
+    trait_map = preset_maps["trait_presets"]
+    for entry in entries:
+        if entry.ctype != "armor":
+            continue
+        for kind, bindings in (("effects", entry.effects), ("traits", entry.traits)):
+            for index, binding in enumerate(bindings, 1):
+                label = f"armor {entry.key!r}: {kind}[{index}]"
+                ref: str | None = None
+                other: dict[str, object]
+                other_section: str
+                own: dict[str, object]
+                if isinstance(binding, str):
+                    ref = binding
+                elif isinstance(binding, Mapping) and isinstance(binding.get("preset"), str):
+                    ref = str(binding["preset"])
+                if ref is None:
+                    continue
+                if kind == "effects":
+                    own, other, other_section = effect_map, trait_map, "trait_presets"
+                else:
+                    own, other, other_section = trait_map, effect_map, "effect_presets"
+                if ref in other and ref not in own:
+                    store_note = (
+                        "effect_presets" if kind == "effects"
+                        else "trait_presets (Auto shorthand: trait preset first, then template)"
+                    )
+                    errors.append(
+                        f"{label} {ref!r} is declared as {other_section} in this batch, but {kind} resolve only "
+                        f"against {store_note}; define it in that store or bind it explicitly"
+                    )
+    if errors:
+        raise ContentError("; ".join(errors))
+    return tuple(rows)
+
+
 def _validate_metadata_fields(
     ctype: str,
     metadata: object,
@@ -2298,6 +2934,8 @@ def _armor_lua(
     price: int,
     defenses: list[int],
     shop: bool,
+    effects: tuple[object, ...] = (),
+    traits: tuple[object, ...] = (),
 ) -> str:
     lines = [f"mhgu.equipment({lua_string(key)}, {{", *_text_field_lines(name, description)]
     lines += [
@@ -2312,6 +2950,10 @@ def _armor_lua(
         lines.append("        levels = {")
         lines.extend(f"            {{ defense = {value} }}," for value in defenses)
         lines.append("        },")
+    if effects:
+        lines.append(f"        effects = {_lua_value(list(effects))},")
+    if traits:
+        lines.append(f"        traits = {_lua_value(list(traits))},")
     lines += [
         "    },",
         "})",
@@ -2376,6 +3018,9 @@ def _build_readme(
     native: tuple[tuple[str, object], ...] = (),
     content_id: int | None = None,
     meta: tuple[tuple[str, object], ...] = (),
+    native_rows: tuple[tuple[str, object], ...] = (),
+    effects: tuple[object, ...] = (),
+    traits: tuple[object, ...] = (),
 ) -> str:
     def display_value(value: object) -> str:
         if isinstance(value, bool):
@@ -2391,6 +3036,7 @@ def _build_readme(
 
     name_plain, name_locales = name
     desc_plain, desc_locales = description
+    native_row_map = dict(native_rows)
     if ctype == STYLE_TYPE:
         if style is not None and style.custom:
             declared = [
@@ -2400,6 +3046,71 @@ def _build_readme(
             declared = [
                 f"- Content key: `{key}`; type: `style`; native ID: none (styles have no native integer ID; `--id` is ignored)."
             ]
+    elif ctype == AMULET_TYPE:
+        bundle = native_row_map.get("amulets", {})
+        tiers = list(bundle.get("tiers", ())) if isinstance(bundle, Mapping) else []
+        skills = list(bundle.get("skill_pools", ())) if isinstance(bundle, Mapping) else []
+        slots = list(bundle.get("slot_pools", ())) if isinstance(bundle, Mapping) else []
+        declared = [
+            f"- Content key: `{key}`; type: `amulet`; mode: native `amulets` bundle through "
+            "`mhgu.native_rows({ amulets = { tiers, skill_pools, slot_pools } })` (no catalog `content_id`; the content "
+            "key is only a local label, tier IDs are native amulet tier indices).",
+        ]
+        if tiers:
+            declared.append(
+                "- Tiers: "
+                + ", ".join(f"`{row['id']}` ({row['name']})" for row in tiers)
+                + f" ({len(tiers)} declared; each emitted as `{{ id, name, details, price, rarity }}`)."
+            )
+        else:
+            declared.append("- Tiers: not set (no `tiers` field).")
+        if skills:
+            declared.append(
+                "- Skill pools: "
+                + ", ".join(
+                    f"pool `{row['pool']}` -> skill_type `{row['skill_type']}` ({row['min_value']}..{row['max_value']})"
+                    for row in skills
+                )
+                + f" ({len(skills)} declared; emitted as `skill_pools = {{ ... }}`)."
+            )
+        else:
+            declared.append("- Skill pools: not set (no `skill_pools` field).")
+        if slots:
+            declared.append(
+                "- Slot pools: "
+                + ", ".join(
+                    f"pool `{row['pool']}` -> probs `{row['probs']}` (sum {sum(row['probs'])})" for row in slots
+                )
+                + f" ({len(slots)} declared; emitted as `slot_pools = {{ ... }}`; each `probs` has 4 weights summing <= 100)."
+            )
+        else:
+            declared.append("- Slot pools: not set (no `slot_pools` field).")
+    elif ctype in PRESET_TYPES:
+        section = PRESET_SECTIONS[ctype]
+        entries = native_row_map.get(section, {})
+        binding = entries.get(key, {}) if isinstance(entries, Mapping) else {}
+        binding = binding if isinstance(binding, Mapping) else {}
+        declared = [
+            f"- Preset name (content key): `{key}`; type: `{ctype}`; mode: native `{section}` map entry through "
+            "`mhgu.native_rows(...)` (no catalog `content_id`).",
+        ]
+        if "template" in binding:
+            declared.append(
+                f"- Template provider: `{binding['template']}` (emitted as `template = \"{binding['template']}\"`; "
+                "builtin `mhgu:*` templates are always registered by the backend)."
+            )
+        elif "preset" in binding:
+            declared.append(
+                f"- Base preset: `{binding['preset']}` (emitted as `preset = \"{binding['preset']}\"`; resolved in the "
+                "same effect/trait preset store; chain depth <= 8)."
+            )
+        if "params" in binding:
+            declared.append(
+                f"- Params: `{_lua_value(binding['params'])}` (emitted as `params = {{ ... }}`; merged base -> derived "
+                "when an equipment binding overrides parameters)."
+            )
+        else:
+            declared.append("- Params: not set (no `params` field; template defaults apply).")
     elif ctype in METADATA_TYPES:
         if mode == "native":
             if ctype == "recipe":
@@ -2412,20 +3123,21 @@ def _build_readme(
             declared = [f"- Content key: `{key}`; type: `{ctype}`; mode: metadata-only (no native game row)."]
     else:
         declared = [f"- Content key: `{key}`; type: `{ctype}`; native ID: `{native_id}`."]
-    if name_locales:
-        declared.append(f"- Name: locale table with languages: {_locale_names(name_locales)} (emitted as `name = {{ ... }}`).")
-    elif not name_plain and ctype in METADATA_TYPES:
-        declared.append("- Name: not set (content_meta falls back to the content key).")
-    else:
-        declared.append("- Name: plain string (no locale table).")
-    if desc_locales:
-        declared.append(
-            f"- Description: locale table with languages: {_locale_names(desc_locales)} (emitted as `description = {{ ... }}`)."
-        )
-    elif desc_plain:
-        declared.append("- Description: plain string.")
-    else:
-        declared.append("- Description: not set.")
+    if ctype not in NATIVE_BUNDLE_TYPES:
+        if name_locales:
+            declared.append(f"- Name: locale table with languages: {_locale_names(name_locales)} (emitted as `name = {{ ... }}`).")
+        elif not name_plain and ctype in METADATA_TYPES:
+            declared.append("- Name: not set (content_meta falls back to the content key).")
+        else:
+            declared.append("- Name: plain string (no locale table).")
+        if desc_locales:
+            declared.append(
+                f"- Description: locale table with languages: {_locale_names(desc_locales)} (emitted as `description = {{ ... }}`)."
+            )
+        elif desc_plain:
+            declared.append("- Description: plain string.")
+        else:
+            declared.append("- Description: not set.")
     if ctype == STYLE_TYPE:
         if style is None:  # pragma: no cover - declaration() always supplies it
             raise ContentError("style declaration is missing its validated style details")
@@ -2582,6 +3294,36 @@ def _build_readme(
             )
     elif level_summary:
         declared.append(level_summary)
+    if ctype == "armor" and (effects or traits):
+        def _binding_line(kind: str, bindings: tuple[object, ...]) -> str:
+            shown: list[str] = []
+            for binding in bindings:
+                if isinstance(binding, str):
+                    shown.append(f"`{binding}`")
+                elif isinstance(binding, Mapping):
+                    ref = binding.get("template")
+                    ref_key = "template"
+                    if ref is None:
+                        ref = binding.get("preset")
+                        ref_key = "preset"
+                    text = f"`{ref_key} = \"{ref}\"`"
+                    if "params" in binding:
+                        text += f" params `{_lua_value(binding['params'])}`"
+                    shown.append("{" + text + "}")
+            return ", ".join(shown)
+
+        if effects:
+            declared.append(
+                "- Armor effect bindings (`native.effects`): "
+                + _binding_line("effects", effects)
+                + " (bare strings are preset references; detailed objects carry template/preset + params)."
+            )
+        if traits:
+            declared.append(
+                "- Armor trait bindings (`native.traits`): "
+                + _binding_line("traits", traits)
+                + " (bare strings use the Auto shorthand: trait preset first, then template name)."
+            )
 
     if ctype == STYLE_TYPE:
         if style is not None and style.custom:
@@ -2659,6 +3401,78 @@ def _build_readme(
                 "  order `zh`, `en`, `ja`, `zhT`, `ko`, then any string value). `rmod_check` does not validate locale text; the",
                 f"  builder accepts exactly `{', '.join(LOCALES)}`.",
             ]
+    elif ctype == AMULET_TYPE:
+        notes = [
+            "- Native `amulets` bundle: `mhgu.finalize()` submits one `amulets` object (`tiers` + `skill_pools` +",
+            "  `slot_pools`) through `mhgu.native_rows(...)` / `rm.register_content`. `mhgu.lua` `native_batch` accepts at",
+            "  most one `amulets` object per batch, so multiple batch `amulet` entries are merged by the builder into one",
+            "  object (tiers/skill pools/slot pools concatenated in entry order).",
+            "- Field/range source: `runtime/gu/src/equipment/manifest.rs` `AmuletsSectionJson` / `AmuletTierJson` /",
+            "  `AmuletSkillJson` / `AmuletSlotJson` and `runtime/gu/bindings/src/amulet.rs` (`NATIVE_AMULET_TIER_COUNT = 11`,",
+            "  `AMULET_SKILL_POOLS = 8`, `AMULET_SLOT_POOLS = 4`). Tier `id` 11..255 (0..10 are built-in GU tier indices;",
+            "  `0`/`< 11` are rejected by the backend); `price` u32 0..4294967295; `rarity` u8 0..255; tier `name` is required",
+            "  and `details` is required by the backend (defaults to `name` when omitted); `skill_pools[]` need all of",
+            "  `pool` 0..7, `skill_type` u16 0..65535, `min_value`/`max_value` i8 -128..127 (the builder additionally requires",
+            "  `min_value <= max_value`; the GU backend only checks the i8 range); `slot_pools[]` need `pool` 0..3 and",
+            "  exactly 4 `probs` bytes 0..255 whose sum is <= 100 (weights for 0..3 slots).",
+            "- Tier `name`/`details` are emitted as plain strings: the GU backend `JsonText` also accepts localized maps",
+            "  (`default`, `jpn`, `eng`, `fre`, `spa`, `ger`, `ita`, `kor`, `chT`, `chS`), but `mhgu.native_rows` passes raw Lua",
+            "  tables and the builder does not emit locale tables for native amulet rows. The content key is only a local",
+            "  label; amulets have no catalog `content_id`/`content_meta` entry.",
+            "- Duplicate tier IDs inside a bundle or across merged batch entries are rejected by the builder (the backend",
+            "  `validate_extras` rejects duplicate tier indices in one batch, and `register_amulet_tier_parsed` rejects runtime",
+            "  collisions with built-in tiers and earlier mods). Skill/slot pool rows are appended to the native pool tables;",
+            "  their pool indices are the 0..7 / 0..3 `rAmuletSkillData00..07` / `rAmuletSlotData00..03` tables.",
+            "- Offline-replay verification only: the generated JSON shape matches `tests/forge_rows.lua` and the backend",
+            "  structs above; the generated `main.lua` is run against the real `lib/mhgu.lua` with a mock host in this repo's",
+            "  tests. Real in-game amulet rolling/UI behavior (GU 1.4.0) is not verified headlessly; test on a save copy and",
+            "  check `log.txt` for `[rm] register_content <id>: registered (rc=0)` and `[gu]` errors on rejection.",
+            "- Install by copying this folder into `runtime_mods/<id>/` (next to the game executable), restart Relink, then",
+            "  check `log.txt` for `[rm] ... registered` / `mhgu: finalized: ... metadata entries` messages.",
+            "- Re-run validation: `python -m rmtool check . --relink <path-to-MHGUXX-Relink>`.",
+        ]
+    elif ctype in PRESET_TYPES:
+        section = PRESET_SECTIONS[ctype]
+        notes = [
+            f"- Native content preset: `mhgu.finalize()` submits one `{section}` map through `mhgu.native_rows(...)` /",
+            f"  `rm.register_content`; `mhgu.lua` `native_batch` accepts at most one `{section}` map per batch, so the builder",
+            "  merges multiple batch preset entries into one `mhgu.native_rows` object. Presets have no catalog `content_id`;",
+            "  the content key IS the preset name. The builder requires namespaced lowercase keys up to 96 bytes",
+            "  (`namespace:path`) and reserves the `mhgu:` namespace for builtin templates; the GU backend itself only requires",
+            "  1..127 UTF-8 bytes without NUL (`validate_effect_identifier`).",
+            "- Presets are **not** template implementations: they only store `{template|preset, params?}`. Template providers:",
+            "  builtin `mhgu:*` templates are always registered at GU startup (`manager.rs::install`):",
+            "  effects `mhgu:draw_group`, `mhgu:material_anim`, `mhgu:bone_gimmick`, `mhgu:sound_bank`, `mhgu:particle`;",
+            "  traits `mhgu:bladescale`, `mhgu:evade_reload`, `mhgu:chaotic_affinity`, `mhgu:deviant_gauge`,",
+            "  `mhgu:enhanced_close_coating`. Other template names must be provided by another mod; the backend rejects",
+            "  non-builtin `mhgu:*` template registrations (`bindings.rs::validate_template_descriptor`), so the builder rejects",
+            "  unknown `mhgu:*` names and effect/trait store mismatches before generating files.",
+            "- `template` and `preset` are mutually exclusive (one is required); `params` must be a non-empty JSON object.",
+            "  The builder rejects JSON `null` and empty objects inside `params` because `mhgu.lua` `native_json` cannot",
+            "  represent them (a Lua table literal `{k = nil}` drops the key; an empty Lua table encodes as `[]`, not `{}`), and",
+            "  it rejects numbers with magnitude > 4294967295 and table nesting deeper than the `native_json` limit (tables are",
+            "  asserted `depth < 16` from the batch root).",
+            "- Resolution: a binding `{preset = X}` follows preset chains in the same store (effect presets and trait presets",
+            "  are separate stores) up to `MAX_PRESET_DEPTH = 8` presets, merging params base -> derived (derived wins; a",
+            "  binding's own params are merged last). The builder statically rejects cycles, chains longer than 8 same-batch",
+            "  presets, and references to a preset declared in the other store in the same batch. References to presets or",
+            "  templates from other mods pass through and are resolved at runtime; a missing provider leaves an equipment",
+            "  binding pending (and eventually dropped with a warning), while preset registration itself still succeeds.",
+            "- Template parameter schemas/ranges are validated by the backend when an equipment binding is instantiated",
+            "  (`validate_and_compile_params`); wrong/missing params drop that binding with a warning, they do not fail the",
+            "  content batch. This builder validates the JSON shape/limits only, so callers should copy the builtin schema",
+            "  from `runtime/gu/src/equipment/{effects,traits}/builtin.rs` or the provider mod's documentation.",
+            "- Preset registration is process-wide: the backend rejects any preset name already registered by an earlier mod",
+            "  or batch (`duplicate amulet tier or equipment preset`), so choose unique names. Presets alone do not attach to",
+            "  any equipment; bind them from armor `effects`/`traits` (same batch or another mod with the preset registered).",
+            "- Offline-replay verification only: registration/JSON shape is verified with real `rmod_check` and the real",
+            "  `lib/mhgu.lua` mock host; real in-game effect/trait behavior (builtin template params, visuals/combat effects,",
+            "  provider loading order) is not verified headlessly. Test on a save copy and check `log.txt` for",
+            "  `[rm] register_content <id>: registered (rc=0)` and `[gu]` warnings about dropped bindings.",
+            "- Install by copying this folder into `runtime_mods/<id>/` (next to the game executable), restart Relink, then",
+            "  check `log.txt` for `[rm] ... registered` / `mhgu: finalized: ... metadata entries` messages.",
+            "- Re-run validation: `python -m rmtool check . --relink <path-to-MHGUXX-Relink>`.",
+        ]
     elif ctype in METADATA_TYPES:
         install_note = (
             "- Install by copying this folder into `runtime_mods/<id>/` (next to the game executable), restart Relink, then check",
@@ -2771,6 +3585,18 @@ def _build_readme(
         ]
         if level_note:
             notes.append(level_note)
+        if ctype == "armor" and (effects or traits):
+            notes.append(
+                "- Armor effect/trait bindings: emitted inside the native `armor` row as `effects` / `traits` arrays\n"
+                "  (backend `ArmorEquipmentJson` -> `EffectBindingJson`). A bare string in `effects` is a preset reference\n"
+                "  (`BindingRef::Preset`); a bare string in `traits` is the Auto shorthand (trait preset if registered, else\n"
+                "  template name). Detailed `{template|preset, params}` objects are emitted as given. Presets must be\n"
+                "  registered in the same batch or by another loaded mod; builtin `mhgu:*` templates are always available.\n"
+                "  Bindings are queued when the GU armor table loads and instantiated by the backend effect/trait manager\n"
+                "  (`resolve_with_templates` + `validate_and_compile_params`); a missing provider or bad params drops that\n"
+                "  binding with a warning instead of failing the batch. Real in-game effect/trait behavior is not verified\n"
+                "  headlessly; test on a save copy and check `log.txt` for `[gu]` binding warnings."
+            )
 
     return (
         f"# {mod_display}\n\n"
@@ -2829,6 +3655,11 @@ def declaration(
     sync: object = None,
     metadata: Mapping[str, object] | None = None,
     native: Mapping[str, object] | None = None,
+    effects: object = None,
+    traits: object = None,
+    template: object = None,
+    preset: object = None,
+    params: object = None,
     native_limits: bool = True,
 ) -> Declaration:
     """Render a validated registration. Batches also enforce GU backend limits.
@@ -2841,15 +3672,98 @@ def declaration(
     ``moves``/``hunter_arts``/``motion_banks``/``sync``) and requires explicit
     ``style_id``/``art_slots``.  ``quest``/``map``/``monster``/``recipe`` use
     ``metadata`` (catalog fields) and ``native`` (native row body for
-    map/quest/recipe; monster native rows are rejected); see
-    :func:`create_content_mod` for the parameter documentation.
+    map/quest/recipe; monster native rows are rejected).  ``amulet`` uses
+    ``native`` as the atomic ``amulets`` bundle (``tiers``/``skill_pools``/
+    ``slot_pools``) and emits it through ``mhgu.native_rows``;
+    ``effect_preset``/``trait_preset`` use the content key as the preset name
+    plus ``template`` XOR ``preset`` and optional ``params``.  Armor accepts
+    optional ``effects``/``traits`` bindings.  See :func:`create_content_mod`
+    for the parameter documentation.
     """
+    if ctype == AMULET_TYPE:
+        if native_id is not None:
+            raise ContentError(
+                "--id is not a native row ID for amulet: tiers carry their own native tier IDs 11..255 inside "
+                "native.tiers[].id; the content key is only a local label"
+            )
+        _reject_stray_bundle_args(ctype, effects=effects, traits=traits, template=template, preset=preset, params=params)
+        if custom or controller is not None or controller_input is not None or moves is not None or hunter_arts is not None or motion_banks is not None or sync is not None:
+            raise ContentError(
+                "--custom/--controller/--moves/--hunter-arts/--motion-banks/--sync are only valid with --type style "
+                "(got --type amulet)"
+            )
+        if metadata is not None:
+            raise ContentError(
+                "amulets have no catalog metadata (content_id etc.): native tier rows carry name/details/price/rarity "
+                "and the bundle is submitted through mhgu.native_rows; the content key is only a local label"
+            )
+        if name is not None or description not in (None, "") or name_locales or description_locales:
+            raise ContentError(
+                "amulet bundles carry per-tier name/details; top-level name/description/locales are not used "
+                "(set native.tiers[].name and native.tiers[].details instead)"
+            )
+        if native is None:
+            raise ContentError(
+                "amulet requires a native bundle: pass --amulet-file FILE (JSON object with tiers/skill_pools/"
+                "slot_pools) or batch native = {tiers, skill_pools, slot_pools}"
+            )
+        bundle = _normalize_amulet_bundle(native, label="amulet native")
+        key = _content_key(mod_id, ctype, content_key)
+        rows = (("amulets", bundle),)
+        return Declaration(
+            ctype, None, key, _native_rows_lua(rows), ("", {}), ("", {}), None, None,
+            mode="native", native_rows=rows,
+        )
+    if ctype in PRESET_TYPES:
+        if native_id is not None:
+            raise ContentError(
+                f"--id is not used for {ctype}: the preset name is the content key (--content-key/key); "
+                "the native preset row is generated automatically"
+            )
+        _reject_stray_bundle_args(ctype, effects=effects, traits=traits, template=None, preset=None, params=None)
+        if custom or controller is not None or controller_input is not None or moves is not None or hunter_arts is not None or motion_banks is not None or sync is not None:
+            raise ContentError(
+                "--custom/--controller/--moves/--hunter-arts/--motion-banks/--sync are only valid with --type style "
+                f"(got --type {ctype})"
+            )
+        if native is not None:
+            raise ContentError(
+                f"{ctype} takes template/preset/params fields, not native={{...}} (the native preset row is generated "
+                "automatically; for amulet bundles use --type amulet)"
+            )
+        if metadata is not None:
+            raise ContentError(
+                f"{ctype} has no catalog metadata (content_id etc.): a preset is only a named {{template|preset, "
+                "params?}} reference registered through mhgu.native_rows"
+            )
+        if name is not None or description not in (None, "") or name_locales or description_locales:
+            raise ContentError(
+                f"{ctype} entries have no display name/description; the preset name is the content key "
+                "(--content-key/key, default <mod>:<type>)"
+            )
+        key = _content_key(mod_id, ctype, content_key)
+        if key.startswith("mhgu:"):
+            raise ContentError(
+                f"{ctype} name {key!r} uses the reserved mhgu:* namespace, which only holds builtin template names; "
+                "choose a preset name in your own namespace (e.g. <mod>:preset_name)"
+            )
+        store = "effect" if ctype == "effect_preset" else "trait"
+        binding = _normalize_preset_binding(
+            key, template=template, preset=preset, params=params, store=store, label=ctype
+        )
+        section = PRESET_SECTIONS[ctype]
+        rows = ((section, {key: binding}),)
+        return Declaration(
+            ctype, None, key, _native_rows_lua(rows), ("", {}), ("", {}), None, None,
+            mode="native", native_rows=rows,
+        )
     if ctype in METADATA_TYPES:
         if native_id is not None:
             raise ContentError(
                 f"--id is not a native row ID for {ctype}; pass native row fields under native={{...}} "
                 "(map id / quest_id) or use --content-id for catalog IDs"
             )
+        _reject_stray_bundle_args(ctype, effects=effects, traits=traits, template=template, preset=preset, params=params)
         if custom or controller is not None or controller_input is not None or moves is not None or hunter_arts is not None or motion_banks is not None or sync is not None:
             raise ContentError(
                 f"--custom/--controller/--moves/--hunter-arts/--motion-banks/--sync are only valid with --type style "
@@ -2870,6 +3784,12 @@ def declaration(
         raise ContentError(
             f"metadata/native fields are only supported for {', '.join(METADATA_TYPES)} declarations (got --type {ctype})"
         )
+    if template is not None or preset is not None or params is not None:
+        raise ContentError(
+            "--template/--preset/--params are only valid with --type effect_preset or --type trait_preset"
+        )
+    if (effects is not None or traits is not None) and ctype != "armor":
+        raise ContentError("--effects/--traits are only valid with --type armor")
     if ctype not in CONTENT_TYPES:
         raise ContentError("--type must be one of: " + ", ".join(BUILDER_TYPES))
     if custom and ctype != STYLE_TYPE:
@@ -2921,6 +3841,8 @@ def declaration(
                 _require_int("defense", value, 0, 255)
             if any(a > b for a, b in zip(defense_levels, defense_levels[1:])):
                 raise ContentError("armor defense must be non-decreasing")
+        effect_bindings = _normalize_bindings("effects", effects, owner="armor")
+        trait_bindings = _normalize_bindings("traits", traits, owner="armor")
         armor_series = (model_v, price_v, tuple(defense_levels), shop)
         body = _armor_lua(
             key,
@@ -2932,6 +3854,8 @@ def declaration(
             price=price_v,
             defenses=defense_levels,
             shop=shop,
+            effects=effect_bindings,
+            traits=trait_bindings,
         )
         level_summary = (
             f"- Armor levels: {len(defense_levels)} declared; defense values: "
@@ -3030,7 +3954,9 @@ def declaration(
         )
     return Declaration(ctype, native_id_v, key, body, name_info, description_info,
                        level_summary, level_note, part_v, armor_series, style=style_info,
-                       level_count=weapon_level_count)
+                       level_count=weapon_level_count,
+                       effects=effect_bindings if ctype == "armor" else (),
+                       traits=trait_bindings if ctype == "armor" else ())
 
 
 def write_mod(
@@ -3053,6 +3979,8 @@ def write_mod(
     missing = [name for name in _REQUIRED_LIBS if not (lib_src / name).is_file()]
     if missing:
         raise ContentError("Relink SDK is missing lib/: " + ", ".join(missing) + f" (under {lib_src})")
+    # Merge/validate raw native_rows fragments before touching the destination.
+    merged_rows = validate_native_bundle(entries)
 
     out = dest_root / mod_id
     if os.path.lexists(out):
@@ -3094,10 +4022,23 @@ def write_mod(
                 "-- Metadata-only declarations: content_id (0x100..0xffff) is claimed and exported via rm.content_meta; "
                 "no native rows are registered.\n"
             )
+    if any(entry.ctype == AMULET_TYPE for entry in entries):
+        header += (
+            "-- amulets: one native `amulets` bundle (tiers + skill_pools + slot_pools) submitted through "
+            "mhgu.native_rows(...); tier IDs 11..255, skill pools 0..7, slot pools 0..3 with 4 probs summing <= 100.\n"
+        )
+    if any(entry.ctype in PRESET_TYPES for entry in entries):
+        header += (
+            "-- effect/trait presets: registered through mhgu.native_rows(...); presets only store template/preset "
+            "references (builtin mhgu:* templates or providers from other mods).\n"
+        )
+    blocks = [entry.lua for entry in entries if not entry.native_rows]
+    if merged_rows:
+        blocks.append(_native_rows_lua(merged_rows))
     main_lua = (
         header
         + "local mhgu = assert(load(rm.asset_read('lib/mhgu.lua')))()\n\n"
-        + "\n\n".join(entry.lua for entry in entries)
+        + "\n\n".join(blocks)
         + "\n\nmhgu.finalize()\n"
     )
     (out / "main.lua").write_bytes(main_lua.encode("utf-8"))
@@ -3119,12 +4060,32 @@ def write_mod(
             native=entry.native,
             content_id=entry.content_id,
             meta=entry.meta,
+            native_rows=entry.native_rows,
+            effects=entry.effects,
+            traits=entry.traits,
         )
     else:
         def inventory_line(entry: Declaration) -> str:
             label = f"- {entry.ctype} `{entry.key}`"
             if entry.ctype == STYLE_TYPE and entry.style is not None and entry.style.custom:
                 return label + f" (custom style native row; style_id `{entry.style.style_id}`)"
+            if entry.ctype == AMULET_TYPE:
+                bundle = dict(entry.native_rows).get("amulets", {})
+                tiers = len(bundle.get("tiers", ())) if isinstance(bundle, Mapping) else 0
+                skills = len(bundle.get("skill_pools", ())) if isinstance(bundle, Mapping) else 0
+                slots = len(bundle.get("slot_pools", ())) if isinstance(bundle, Mapping) else 0
+                return label + (
+                    f" (native `amulets` bundle: {tiers} tier(s), {skills} skill pool row(s), {slots} slot pool row(s); "
+                    "merged into one `mhgu.native_rows` call)"
+                )
+            if entry.ctype in PRESET_TYPES:
+                section = PRESET_SECTIONS[entry.ctype]
+                binding = dict(entry.native_rows).get(section, {}).get(entry.key, {})
+                ref_key = "template" if isinstance(binding, Mapping) and "template" in binding else "preset"
+                ref = binding.get(ref_key, "?") if isinstance(binding, Mapping) else "?"
+                return label + (
+                    f" (native `{section}` preset; {ref_key} `{ref}`; merged into one `mhgu.native_rows` call)"
+                )
             if entry.mode == "metadata":
                 return label + " (metadata-only; no native row)"
             if entry.mode == "native":
@@ -3134,6 +4095,13 @@ def write_mod(
                     return label + f" (native row ID `{entry.native_id}`)"
                 return label + " (native row)"
             if entry.native_id is not None:
+                if entry.ctype == "armor" and (entry.effects or entry.traits):
+                    extra = []
+                    if entry.effects:
+                        extra.append(f"{len(entry.effects)} effect binding(s)")
+                    if entry.traits:
+                        extra.append(f"{len(entry.traits)} trait binding(s)")
+                    return label + f" (native ID `{entry.native_id}`; " + ", ".join(extra) + ")"
                 return label + f" (native ID `{entry.native_id}`)"
             return label + " (no native ID)"
 
@@ -3210,6 +4178,11 @@ def create_content_mod(
     sync: object = None,
     metadata: Mapping[str, object] | None = None,
     native: Mapping[str, object] | None = None,
+    effects: object = None,
+    traits: object = None,
+    template: object = None,
+    preset: object = None,
+    params: object = None,
 ) -> int:
     """Create a content mod and run upstream rmod_check; returns exit code.
 
@@ -3221,7 +4194,8 @@ def create_content_mod(
         repo: Located MHGUXX-Relink checkout whose SDK ``lib/`` exists.
         mod_id: Mod id / output directory name (``[A-Za-z0-9._-]{1,48}``).
         ctype: ``item``, ``armor``, ``weapon``, ``style``, ``quest``, ``map``,
-            ``monster`` or ``recipe``.
+            ``monster``, ``recipe``, ``amulet``, ``effect_preset`` or
+            ``trait_preset``.
         native_id: Native game row id (item 2991..65534, armor 1287..65535,
             weapon ``data_id`` 256..65535).  Optional and ignored for
             ``style`` (styles have no native integer row ID; content key
@@ -3321,7 +4295,28 @@ def create_content_mod(
             required_map?,player_start_area?}``, recipe ``{kind,target,
             materials?,level?,to?}`` (recipe native requires a native weapon in
             the same mod; use ``content batch``).  Native monster rows are
-            rejected.
+            rejected.  For ``amulet`` this is the atomic ``amulets`` bundle
+            ``{tiers?, skill_pools?, slot_pools?}`` (tier ``id`` 11..255;
+            skill pool 0..7 with all four fields; slot pool 0..3 with exactly
+            four ``probs`` summing <= 100; at least one non-empty section).
+        effects: ``armor`` only: effect bindings array emitted inside the
+            native armor row.  Items are preset name strings (backend
+            ``BindingRef::Preset``; bare strings cannot name builtin
+            ``mhgu:*`` templates — use preset entries or detailed objects) or
+            ``{template|preset, params?}`` objects.
+        traits: ``armor`` only: trait bindings array emitted inside the native
+            armor row.  Bare strings use the backend Auto shorthand (trait
+            preset if registered, otherwise template name, including builtin
+            ``mhgu:*`` trait templates); detailed objects as for ``effects``.
+        template: ``effect_preset``/``trait_preset``: provider template name
+            (mutually exclusive with ``preset``); ``mhgu:*`` names must be a
+            known builtin template for the matching store.
+        preset: ``effect_preset``/``trait_preset``: base preset name in the
+            same store (mutually exclusive with ``template``); chains are
+            resolved at runtime up to 8 presets.
+        params: ``effect_preset``/``trait_preset``: optional non-empty JSON
+            object passed to the template (Lua ``native_json`` limits: no
+            null, no empty objects, numbers within ±4294967295, depth < 16).
 
     Style declarations are static (non-``custom``) ``mhgu.style`` entries:
     they cover ``name``/``description``, ``base``, ``kinds``, ``art_slots``,
@@ -3354,6 +4349,7 @@ def create_content_mod(
         custom=custom, controller=controller, controller_input=controller_input,
         moves=moves, hunter_arts=hunter_arts, motion_banks=motion_banks, sync=sync,
         metadata=metadata, native=native,
+        effects=effects, traits=traits, template=template, preset=preset, params=params,
         native_limits=False,
     )
     if entry.recipe is not None and entry.recipe.native:
@@ -3363,6 +4359,7 @@ def create_content_mod(
             "mhgu.recipe(..., { native = true, ... })"
         )
     validate_recipe_refs(entry, {entry.key: entry})
+    validate_native_bundle([entry])
     try:
         out = write_mod(repo, Path(dest or ".").expanduser(), mod_id, [entry], command="new",
                         mod_name=mod_name, author=author, mod_description=mod_description)
@@ -3395,6 +4392,23 @@ def create_content_mod(
             )
         else:
             print(f"created {out} ({entry.ctype} metadata-only content mod; key={entry.key})")
+    elif entry.ctype == AMULET_TYPE:
+        bundle = dict(entry.native_rows).get("amulets", {})
+        tiers = len(bundle.get("tiers", ())) if isinstance(bundle, Mapping) else 0
+        skills = len(bundle.get("skill_pools", ())) if isinstance(bundle, Mapping) else 0
+        slots = len(bundle.get("slot_pools", ())) if isinstance(bundle, Mapping) else 0
+        print(
+            f"created {out} (amulet native bundle content mod; key={entry.key}, tiers={tiers}, "
+            f"skill pools={skills}, slot pools={slots})"
+        )
+    elif entry.ctype in PRESET_TYPES:
+        section = PRESET_SECTIONS[entry.ctype]
+        binding = dict(entry.native_rows).get(section, {}).get(entry.key, {})
+        ref_key = "template" if isinstance(binding, Mapping) and "template" in binding else "preset"
+        ref = binding.get(ref_key, "?") if isinstance(binding, Mapping) else "?"
+        print(
+            f"created {out} ({entry.ctype} preset content mod; name={entry.key}, {ref_key}={ref})"
+        )
     else:
         print(f"created {out} ({entry.ctype} content mod; key={entry.key}, native id={entry.native_id})")
     return 0
