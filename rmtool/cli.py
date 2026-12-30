@@ -8,9 +8,11 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from . import __version__
+from . import agent as agent_mod
 from . import apiindex
 from . import batch
 from . import catalog as catalog_mod
@@ -64,6 +66,61 @@ def _run_ports_tool(name: str, args: argparse.Namespace, tool_args: list[str]) -
         _print_error(str(exc))
         return 2
     return int(result.returncode)
+
+
+def _capture_process_output(func):
+    """Run ``func()`` while capturing stdout/stderr at the OS descriptor level.
+
+    Python-level ``redirect_stdout`` misses child processes (upstream SDK tools
+    inherit file descriptor 1/2), so the ``--json`` modes of ``new`` and
+    ``content new`` capture the descriptors instead and emit one clean JSON
+    document after restoring them.  Returns ``(value, stdout_text, stderr_text)``.
+    """
+    sys.stdout.flush()
+    sys.stderr.flush()
+    saved_out, saved_err = os.dup(1), os.dup(2)
+    try:
+        with tempfile.TemporaryFile(mode="w+b") as out_file, tempfile.TemporaryFile(mode="w+b") as err_file:
+            error: BaseException | None = None
+            try:
+                os.dup2(out_file.fileno(), 1)
+                os.dup2(err_file.fileno(), 2)
+                try:
+                    value = func()
+                finally:
+                    try:
+                        sys.stdout.flush()
+                        sys.stderr.flush()
+                    except (OSError, ValueError):
+                        pass
+                    os.dup2(saved_out, 1)
+                    os.dup2(saved_err, 2)
+            except BaseException as exc:  # restore descriptors before re-raising
+                error = exc
+            out_file.seek(0)
+            err_file.seek(0)
+            stdout = out_file.read().decode("utf-8", errors="replace")
+            stderr = err_file.read().decode("utf-8", errors="replace")
+            if error is not None:
+                raise error
+            return value, stdout, stderr
+    finally:
+        os.close(saved_out)
+        os.close(saved_err)
+
+
+def _error_lines(text: str, limit: int = 5) -> list[str]:
+    """First few non-empty error lines, without the ``rmtool: error:`` prefix."""
+    lines: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("rmtool: error: "):
+            line = line[len("rmtool: error: "):]
+        if line:
+            lines.append(line)
+        if len(lines) >= limit:
+            break
+    return lines
 
 
 # --------------------------------------------------------------------------- doctor
@@ -254,6 +311,8 @@ def cmd_templates(args: argparse.Namespace) -> int:
 
 
 def cmd_new(args: argparse.Namespace) -> int:
+    if getattr(args, "json", False):
+        return _cmd_new_json(args)
     try:
         return templates.create(
             _relink(args),
@@ -268,6 +327,57 @@ def cmd_new(args: argparse.Namespace) -> int:
     except (templates.TemplateError, OSError, UnicodeError) as exc:
         _print_error(str(exc))
         return 2
+
+
+def _cmd_new_json(args: argparse.Namespace) -> int:
+    """Additive ``rmtool new --json`` report (used by the agent ``new`` tool)."""
+    template = args.template or args.kind
+    try:
+        repo = _relink(args)
+        code, out, err = _capture_process_output(
+            lambda: templates.create(
+                repo,
+                args.mod_id,
+                template=args.template,
+                kind=args.kind,
+                dest=args.dest,
+                name=args.name,
+                author=args.author,
+                description=args.description,
+            )
+        )
+    except (RelinkError, templates.TemplateError, OSError, UnicodeError) as exc:
+        payload = {
+            "tool": TOOL_VERSION,
+            "command": "new",
+            "ok": False,
+            "returncode": 2,
+            "mod_id": args.mod_id,
+            "dest": args.dest,
+            "template": template,
+            "errors": [str(exc)],
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 2
+    code = int(code)
+    payload: dict[str, object] = {
+        "tool": TOOL_VERSION,
+        "command": "new",
+        "ok": code == 0,
+        "returncode": code,
+        "mod_id": args.mod_id,
+        "dest": args.dest or ".",
+        "template": template,
+    }
+    detail = out.strip()
+    if detail:
+        payload["output"] = detail
+    if err.strip():
+        payload["stderr"] = err.strip()
+    if code != 0:
+        payload["errors"] = _error_lines(err or out) or [f"rmtool new failed with exit code {code}"]
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return code
 
 
 def cmd_list(args: argparse.Namespace) -> int:
@@ -318,7 +428,38 @@ def cmd_pack(args: argparse.Namespace) -> int:
     tool_args = list(args.pack_args)
     if not tool_args:
         tool_args = ["--help"]
-    return _run_tool("pack", args, tool_args)
+    if not getattr(args, "json", False):
+        return _run_tool("pack", args, tool_args)
+    # Additive ``rmtool pack --json``: capture the upstream rmod_pack.py run and
+    # print one JSON report instead of forwarding raw upstream text.  Without
+    # ``--json`` the historical passthrough behaviour is unchanged.
+    try:
+        proc = _relink(args).run_tool("pack", tool_args, capture=True)
+    except (RelinkError, OSError) as exc:
+        payload = {
+            "tool": TOOL_VERSION,
+            "command": "pack",
+            "ok": False,
+            "returncode": 2,
+            "stdout": "",
+            "stderr": str(exc),
+            "errors": [str(exc)],
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 2
+    code = int(proc.returncode)
+    payload: dict[str, object] = {
+        "tool": TOOL_VERSION,
+        "command": "pack",
+        "ok": code == 0,
+        "returncode": code,
+        "stdout": proc.stdout or "",
+        "stderr": proc.stderr or "",
+    }
+    if code != 0:
+        payload["errors"] = _error_lines(proc.stderr or proc.stdout or "") or [f"rmtool pack failed with exit code {code}"]
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return code
 
 
 # --------------------------------------------------------------------------- release pipeline (M4)
@@ -355,23 +496,60 @@ def cmd_ci_secrets(args: argparse.Namespace) -> int:
     return ci_mod.run_secrets(args)
 
 
+def _api_section_match(relative: str, section: str | None) -> bool:
+    """Return True when an API search hit in *relative* belongs to *section*.
+
+    ``section`` is ``docs``, ``sdk``, ``examples``, ``all`` or a path prefix
+    (e.g. ``docs/RUNTIME-MODS-API.md``, ``sdk/runtime-mod/lib``).  ``None``
+    matches everything, preserving the historical behaviour of ``rmtool api``.
+    """
+    if section is None:
+        return True
+    token = str(section).strip().replace("\\", "/").strip("/")
+    if not token or token.lower() == "all":
+        return True
+    rel = relative.replace("\\", "/")
+    low = token.lower()
+    if low in ("docs", "doc", "documentation"):
+        return rel.startswith("docs/")
+    if low == "sdk":
+        return rel.startswith("sdk/")
+    if low == "examples":
+        return "/examples/" in rel or rel.startswith("examples/")
+    return rel == token or rel.startswith(token.rstrip("/") + "/")
+
+
 def cmd_api(args: argparse.Namespace) -> int:
     import json
 
     repo = _relink(args)
     query = " ".join(args.query).strip()
+    section = getattr(args, "section", None)
     if not query:
         items = apiindex.headings(repo)
+        if section is not None:
+            items = [item for item in items if _api_section_match(str(item["file"]), section)]
         if args.json:
-            print(json.dumps({"tool": TOOL_VERSION, "query": "", "count": len(items), "matches": items}, ensure_ascii=False, indent=2))
+            payload: dict[str, object] = {"tool": TOOL_VERSION, "query": "", "count": len(items), "matches": items}
+            if section is not None:
+                payload["section"] = section
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
             return 0
         print(f"API headings ({apiindex.API_DOC_REL}):")
         for item in items:
             print(f"{item['file']}:{item['line']}: {item['text']}")
         return 0
-    matches = apiindex.search(repo, query, limit=args.limit)
+    # With --section the raw match limit is applied after filtering so the
+    # requested number of in-section matches is returned when available.
+    search_limit = args.limit if section is None else max(args.limit * 1000, args.limit)
+    matches = apiindex.search(repo, query, limit=search_limit)
+    if section is not None:
+        matches = [item for item in matches if _api_section_match(str(item["file"]), section)][: args.limit]
     if args.json:
-        print(json.dumps({"tool": TOOL_VERSION, "query": query, "count": len(matches), "matches": matches}, ensure_ascii=False, indent=2))
+        payload = {"tool": TOOL_VERSION, "query": query, "count": len(matches), "matches": matches}
+        if section is not None:
+            payload["section"] = section
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0 if matches else 1
     for item in matches:
         print(f"{item['file']}:{item['line']}: {item['text']}")
@@ -567,6 +745,50 @@ def _parse_unlock(raw: str) -> dict[str, object]:
 
 
 def cmd_content_new(args: argparse.Namespace) -> int:
+    if not getattr(args, "json", False):
+        return _content_new_impl(args)
+    # Additive ``content new --json`` report (used by the agent ``content_new``
+    # tool): capture Python prints and upstream rmod_check output at the fd
+    # level, then emit one JSON document.  Without --json behaviour is unchanged.
+    try:
+        code, out, err = _capture_process_output(lambda: _content_new_impl(args))
+    except (RelinkError, OSError, UnicodeError) as exc:
+        payload = {
+            "tool": TOOL_VERSION,
+            "command": "content",
+            "action": "new",
+            "ok": False,
+            "returncode": 2,
+            "mod_id": args.mod_id,
+            "type": args.type,
+            "dest": args.dest,
+            "errors": [str(exc)],
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 2
+    code = int(code)
+    payload: dict[str, object] = {
+        "tool": TOOL_VERSION,
+        "command": "content",
+        "action": "new",
+        "ok": code == 0,
+        "returncode": code,
+        "mod_id": args.mod_id,
+        "type": args.type,
+        "dest": args.dest or ".",
+    }
+    detail = out.strip()
+    if detail:
+        payload["output"] = detail
+    if err.strip():
+        payload["stderr"] = err.strip()
+    if code != 0:
+        payload["errors"] = _error_lines(err or out) or [f"rmtool content new failed with exit code {code}"]
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return code
+
+
+def _content_new_impl(args: argparse.Namespace) -> int:
     try:
         repo = _relink(args)
         name_locales = _parse_locale_items(args.name_locale)
@@ -1319,6 +1541,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--name", help="display name")
     p.add_argument("--author", help="author metadata")
     p.add_argument("--description", help="description metadata")
+    p.add_argument("--json", action="store_true", help="machine-readable result (additive; default: upstream human output)")
     p.set_defaults(func=cmd_new)
 
     _add_common_relink(load_plan.add_parser(sub))
@@ -1345,6 +1568,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("pack", help="pack/sign/verify/index/install (rmod_pack.py arguments are passed through)")
     _add_common_relink(p)
+    p.add_argument("--json", action="store_true", help="capture upstream output as one JSON report (additive; default: raw passthrough)")
     p.set_defaults(func=cmd_pack)
 
     rel = sub.add_parser(
@@ -1618,6 +1842,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("api", help="search RM API docs / SDK / examples (read-only)")
     _add_common_relink(p)
     p.add_argument("--limit", type=int, default=80, help="maximum matches (default 80)")
+    p.add_argument("--section", metavar="SECTION", help="limit to docs|sdk|examples|all or a path prefix (e.g. docs/RUNTIME-MODS-API.md)")
     p.add_argument("--json", action="store_true", help="machine-readable output")
     p.add_argument("query", nargs="*", metavar="TERM", help="search terms (all must match; no terms = API headings)")
     p.set_defaults(func=cmd_api)
@@ -1830,6 +2055,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--kire-level", type=str, default=None, metavar="N[,N...]", help="optional weapon kire_level per level")
     p.add_argument("--slots", type=str, default=None, metavar="N[,N...]", help="optional weapon slots per level")
     p.add_argument("--affinity", type=str, default=None, metavar="N[,N...]", help="optional weapon affinity per level")
+    p.add_argument("--json", action="store_true", help="machine-readable result (additive; default: human summary + rmod_check output)")
     p.set_defaults(func=cmd_content_new)
 
     # Monster-Ports existing tools (vertical builders stay in MHGUXX-Monster-Ports).
@@ -1905,6 +2131,73 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_relink(p)
     p.add_argument("tool", metavar="TOOL", help="tool name: " + ", ".join(PORTS_SCRIPTS))
     p.set_defaults(func=cmd_ports_run)
+
+    # External AI agent access: MCP stdio server + manifest/config/call.
+    p = sub.add_parser(
+        "mcp",
+        help="run the MCP (Model Context Protocol) stdio server exposing the read-only/write tool registry to AI agents",
+        description=(
+            "Stdio JSON-RPC 2.0 MCP server (protocol 2025-06-18, with 2025-03-26/2024-11-05 negotiation; newline-delimited "
+            "JSON, Content-Length framing auto-detected and mirrored). stdout carries protocol messages only; diagnostics go "
+            "to stderr or --log-file JSONL. Read-only by default: the 8 write tools require --allow-write. Every tool path "
+            "argument must resolve inside a --root (repeatable; default cwd). Each tool call runs "
+            "`python -B -m rmtool ... --json` as a subprocess without a shell and a --timeout. See AGENT.md and "
+            "docs/AGENT-INTEGRATION.md."
+        ),
+    )
+    _add_common_relink(p)
+    _add_common_ports(p)
+    p.add_argument("--transport", choices=("stdio",), default="stdio", help="transport (only stdio is supported)")
+    p.add_argument(
+        "--root",
+        action="append",
+        default=None,
+        metavar="DIR",
+        help="allowed filesystem root for tool path arguments (repeatable; default: current directory)",
+    )
+    p.add_argument("--allow-write", action="store_true", help="enable the 8 write tools (default: read-only)")
+    p.add_argument(
+        "--timeout",
+        type=float,
+        default=agent_mod.DEFAULT_TIMEOUT,
+        metavar="SECONDS",
+        help=f"per-tool subprocess timeout in seconds (default: {agent_mod.DEFAULT_TIMEOUT:g})",
+    )
+    p.add_argument("--log-file", metavar="FILE", help="append JSONL diagnostic events to FILE instead of stderr")
+    p.set_defaults(func=agent_mod.cmd_mcp)
+
+    agent_p = sub.add_parser(
+        "agent",
+        help="external AI agent access: manifest, MCP client config, and direct tool calls",
+        description=(
+            "Agent-facing interface shared with `rmtool mcp`: `manifest` prints the declarative tool registry (JSON Schema, "
+            "annotations, safety model); `config` prints a ready-to-paste mcpServers JSON entry; `call` runs one tool "
+            "directly with the same policy/envelope as MCP (no MCP client needed). Exit 0 ok, 1 tool failure with a "
+            "structured result, 2 fatal/policy/usage."
+        ),
+    )
+    agent_p.set_defaults(func=lambda _args, _parser=agent_p: (_parser.print_help(), 0)[1])
+    asub = agent_p.add_subparsers(dest="agent_command", metavar="ACTION")
+    p = asub.add_parser("manifest", help="print the agent manifest: tools, JSON Schemas, annotations, safety model")
+    p.add_argument("--json", action="store_true", help="JSON manifest (default: human summary table)")
+    p.set_defaults(func=agent_mod.cmd_agent_manifest)
+    p = asub.add_parser("config", help="print a ready-to-paste MCP client mcpServers JSON config")
+    _add_common_relink(p)
+    _add_common_ports(p)
+    p.add_argument("--root", action="append", default=None, metavar="DIR", help="allowed root (repeatable; default: cwd; emitted as an absolute path)")
+    p.add_argument("--allow-write", action="store_true", help="enable write tools in the generated server config")
+    p.add_argument("--python", metavar="EXE", default=None, help="Python executable for the MCP server command (default: current interpreter)")
+    p.set_defaults(func=agent_mod.cmd_agent_config)
+    p = asub.add_parser("call", help="call one tool directly with the same policy/envelope as MCP")
+    p.add_argument("tool", metavar="TOOL", help="tool name (see `rmtool agent manifest`)")
+    p.add_argument("--args", metavar="JSON", default=None, help="tool arguments as a JSON object (default: {})")
+    p.add_argument("--args-file", metavar="FILE", default=None, help="read tool arguments (JSON object) from FILE")
+    _add_common_relink(p)
+    _add_common_ports(p)
+    p.add_argument("--root", action="append", default=None, metavar="DIR", help="allowed root (repeatable; default: cwd)")
+    p.add_argument("--allow-write", action="store_true", help="enable write tools (default: read-only)")
+    p.add_argument("--json", action="store_true", help="print the result envelope as JSON (same shape as MCP structuredContent)")
+    p.set_defaults(func=agent_mod.cmd_agent_call)
 
     return parser
 
