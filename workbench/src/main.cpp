@@ -10,7 +10,9 @@
 // never copies game data or executes mod code.
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -23,6 +25,7 @@
 #include <sstream>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -30,6 +33,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #else
+#include <signal.h>
 #include <unistd.h>
 #endif
 
@@ -295,6 +299,83 @@ struct DepGraphState {
     float last_view_h = 0.0f;
 };
 
+// --------------------------------------------------------------------------- release async worker
+//
+// Long-running Release actions (release archive, pack-only release, read-only
+// verify-archive and index-verify) run on a background worker thread so the
+// UI keeps drawing an indeterminate progress bar + elapsed time and can
+// cancel the child process tree.  The worker only invokes the CLI through
+// `rmwb::run_rmtool_json_cancellable` and stores the raw outcome before
+// publishing `done=true`; every AppState/log/UI mutation happens on the UI
+// thread in `poll_async_job()` once the worker has finished (or was
+// cancelled), so the shared state stays single-threaded and the sync and
+// async paths apply the exact same completion logic.
+enum class AsyncAction { None, ReleaseArchive, ReleasePack, VerifyArchive, IndexVerify };
+
+inline double async_now_seconds() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// Short English key used in logs/status: "release archive", "pack-only
+// release", "verify-archive", "index-verify".
+inline const char* async_action_key(AsyncAction action) {
+    switch (action) {
+        case AsyncAction::ReleaseArchive: return "release archive";
+        case AsyncAction::ReleasePack: return "pack-only release";
+        case AsyncAction::VerifyArchive: return "verify-archive";
+        case AsyncAction::IndexVerify: return "index-verify";
+        case AsyncAction::None: break;
+    }
+    return "none";
+}
+
+// Elapsed seconds with one decimal (`1.2s`); pure helper shared by the
+// progress strip and the self-test.
+inline std::string format_elapsed_seconds(double seconds) {
+    if (!(seconds > 0.0)) seconds = 0.0;
+    char buffer[32];
+    std::snprintf(buffer, sizeof buffer, "%.1fs", seconds);
+    return buffer;
+}
+
+// Localized "elapsed ..." caption for the progress strip (`已用 1.2 秒` /
+// `elapsed 1.2s`).
+inline std::string elapsed_label(double seconds) {
+    const std::string formatted = format_elapsed_seconds(seconds);
+    if (g_cjk) return "已用 " + formatted.substr(0, formatted.size() - 1) + " 秒";
+    return "elapsed " + formatted;
+}
+
+struct AsyncJob {
+    AsyncAction action = AsyncAction::None;
+    std::thread worker;
+    std::atomic<bool> cancel_requested{false};
+    std::atomic<bool> done{false};
+    // Outcome written by the worker before `done.store(true, release)` and read
+    // by the UI thread only after `done.load(acquire)` + join (happens-before).
+    bool launched = false;   // CLI started and produced parseable JSON, or was cancelled
+    bool cancelled = false;  // run was stopped via cancel_requested
+    json result;
+    int exit_code = -1;
+    std::string error;
+    // Immutable metadata captured when the job starts (UI thread).
+    std::string args_echo;
+    std::string mod;
+    std::string mod_label;
+    std::string verify_path;
+    std::string index_abs;
+    std::string sig_abs;
+    std::string pub_abs;
+    bool with_index = false;
+    double started_at = 0.0;
+    ~AsyncJob() {
+        // Safety net: never let a joinable thread std::terminate.  The bridge
+        // notices cancel within ~50 ms and reaps the child process tree.
+        cancel_requested.store(true, std::memory_order_relaxed);
+        if (worker.joinable()) worker.join();
+    }
+};
+
 struct AppState {
     rmwb::BridgeOptions bridge;
     std::string workspace;
@@ -500,6 +581,38 @@ struct AppState {
     std::string release_index_verify_log;
     int release_index_verify_exit_code = -1;
     bool release_index_verify_open = false;  // one-shot: auto-open after a run/startup flag
+    // Background worker for the four async Release actions + QA/screenshot
+    // knobs (`--async-cancel-after MS`, `--shot-after-ms MS`).
+    AsyncJob async;
+    int qa_async_cancel_after_ms = 0;
+    int qa_shot_after_ms = 0;
+    // Transient "cancelled" markers for each async action (cleared at the next
+    // run/reset); a cancelled run records no partial result.
+    bool release_archive_cancelled = false;
+    bool release_pack_cancelled = false;
+    bool release_verify_cancelled = false;
+    bool release_index_verify_cancelled = false;
+    // Auto-prefill tracking for the independent index-verify panel.  The
+    // `*_prefill` value is the last path the Workbench filled automatically; a
+    // field still equal to its tracker is auto-filled (a later prefill may
+    // replace it) while any other non-empty value is user input that is never
+    // clobbered.  Trackers survive reset_release() so auto-filled path inputs
+    // stay recognizable as inputs (results and origin are cleared).
+    std::string release_index_verify_index_prefill;
+    std::string release_index_verify_sig_prefill;
+    std::string release_index_verify_pub_prefill;
+    // Which stored result currently seeds the index-verify panel: "archive"
+    // (successful release --archive --with-index), "verify" (successful
+    // verify-archive on a bundle with index.json) or empty (none).
+    std::string release_index_prefill_source;
+    // Staging-dir scope for the current/last archive or pack-only run:
+    // `rmtool release` stages under `<out parent>/.<out name>.rmtool-release-*`
+    // and publishes only at the end.  A cancelled worker removes staging dirs
+    // created during its run (never pre-existing ones, so a concurrent CLI's
+    // stage is untouched), leaving no partial `.tmp` stage behind.
+    std::string release_stage_parent;
+    std::string release_stage_prefix;
+    std::vector<std::string> release_stage_snapshot;
     std::map<std::string, json> explain_topic_cache;
     std::string diag_mod;
     std::string relink_exe;
@@ -632,6 +745,8 @@ std::string timestamp_now();
 std::string trim_copy(const std::string& value);
 void reset_diagnostics(AppState& state);
 void reset_release(AppState& state);
+void cancel_async_action(AppState& state);  // defined with the async Release worker helpers
+void poll_async_job(AppState& state);       // defined with the async Release worker helpers
 std::string release_summary(const AppState& state);  // defined with the Release tab UI
 bool select_mod_by_path(AppState& state, const std::string& path);  // defined with the overview widgets
 
@@ -2148,6 +2263,20 @@ void reset_diagnostics(AppState& state) {
 // not re-run `rmtool release`, while a mod switch / reload / save refreshes it on
 // the next visit (same lazy pattern as Diagnostics' diag_mod).
 void reset_release(AppState& state) {
+    // A background Release action belongs to the previous mod/workspace
+    // session: cancel + join it before clearing results so its outcome can
+    // never be applied to the next selection.  Auto-prefilled index-verify
+    // path inputs stay as inputs (like user-typed ones); only the prefill
+    // origin / explicit-fill source is cleared together with the results.
+    cancel_async_action(state);
+    state.release_index_prefill_source.clear();
+    state.release_stage_parent.clear();
+    state.release_stage_prefix.clear();
+    state.release_stage_snapshot.clear();
+    state.release_archive_cancelled = false;
+    state.release_pack_cancelled = false;
+    state.release_index_verify_open = false;
+    state.release_verify_open = false;
     state.release_ran = false;
     state.release_result = json();
     state.release_available = true;
@@ -2181,6 +2310,7 @@ void reset_release(AppState& state) {
     // are never logged/displayed beyond the command echo (same as --sign-key).
     state.release_archive_ran = false;
     state.release_archive_ok = false;
+    state.release_archive_cancelled = false;
     state.release_archive_error.clear();
     state.release_archive_exit_code = -1;
     state.release_archive_log.clear();
@@ -2189,6 +2319,7 @@ void reset_release(AppState& state) {
     // dir/overwrite, key paths) stay so typed input is not lost.
     state.release_pack_ran = false;
     state.release_pack_ok = false;
+    state.release_pack_cancelled = false;
     state.release_pack_error.clear();
     state.release_pack_exit_code = -1;
     state.release_pack_log.clear();
@@ -2198,6 +2329,7 @@ void reset_release(AppState& state) {
     // mod/workspace switch; the three path inputs stay.
     state.release_index_verify_ran = false;
     state.release_index_verify_ok = false;
+    state.release_index_verify_cancelled = false;
     state.release_index_verify_result = json();
     state.release_index_verify_error.clear();
     state.release_index_verify_log.clear();
@@ -2205,6 +2337,7 @@ void reset_release(AppState& state) {
     state.release_index_verify_open = false;
     state.release_verify_ran = false;
     state.release_verify_ok = false;
+    state.release_verify_cancelled = false;
     state.release_verify_result = json();
     state.release_verify_error.clear();
     state.release_verify_log.clear();
@@ -3143,13 +3276,19 @@ bool run_release_review(AppState& state) {
     // the bundle info).
     state.release_archive_ran = false;
     state.release_archive_ok = false;
+    state.release_archive_cancelled = false;
     state.release_archive_error.clear();
     state.release_archive_exit_code = -1;
     state.release_archive_log.clear();
+    // A read-only review replaces the stored pack/archive report with the
+    // report-only baseline, so an archive-derived index-verify prefill can no
+    // longer be re-derived from `release_result` (path inputs stay).
+    if (state.release_index_prefill_source == "archive") state.release_index_prefill_source.clear();
     // The pack-only action is the other write action; drop its inline result
     // too so only the read-only review remains in `release_result`.
     state.release_pack_ran = false;
     state.release_pack_ok = false;
+    state.release_pack_cancelled = false;
     state.release_pack_error.clear();
     state.release_pack_exit_code = -1;
     state.release_pack_log.clear();
@@ -3372,69 +3511,445 @@ std::string cli_json_error(const json& payload, const std::string& output, const
     return summary.empty() ? fallback : summary;
 }
 
-// Explicit Release-tab archive action: `rmtool release MOD --archive
-// [--archive-name FILE] [--out DIR] [--with-index] [--key PRIVATE.pem]
-// [--pub PUBLIC.pem] [--force] --json`.  Writes the .rmod, release.json,
-// RELEASE.md, optional index.json (+ signed index.json.sig when --key is set)
-// and the deterministic release bundle under --out (CLI default: dist
-// relative to the Workbench working directory).  The pack-mode report is
-// stored in `release_result` so the existing review summary/checks render it;
-// the additive `bundle` and `index` records are parsed for the summary/log.
-// Option combinations the CLI treats as fatal (`--pub` without `--key`,
-// `--report-only` + `--with-index`, ...) are rejected before spawning and
-// reported in the archive row/log; `--key` without `--pub` is allowed and the
-// CLI warning ("signature not independently verified: ...") is logged and
-// shown in the card.  A fatal CLI error (exit 2 / no JSON) keeps the previous
-// review report and surfaces the CLI's `rmtool: error: ...` line in the
-// archive row.  Key files are only passed by path to the CLI: their contents
-// are never read or logged (the command echo contains the path, like
-// `--sign-key`).
-bool run_release_archive(AppState& state) {
+// --------------------------------------------------------------------------- index-verify auto-prefill
+//
+// After a successful `release --with-index` archive or a successful
+// `verify-archive` on a bundle that embeds a signed index, the Release tab
+// fills the independent `校验索引签名` panel (index.json / index.json.sig /
+// pub) when the fields are still empty or still hold the previous auto-filled
+// value.  User-typed values are never clobbered; the explicit
+// `从归档结果填入索引校验` button overrides them on demand.
+struct IndexVerifyPrefill {
+    bool available = false;
+    std::string index;
+    std::string sig;
+    std::string pub;
+};
+
+// Public key candidate for the index-verify panel: the archive `--pub` field
+// when set, otherwise the Pack tab public key (the same key `Use Pack key`
+// would copy).  Empty when neither is set; key files are only passed by path.
+std::string index_verify_pub_candidate(const std::string& archive_pub, const std::string& pack_pub) {
+    const std::string pub = trim_copy(archive_pub);
+    if (!pub.empty()) return pub;
+    return trim_copy(pack_pub);
+}
+
+// Seed from a successful pack-mode release report (`--archive --with-index`):
+// `index.path` (+ `signature.path` / `<index>.sig` when signed) and the pub
+// candidate when the index is signed.  `cwd` resolves relative recorded paths.
+IndexVerifyPrefill index_verify_prefill_from_archive(const json& report, const std::string& archive_pub,
+                                                     const std::string& pack_pub, const std::string& cwd) {
+    IndexVerifyPrefill out;
+    const ReleaseIndexSummary index = parse_release_index_summary(report);
+    if (!index.requested || !index.present || trim_copy(index.path).empty()) return out;
+    out.index = resolve_abs_path_field(index.path, cwd);
+    if (out.index.empty()) return out;
+    if (index.is_signed) {
+        const std::string sig = trim_copy(index.signature_path);
+        out.sig = !sig.empty() ? resolve_abs_path_field(sig, cwd) : derived_index_verify_sig(out.index);
+        out.pub = index_verify_pub_candidate(archive_pub, pack_pub);
+    }
+    out.available = true;
+    return out;
+}
+
+// Seed from a successful `verify-archive` report: the bundle lives at
+// `<dir>/<archive>.zip`; an embedded index is expected at `<dir>/<index.file>`
+// (+ `<dir>/<signature>`, default `<index>.sig` when signed).  Only prefill
+// paths that actually exist next to the bundle — verify-archive is format-only
+// and does not authenticate, so index-verify needs real files on disk.
+IndexVerifyPrefill index_verify_prefill_from_verify(const json& report, const std::string& archive_pub,
+                                                    const std::string& pack_pub, const std::string& cwd) {
+    IndexVerifyPrefill out;
+    const VerifyArchiveSummary summary = parse_verify_archive_report(report, 0);
+    if (!summary.valid || !summary.ok || !summary.has_index) return out;
+    const std::string bundle = resolve_abs_path_field(summary.bundle.path, cwd);
+    if (bundle.empty()) return out;
+    const fs::path dir = fs::u8path(bundle).parent_path();
+    const std::string index_file = summary.index_file.empty() ? std::string("index.json") : summary.index_file;
+    const std::string index_path = (dir / fs::u8path(index_file)).lexically_normal().u8string();
+    std::error_code ec;
+    if (!fs::is_regular_file(fs::u8path(index_path), ec)) return out;
+    out.index = index_path;
+    if (summary.index_signed) {
+        const std::string sig_file = summary.index_signature_file.empty() ? std::string("index.json.sig") : summary.index_signature_file;
+        const std::string sig_path = (dir / fs::u8path(sig_file)).lexically_normal().u8string();
+        std::error_code sec;
+        if (!fs::is_regular_file(fs::u8path(sig_path), sec)) return out;  // signed index without its .sig: don't prefill a broken pair
+        out.sig = sig_path;
+    }
+    out.pub = index_verify_pub_candidate(archive_pub, pack_pub);
+    out.available = true;
+    return out;
+}
+
+// Resolve the current prefill candidate from the stored archive/verify result
+// named by `release_index_prefill_source`; unavailable when there is no usable
+// result.  `state` supplies the retained `--pub`/Pack public key paths and the
+// working directory (paths resolve to absolute, as the CLI does).
+IndexVerifyPrefill index_verify_prefill_for_state(const AppState& state) {
+    const std::string cwd = current_cwd();
+    if (state.release_index_prefill_source == "archive" && state.release_archive_ok && state.release_result.is_object()) {
+        return index_verify_prefill_from_archive(state.release_result, state.release_archive_pub, state.pack_pub, cwd);
+    }
+    if (state.release_index_prefill_source == "verify" && state.release_verify_ok && state.release_verify_result.is_object()) {
+        return index_verify_prefill_from_verify(state.release_verify_result, state.release_archive_pub, state.pack_pub, cwd);
+    }
+    return {};
+}
+
+// Merge a prefill candidate into the index-verify fields.  `force=false`
+// (auto): only empty fields or fields still equal to their previous auto value
+// are filled; user-typed values are kept, and a previously auto-filled
+// signature/public key is cleared when the new candidate has none.  `force=true`
+// (explicit button): index/signature are replaced from the candidate,
+// signature cleared when the candidate is unsigned; a pinned public key is
+// only replaced when the candidate has one.  Returns true when a field
+// changed (the panel is opened on a change so the prefill is visible).
+bool apply_index_verify_prefill(AppState& state, const IndexVerifyPrefill& prefill, bool force) {
+    if (!prefill.available) return false;
+    bool changed = false;
+    auto merge = [&](std::string& field, std::string& tracker, const std::string& candidate, bool clear_auto_when_empty,
+                     bool clear_force_when_empty) {
+        if (candidate.empty()) {
+            const bool auto_filled = !tracker.empty() && field == tracker;
+            if ((clear_force_when_empty && force) || (clear_auto_when_empty && auto_filled)) {
+                if (!field.empty()) changed = true;
+                field.clear();
+                tracker.clear();
+            }
+            return;
+        }
+        const bool auto_filled = !tracker.empty() && field == tracker;
+        if (force || field.empty() || auto_filled) {
+            if (field != candidate || tracker != candidate) {
+                field = candidate;
+                tracker = candidate;
+                changed = true;
+            }
+        }
+    };
+    merge(state.release_index_verify_index, state.release_index_verify_index_prefill, prefill.index, true, true);
+    merge(state.release_index_verify_sig, state.release_index_verify_sig_prefill, prefill.sig, true, true);
+    merge(state.release_index_verify_pub, state.release_index_verify_pub_prefill, prefill.pub, true, false);
+    if (changed) state.release_index_verify_open = true;
+    return changed;
+}
+
+// Auto-prefill after a successful archive/verify-archive: logs one line when a
+// field changed.  `source` is "archive" or "verify-archive" (log text).
+bool auto_prefill_index_verify(AppState& state, const IndexVerifyPrefill& prefill, const char* source) {
+    if (!prefill.available) return false;
+    if (!apply_index_verify_prefill(state, prefill, false)) return false;
+    // Log only the auto-filled (tracker-matching) fields: user-typed values
+    // that were deliberately kept are not presented as prefilled.
+    std::string log = std::string("[index-verify] prefilled from ") + source + " result:";
+    bool listed = false;
+    if (!state.release_index_verify_index.empty() && state.release_index_verify_index == state.release_index_verify_index_prefill) {
+        log += " index=" + state.release_index_verify_index;
+        listed = true;
+    }
+    if (!state.release_index_verify_sig.empty() && state.release_index_verify_sig == state.release_index_verify_sig_prefill) {
+        log += " sig=" + state.release_index_verify_sig;
+        listed = true;
+    }
+    if (!state.release_index_verify_pub.empty() && state.release_index_verify_pub == state.release_index_verify_pub_prefill) {
+        log += " pub=" + state.release_index_verify_pub;
+        listed = true;
+    }
+    if (!listed) log += " (cleared auto-filled fields)";
+    log += " (auto; only empty/previously auto-filled fields changed, user-typed paths kept)";
+    append_log(state, log);
+    return true;
+}
+
+// `从归档结果填入索引校验`: explicit button; force-fills index/signature (and
+// pub when available) from the stored archive/verify-archive result.  Never
+// runs a command; only fills the three text fields.
+bool apply_index_verify_fill_from_result(AppState& state) {
+    const IndexVerifyPrefill prefill = index_verify_prefill_for_state(state);
+    if (!prefill.available) {
+        state.status = "index verify prefill unavailable";
+        append_log(state, "[index-verify] prefilled from archive result failed: no successful archive --with-index or verify-archive result with an index is available");
+        return false;
+    }
+    apply_index_verify_prefill(state, prefill, true);
+    const char* source = state.release_index_prefill_source == "verify" ? "verify-archive" : "archive";
+    std::string log = std::string("[index-verify] prefilled from ") + source + " result (explicit): index=" + state.release_index_verify_index;
+    if (!prefill.sig.empty()) log += " sig=" + prefill.sig;
+    if (!prefill.pub.empty()) {
+        log += " pub=" + prefill.pub;
+    } else if (!state.release_index_verify_pub.empty()) {
+        log += " (pinned --pub kept: " + state.release_index_verify_pub + ")";
+    } else {
+        log += " (no --pub/Pack public key available; fill --pub before verifying)";
+    }
+    log += " (explicit: user-typed index/signature overridden)";
+    append_log(state, log);
+    state.status = "index verify prefilled from archive result";
+    return true;
+}
+
+// --------------------------------------------------------------------------- release async worker helpers
+//
+// The four long-running Release actions share one background worker slot: at
+// most one runs at a time (`async_action_running`).  `prepare_*` validates the
+// options, builds argv and clears the transient result of the action (plus the
+// mutually-exclusive sibling write action) exactly like the old synchronous
+// prologue; `apply_*_outcome` holds the old post-`run_rmtool_json` state
+// mutation and is shared by the synchronous `run_*` wrappers (demos, legacy
+// QA flags, self-test) and by the async `start_*` + `poll_async_job` path.
+void reset_async_job(AsyncJob& job) {
+    job.action = AsyncAction::None;
+    job.launched = false;
+    job.cancelled = false;
+    job.result = json();
+    job.exit_code = -1;
+    job.error.clear();
+    job.args_echo.clear();
+    job.mod.clear();
+    job.mod_label.clear();
+    job.verify_path.clear();
+    job.index_abs.clear();
+    job.sig_abs.clear();
+    job.pub_abs.clear();
+    job.with_index = false;
+    job.started_at = 0.0;
+    job.cancel_requested.store(false, std::memory_order_relaxed);
+    job.done.store(false, std::memory_order_relaxed);
+}
+
+bool async_action_running(const AppState& state) { return state.async.action != AsyncAction::None; }
+
+// Refuse a duplicate/concurrent action: `sync` wrappers and the async starters
+// both go through this so the CLI can never run two Release actions at once.
+bool async_refuse_if_busy(AppState& state, const char* log_tag, const char* what) {
+    if (!async_action_running(state)) return false;
+    state.status = std::string(what) + " refused: another action is running";
+    append_log(state, std::string("[") + log_tag + "] " + what + " refused: " + async_action_key(state.async.action) +
+                           " is still running; wait for it to finish or cancel it first");
+    return true;
+}
+
+// Scope of `rmtool release` staging dirs for an `--out` field: the CLI stages
+// under `<out parent>/.<out name>.rmtool-release-*` (see rmtool/release.py).
+// Empty `--out` = `<cwd>/dist`.  `existing` snapshots pre-existing matching
+// dirs so cancellation only removes stages created by the killed child.
+struct ReleaseStageScope {
+    std::string parent;
+    std::string prefix;
+    std::vector<std::string> existing;
+};
+
+ReleaseStageScope make_release_stage_scope(const std::string& out_field, const std::string& cwd) {
+    ReleaseStageScope scope;
+    const std::string raw = trim_copy(out_field);
+    fs::path out = raw.empty() ? fs::path("dist") : fs::u8path(raw);
+    if (out.is_relative()) out = fs::u8path(cwd) / out;
+    out = out.lexically_normal();
+    scope.parent = out.parent_path().u8string();
+    scope.prefix = "." + out.filename().u8string() + ".rmtool-release-";
+    if (scope.parent.empty() || scope.prefix.size() <= 1) return scope;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(fs::u8path(scope.parent), ec)) {
+        std::error_code dec;
+        if (!entry.is_directory(dec)) continue;
+        const std::string name = entry.path().filename().u8string();
+        if (name.rfind(scope.prefix, 0) == 0) scope.existing.push_back(entry.path().u8string());
+    }
+    return scope;
+}
+
+// Remove staging dirs for the recorded scope that were not in the snapshot;
+// returns how many were removed.  Never touches pre-existing stages.
+int cleanup_release_stage_scope(const std::string& parent, const std::string& prefix, const std::vector<std::string>& snapshot) {
+    if (parent.empty() || prefix.size() <= 1) return 0;
+    int removed = 0;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(fs::u8path(parent), ec)) {
+        std::error_code dec;
+        if (!entry.is_directory(dec)) continue;
+        const std::string name = entry.path().filename().u8string();
+        if (name.rfind(prefix, 0) != 0) continue;
+        const std::string path = entry.path().u8string();
+        if (std::find(snapshot.begin(), snapshot.end(), path) != snapshot.end()) continue;
+        std::error_code rec;
+        fs::remove_all(entry.path(), rec);
+        if (!rec) ++removed;
+    }
+    return removed;
+}
+
+// Start the single background worker for `action`.  The worker only launches
+// the CLI through the cancellable bridge and records the raw outcome; the UI
+// thread applies it in `poll_async_job`.  Returns false only if the worker
+// thread cannot be created (nothing was started).
+bool start_async_job(AppState& state, AsyncAction action, const rmwb::BridgeOptions& bridge, const std::vector<std::string>& args,
+                     std::string args_echo, std::string mod, std::string mod_label, std::string verify_path, std::string index_abs,
+                     std::string sig_abs, std::string pub_abs, bool with_index) {
+    AsyncJob& job = state.async;
+    if (job.action != AsyncAction::None || job.worker.joinable()) return false;
+    job.action = action;
+    job.cancel_requested.store(false, std::memory_order_relaxed);
+    job.done.store(false, std::memory_order_relaxed);
+    job.launched = false;
+    job.cancelled = false;
+    job.result = json();
+    job.exit_code = -1;
+    job.error.clear();
+    job.args_echo = std::move(args_echo);
+    job.mod = std::move(mod);
+    job.mod_label = std::move(mod_label);
+    job.verify_path = std::move(verify_path);
+    job.index_abs = std::move(index_abs);
+    job.sig_abs = std::move(sig_abs);
+    job.pub_abs = std::move(pub_abs);
+    job.with_index = with_index;
+    job.started_at = async_now_seconds();
+    try {
+        job.worker = std::thread([&state, bridge, args]() {
+            AsyncJob& j = state.async;
+            json result;
+            int code = -1;
+            bool cancelled = false;
+            std::string error;
+            const bool parsed = rmwb::run_rmtool_json_cancellable(bridge, args, j.cancel_requested, result, code, cancelled, error);
+            j.launched = parsed;
+            j.cancelled = cancelled;
+            j.exit_code = code;
+            j.error = error;
+            if (parsed && !cancelled) j.result = std::move(result);
+            j.done.store(true, std::memory_order_release);
+        });
+    } catch (const std::exception& exc) {
+        job.action = AsyncAction::None;
+        job.error = std::string("cannot start worker thread: ") + exc.what();
+        append_log(state, std::string("[async] ") + async_action_key(action) + " failed: " + job.error);
+        state.status = "async worker start failed";
+        return false;
+    }
+    return true;
+}
+
+// Request cancellation and join the worker (and its child tree), discarding
+// any outcome.  Used by reset_release() (mod/workspace switch, reload, save)
+// and on shutdown so no result is ever applied to the wrong selection.
+void cancel_async_action(AppState& state) {
+    AsyncJob& job = state.async;
+    if (job.action == AsyncAction::None) return;
+    const AsyncAction action = job.action;
+    job.cancel_requested.store(true, std::memory_order_relaxed);
+    if (job.worker.joinable()) job.worker.join();
+    if (action == AsyncAction::ReleaseArchive || action == AsyncAction::ReleasePack) {
+        const int cleaned = cleanup_release_stage_scope(state.release_stage_parent, state.release_stage_prefix, state.release_stage_snapshot);
+        if (cleaned > 0) {
+            append_log(state, std::string("[release] cancelled running action: cleaned ") + std::to_string(cleaned) + " staging dir(s) under " +
+                                   state.release_stage_parent + " (no partial stage kept)");
+        }
+    }
+    reset_async_job(job);
+}
+
+// --------------------------------------------------------------------------- release archive action (`--archive`)
+
+struct ReleaseArchivePlan {
+    bool valid = false;
+    std::string error;
+    std::string mod;
+    std::string mod_label;
+    bool with_index = false;
+    std::vector<std::string> args;
+};
+
+// Validate options + build argv, clearing the transient archive/pack results
+// (the old run_release_archive prologue).  On an option error the inline error
+// state/log is filled here and `valid=false`; the caller returns false.
+ReleaseArchivePlan prepare_release_archive(AppState& state) {
+    ReleaseArchivePlan plan;
     state.release_archive_ran = true;
     state.release_archive_ok = false;
+    state.release_archive_cancelled = false;
     state.release_archive_error.clear();
     state.release_archive_exit_code = -1;
     state.release_archive_log.clear();
     // The pack-only action is the other write action; drop its inline result.
     state.release_pack_ran = false;
     state.release_pack_ok = false;
+    state.release_pack_cancelled = false;
     state.release_pack_error.clear();
     state.release_pack_exit_code = -1;
     state.release_pack_log.clear();
+    if (state.release_index_prefill_source == "archive") state.release_index_prefill_source.clear();
     if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) {
         state.release_archive_error = "no mod selected";
         state.release_archive_log = "release archive failed: no mod selected";
         state.status = "release archive failed";
         append_log(state, "[release] " + state.release_archive_log);
-        return false;
+        return plan;
     }
-    const std::string mod = state.mods[state.selected];
-    const std::string mod_label = fs::u8path(mod).filename().u8string();
+    plan.mod = state.mods[state.selected];
+    plan.mod_label = fs::u8path(plan.mod).filename().u8string();
     const std::string name = trim_copy(state.release_archive_name);
     const std::string out = trim_copy(state.release_archive_out);
     const std::string key = trim_copy(state.release_archive_key);
     const std::string pub = trim_copy(state.release_archive_pub);
-    const bool with_index = state.release_archive_with_index;
-    const ReleaseSignCheck option_check = release_sign_options_check(false, true, with_index, name, key, pub);
+    plan.with_index = state.release_archive_with_index;
+    const ReleaseSignCheck option_check = release_sign_options_check(false, true, plan.with_index, name, key, pub);
     if (!option_check.error.empty()) {
         state.release_archive_error = option_check.error;
         state.release_archive_log = "release archive failed: " + option_check.error;
         state.status = "release archive failed";
         append_log(state, "[release] " + state.release_archive_log);
+        return plan;
+    }
+    {
+        // Remember which staging dirs existed before this run so a cancelled
+        // worker can remove only the stage it created.
+        const ReleaseStageScope stage_scope = make_release_stage_scope(out, current_cwd());
+        state.release_stage_parent = stage_scope.parent;
+        state.release_stage_prefix = stage_scope.prefix;
+        state.release_stage_snapshot = stage_scope.existing;
+    }
+    plan.args = build_release_args(plan.mod, false, true, name, out, state.release_archive_force, plan.with_index, key, pub,
+                                   trim_copy(state.release_siblings));
+    plan.valid = true;
+    return plan;
+}
+
+// Apply the outcome of `release --archive` (sync run or worker).  Mirrors the
+// old post-CLI logic exactly; `cancelled` records the cancelled state and
+// leaves the previous stored report untouched (no partial result).
+bool apply_release_archive_outcome(AppState& state, const std::string& args_echo, const std::string& mod, const std::string& mod_label,
+                                   bool with_index, bool launched, const json& result, int code, const std::string& error,
+                                   bool cancelled) {
+    state.release_archive_ran = true;
+    if (cancelled) {
+        state.release_archive_ok = false;
+        state.release_archive_cancelled = true;
+        state.release_archive_error = "cancelled";
+        state.release_archive_exit_code = -1;
+        state.release_archive_log = "release archive cancelled: child process terminated; no result recorded";
+        state.status = "release archive cancelled";
+        append_log(state, "[release] " + mod_label + ": CANCELLED (pack+archive)\n[release] command: " + args_echo);
+        const int cleaned = cleanup_release_stage_scope(state.release_stage_parent, state.release_stage_prefix, state.release_stage_snapshot);
+        if (cleaned > 0) {
+            append_log(state, "[release] cancelled run: cleaned " + std::to_string(cleaned) + " staging dir(s) under " + state.release_stage_parent +
+                                   " (no partial stage kept)");
+        }
+        state.release_stage_parent.clear();
+        state.release_stage_prefix.clear();
+        state.release_stage_snapshot.clear();
         return false;
     }
-    const std::vector<std::string> args = build_release_args(mod, false, true, name, out, state.release_archive_force, with_index, key, pub,
-                                                              trim_copy(state.release_siblings));
-    json result;
-    int code = 0;
-    std::string error;
-    if (!rmwb::run_rmtool_json(state.bridge, args, result, code, error)) {
+    state.release_archive_cancelled = false;
+    if (!launched) {
         state.release_archive_error = cli_error_summary(error);
         state.release_archive_exit_code = code;
         state.release_archive_log = "release archive failed (rc=" + std::to_string(code) + "): " + state.release_archive_error;
         state.status = "release archive failed";
         append_log(state, "[release] " + mod_label + ": NOT READY (pack+archive, rc=" + std::to_string(code) + ")\n[release] " +
-                               state.release_archive_error + "\n[release] command: " + format_command_line(args));
+                               state.release_archive_error + "\n[release] command: " + args_echo);
         return false;
     }
     state.release_archive_exit_code = code;
@@ -3472,52 +3987,162 @@ bool run_release_archive(AppState& state) {
             if (item.is_string()) log += "\n[release] error: " + item.get<std::string>();
         }
     }
-    append_log(state, log + "\n[release] command: " + format_command_line(args));
+    append_log(state, log + "\n[release] command: " + args_echo);
+    // Auto-prefill the independent index-verify panel on a successful
+    // `--with-index` archive (empty/previously auto-filled fields only; user
+    // paths are never clobbered).  The log line is appended after the command
+    // echo like any other follow-up note.
+    if (ok) {
+        const IndexVerifyPrefill prefill =
+            index_verify_prefill_from_archive(result, state.release_archive_pub, state.pack_pub, current_cwd());
+        if (prefill.available) {
+            state.release_index_prefill_source = "archive";
+            auto_prefill_index_verify(state, prefill, "archive");
+        } else {
+            state.release_index_prefill_source.clear();
+        }
+    } else if (state.release_index_prefill_source == "archive") {
+        state.release_index_prefill_source.clear();
+    }
     return ok;
 }
+
+// Explicit Release-tab archive action: `rmtool release MOD --archive
+// [--archive-name FILE] [--out DIR] [--with-index] [--key PRIVATE.pem]
+// [--pub PUBLIC.pem] [--force] --json`.  Writes the .rmod, release.json,
+// RELEASE.md, optional index.json (+ signed index.json.sig when --key is set)
+// and the deterministic release bundle under --out (CLI default: dist
+// relative to the Workbench working directory).  The pack-mode report is
+// stored in `release_result` so the existing review summary/checks render it;
+// the additive `bundle` and `index` records are parsed for the summary/log.
+// Option combinations the CLI treats as fatal (`--pub` without `--key`,
+// `--report-only` + `--with-index`, ...) are rejected before spawning and
+// reported in the archive row/log; `--key` without `--pub` is allowed and the
+// CLI warning ("signature not independently verified: ...") is logged and
+// shown in the card.  A fatal CLI error (exit 2 / no JSON) keeps the previous
+// review report and surfaces the CLI's `rmtool: error: ...` line in the
+// archive row.  Key files are only passed by path to the CLI: their contents
+// are never read or logged (the command echo contains the path, like
+// `--sign-key`).
+//
+// Synchronous wrapper (demos / `--release-archive-demo` / self-test); the
+// Release tab button uses `start_release_archive` (background worker).
+bool run_release_archive(AppState& state) {
+    if (async_refuse_if_busy(state, "release", "release archive")) return false;
+    const ReleaseArchivePlan plan = prepare_release_archive(state);
+    if (!plan.valid) return false;
+    json result;
+    int code = 0;
+    std::string error;
+    const bool parsed = rmwb::run_rmtool_json(state.bridge, plan.args, result, code, error);
+    return apply_release_archive_outcome(state, format_command_line(plan.args), plan.mod, plan.mod_label, plan.with_index, parsed, result, code,
+                                         error, false);
+}
+
+// Async archive starter for the Release tab button: the prologue runs on the
+// UI thread (immediate validation/inline errors), the CLI on the worker.
+bool start_release_archive(AppState& state) {
+    if (async_refuse_if_busy(state, "release", "release archive")) return false;
+    const ReleaseArchivePlan plan = prepare_release_archive(state);
+    if (!plan.valid) return false;
+    state.release_archive_ran = false;  // running: the progress strip replaces the inline result
+    if (!start_async_job(state, AsyncAction::ReleaseArchive, state.bridge, plan.args, format_command_line(plan.args), plan.mod, plan.mod_label,
+                         {}, {}, {}, {}, plan.with_index)) {
+        state.release_archive_ran = true;
+        state.release_archive_error = state.async.error.empty() ? std::string("cannot start worker thread") : state.async.error;
+        state.release_archive_log = "release archive failed: " + state.release_archive_error;
+        state.status = "release archive failed";
+        return false;
+    }
+    return true;
+}
+
+// --------------------------------------------------------------------------- pack-only release (`运行发布（不归档）`)
+
+struct ReleasePackPlan {
+    bool valid = false;
+    std::string error;
+    std::string mod;
+    std::string mod_label;
+    std::vector<std::string> args;
+};
 
 // Explicit pack-only release action (`运行发布（不归档）`): `rmtool release
 // MOD [--out DIR] [--siblings DIR] [--force] --json` with no `--archive` (and
 // never `--with-index`/`--key`/`--pub`/`--archive-name`, which stay
 // archive-only).  Writes the `.rmod` + release.json + RELEASE.md under --out
 // (CLI default: `dist` relative to the Workbench working directory) and no
-// release ZIP/index.  The pack-mode report is stored in `release_result` so
-// the review summary renders `.rmod`/checks/warnings; fatal CLI errors (exit 2
-// / no JSON) keep the previous report and surface the CLI's error line.
-bool run_release_pack(AppState& state) {
+// release ZIP/index.
+ReleasePackPlan prepare_release_pack(AppState& state) {
+    ReleasePackPlan plan;
     state.release_pack_ran = true;
     state.release_pack_ok = false;
+    state.release_pack_cancelled = false;
     state.release_pack_error.clear();
     state.release_pack_exit_code = -1;
     state.release_pack_log.clear();
     // Only one write action owns the inline result / stored report.
     state.release_archive_ran = false;
     state.release_archive_ok = false;
+    state.release_archive_cancelled = false;
     state.release_archive_error.clear();
     state.release_archive_exit_code = -1;
     state.release_archive_log.clear();
+    if (state.release_index_prefill_source == "archive") state.release_index_prefill_source.clear();
     if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) {
         state.release_pack_error = "no mod selected";
         state.release_pack_log = "release pack failed: no mod selected";
         state.status = "release pack failed";
         append_log(state, "[release] " + state.release_pack_log);
-        return false;
+        return plan;
     }
-    const std::string mod = state.mods[state.selected];
-    const std::string mod_label = fs::u8path(mod).filename().u8string();
+    plan.mod = state.mods[state.selected];
+    plan.mod_label = fs::u8path(plan.mod).filename().u8string();
     const std::string out = trim_copy(state.release_archive_out);
     const std::string siblings = trim_copy(state.release_siblings);
-    const std::vector<std::string> args = build_release_pack_args(mod, out, state.release_archive_force, siblings);
-    json result;
-    int code = 0;
-    std::string error;
-    if (!rmwb::run_rmtool_json(state.bridge, args, result, code, error)) {
+    {
+        const ReleaseStageScope stage_scope = make_release_stage_scope(out, current_cwd());
+        state.release_stage_parent = stage_scope.parent;
+        state.release_stage_prefix = stage_scope.prefix;
+        state.release_stage_snapshot = stage_scope.existing;
+    }
+    plan.args = build_release_pack_args(plan.mod, out, state.release_archive_force, siblings);
+    plan.valid = true;
+    return plan;
+}
+
+// Apply the outcome of a pack-only release (sync run or worker); mirrors the
+// old post-CLI logic.  A cancelled run records the cancelled state without a
+// partial result (the previous stored report is untouched).
+bool apply_release_pack_outcome(AppState& state, const std::string& args_echo, const std::string& mod, const std::string& mod_label,
+                                bool launched, const json& result, int code, const std::string& error, bool cancelled) {
+    state.release_pack_ran = true;
+    if (cancelled) {
+        state.release_pack_ok = false;
+        state.release_pack_cancelled = true;
+        state.release_pack_error = "cancelled";
+        state.release_pack_exit_code = -1;
+        state.release_pack_log = "release pack cancelled: child process terminated; no result recorded";
+        state.status = "release pack cancelled";
+        append_log(state, "[release] " + mod_label + ": CANCELLED (pack-only)\n[release] command: " + args_echo);
+        const int cleaned = cleanup_release_stage_scope(state.release_stage_parent, state.release_stage_prefix, state.release_stage_snapshot);
+        if (cleaned > 0) {
+            append_log(state, "[release] cancelled run: cleaned " + std::to_string(cleaned) + " staging dir(s) under " + state.release_stage_parent +
+                                   " (no partial stage kept)");
+        }
+        state.release_stage_parent.clear();
+        state.release_stage_prefix.clear();
+        state.release_stage_snapshot.clear();
+        return false;
+    }
+    state.release_pack_cancelled = false;
+    if (!launched) {
         state.release_pack_error = cli_error_summary(error);
         state.release_pack_exit_code = code;
         state.release_pack_log = "release pack failed (rc=" + std::to_string(code) + "): " + state.release_pack_error;
         state.status = "release pack failed";
         append_log(state, "[release] " + mod_label + ": NOT READY (pack-only, rc=" + std::to_string(code) + ")\n[release] " +
-                               state.release_pack_error + "\n[release] command: " + format_command_line(args));
+                               state.release_pack_error + "\n[release] command: " + args_echo);
         return false;
     }
     state.release_pack_exit_code = code;
@@ -3547,46 +4172,107 @@ bool run_release_pack(AppState& state) {
             if (item.is_string()) log += "\n[release] error: " + item.get<std::string>();
         }
     }
-    append_log(state, log + "\n[release] command: " + format_command_line(args));
+    append_log(state, log + "\n[release] command: " + args_echo);
+    // Pack-only reports replace the stored release report; an archive-source
+    // prefill can no longer be re-derived from it.
+    if (state.release_index_prefill_source == "archive") state.release_index_prefill_source.clear();
     return ok;
 }
+
+// Synchronous pack-only wrapper (demos / `--release-pack-demo` / self-test).
+bool run_release_pack(AppState& state) {
+    if (async_refuse_if_busy(state, "release", "pack-only release")) return false;
+    const ReleasePackPlan plan = prepare_release_pack(state);
+    if (!plan.valid) return false;
+    json result;
+    int code = 0;
+    std::string error;
+    const bool parsed = rmwb::run_rmtool_json(state.bridge, plan.args, result, code, error);
+    return apply_release_pack_outcome(state, format_command_line(plan.args), plan.mod, plan.mod_label, parsed, result, code, error, false);
+}
+
+// Async pack-only starter for the Release tab button.
+bool start_release_pack(AppState& state) {
+    if (async_refuse_if_busy(state, "release", "pack-only release")) return false;
+    const ReleasePackPlan plan = prepare_release_pack(state);
+    if (!plan.valid) return false;
+    state.release_pack_ran = false;  // running: the progress strip replaces the inline result
+    if (!start_async_job(state, AsyncAction::ReleasePack, state.bridge, plan.args, format_command_line(plan.args), plan.mod, plan.mod_label,
+                         {}, {}, {}, {}, false)) {
+        state.release_pack_ran = true;
+        state.release_pack_error = state.async.error.empty() ? std::string("cannot start worker thread") : state.async.error;
+        state.release_pack_log = "release pack failed: " + state.release_pack_error;
+        state.status = "release pack failed";
+        return false;
+    }
+    return true;
+}
+
+// --------------------------------------------------------------------------- verify-archive action (`--verify-archive`)
 
 // Read-only `rmtool release --verify-archive FILE --json` action.  Needs no
 // Relink checkout and no mod selection (no MOD_DIR is passed); the CLI writes
 // nothing.  Exit 0 -> OK; exit 1 -> verification failure with JSON (errors are
 // parsed for the card, and the bundle summary is still shown); exit 2 / no JSON
 // -> fatal error line only (e.g. archive not found).
-bool run_release_verify(AppState& state) {
+struct ReleaseVerifyPlan {
+    bool valid = false;
+    std::string path;
+    std::vector<std::string> args;
+};
+
+ReleaseVerifyPlan prepare_release_verify(AppState& state) {
     state.release_verify_ran = true;
     state.release_verify_ok = false;
+    state.release_verify_cancelled = false;
     state.release_verify_result = json();
     state.release_verify_error.clear();
     state.release_verify_log.clear();
     state.release_verify_exit_code = -1;
     state.release_verify_open = true;
+    if (state.release_index_prefill_source == "verify") state.release_index_prefill_source.clear();
+    ReleaseVerifyPlan plan;
     const std::string path_raw = trim_copy(state.release_verify_path);
     if (path_raw.empty()) {
         state.release_verify_error = "archive path required";
         state.release_verify_log = "verify-archive failed: archive path required";
         state.status = "verify-archive failed";
         append_log(state, "[verify-archive] " + state.release_verify_log);
-        return false;
+        return plan;
     }
     // Resolve relative to the Workbench working directory (same as the CLI) so
     // the log/card show the concrete file being verified.
-    const std::string path = abs_from_cwd(path_raw).u8string();
-    const std::vector<std::string> args = build_verify_archive_args(path);
-    json result;
-    int code = 0;
-    std::string error;
-    if (!rmwb::run_rmtool_json(state.bridge, args, result, code, error)) {
+    plan.path = abs_from_cwd(path_raw).u8string();
+    plan.args = build_verify_archive_args(plan.path);
+    plan.valid = true;
+    return plan;
+}
+
+// Apply the outcome of `release --verify-archive` (sync run or worker).
+bool apply_release_verify_outcome(AppState& state, const std::string& args_echo, const std::string& path, bool launched, const json& result,
+                                  int code, const std::string& error, bool cancelled) {
+    state.release_verify_ran = true;
+    state.release_verify_open = true;
+    if (cancelled) {
+        state.release_verify_ok = false;
+        state.release_verify_cancelled = true;
+        state.release_verify_result = json();
+        state.release_verify_error = "cancelled";
+        state.release_verify_exit_code = -1;
+        state.release_verify_log = "verify-archive cancelled: child process terminated; no result recorded";
+        state.status = "verify-archive cancelled";
+        append_log(state, "[verify-archive] " + state.release_verify_log + "\n[verify-archive] command: " + args_echo);
+        return false;
+    }
+    state.release_verify_cancelled = false;
+    if (!launched) {
         state.release_verify_exit_code = code;
         state.release_verify_error = cli_error_summary(error);
         VerifyArchiveSummary fatal;
         fatal.exit_code = code;
         state.release_verify_log = verify_archive_log_line(path, fatal, state.release_verify_error);
         state.status = "verify-archive failed";
-        append_log(state, "[verify-archive] " + state.release_verify_log + "\n[verify-archive] command: " + format_command_line(args));
+        append_log(state, "[verify-archive] " + state.release_verify_log + "\n[verify-archive] command: " + args_echo);
         return false;
     }
     state.release_verify_exit_code = code;
@@ -3602,9 +4288,54 @@ bool run_release_verify(AppState& state) {
     state.status = state.release_verify_ok ? "verify-archive OK" : "verify-archive failed";
     std::string log = "[verify-archive] " + state.release_verify_log;
     for (const std::string& item : summary.errors) log += "\n[verify-archive] error: " + item;
-    append_log(state, log + "\n[verify-archive] command: " + format_command_line(args));
+    append_log(state, log + "\n[verify-archive] command: " + args_echo);
+    // A verified bundle that embeds an index seeds the index-verify panel from
+    // `<bundle dir>/index.json` + its sibling signature (files must exist).
+    if (state.release_verify_ok) {
+        const IndexVerifyPrefill prefill =
+            index_verify_prefill_from_verify(result, state.release_archive_pub, state.pack_pub, current_cwd());
+        if (prefill.available) {
+            state.release_index_prefill_source = "verify";
+            auto_prefill_index_verify(state, prefill, "verify-archive");
+        } else if (state.release_index_prefill_source == "verify") {
+            state.release_index_prefill_source.clear();
+        }
+    } else if (state.release_index_prefill_source == "verify") {
+        state.release_index_prefill_source.clear();
+    }
     return state.release_verify_ok;
 }
+
+// Synchronous verify-archive wrapper (demos / `--verify-archive` / self-test).
+bool run_release_verify(AppState& state) {
+    if (async_refuse_if_busy(state, "verify-archive", "verify-archive")) return false;
+    const ReleaseVerifyPlan plan = prepare_release_verify(state);
+    if (!plan.valid) return false;
+    json result;
+    int code = 0;
+    std::string error;
+    const bool parsed = rmwb::run_rmtool_json(state.bridge, plan.args, result, code, error);
+    return apply_release_verify_outcome(state, format_command_line(plan.args), plan.path, parsed, result, code, error, false);
+}
+
+// Async verify-archive starter for the 校验归档 button.
+bool start_release_verify(AppState& state) {
+    if (async_refuse_if_busy(state, "verify-archive", "verify-archive")) return false;
+    const ReleaseVerifyPlan plan = prepare_release_verify(state);
+    if (!plan.valid) return false;
+    state.release_verify_ran = false;  // running: the progress strip replaces the result card
+    if (!start_async_job(state, AsyncAction::VerifyArchive, state.bridge, plan.args, format_command_line(plan.args), {}, {}, plan.path, {}, {},
+                         {}, false)) {
+        state.release_verify_ran = true;
+        state.release_verify_error = state.async.error.empty() ? std::string("cannot start worker thread") : state.async.error;
+        state.release_verify_log = "verify-archive failed: " + state.release_verify_error;
+        state.status = "verify-archive failed";
+        return false;
+    }
+    return true;
+}
+
+// --------------------------------------------------------------------------- independent index signature verification (`rmtool index-verify`)
 
 // Read-only `rmtool index-verify <index> [--sig SIG] --pub PUB --json` action.
 // Independent of any Relink checkout, MOD_DIR or workspace selection: the
@@ -3615,14 +4346,25 @@ bool run_release_verify(AppState& state) {
 // shown as an error line.  Empty INDEX/--pub are rejected before spawning
 // (mirroring the CLI fatal); an empty signature field omits `--sig` so the CLI
 // verifies the default `<index>.sig`.
-bool run_index_verify(AppState& state) {
+struct IndexVerifyPlan {
+    bool valid = false;
+    std::string index_abs;
+    std::string sig_abs;
+    std::string pub_abs;
+    std::vector<std::string> args;
+    rmwb::BridgeOptions bridge;
+};
+
+IndexVerifyPlan prepare_index_verify(AppState& state) {
     state.release_index_verify_ran = true;
     state.release_index_verify_ok = false;
+    state.release_index_verify_cancelled = false;
     state.release_index_verify_result = json();
     state.release_index_verify_error.clear();
     state.release_index_verify_log.clear();
     state.release_index_verify_exit_code = -1;
     state.release_index_verify_open = true;
+    IndexVerifyPlan plan;
     const std::string index_raw = trim_copy(state.release_index_verify_index);
     const std::string sig_raw = trim_copy(state.release_index_verify_sig);
     const std::string pub_raw = trim_copy(state.release_index_verify_pub);
@@ -3632,29 +4374,47 @@ bool run_index_verify(AppState& state) {
         state.release_index_verify_log = "index-verify failed: " + options_error;
         state.status = "index-verify failed";
         append_log(state, "[index-verify] " + state.release_index_verify_log);
-        return false;
+        return plan;
     }
-    const std::string index_abs = resolve_abs_path_field(index_raw, current_cwd());
-    const std::string sig_abs = resolve_abs_path_field(sig_raw, current_cwd());
-    const std::string pub_abs = resolve_abs_path_field(pub_raw, current_cwd());
-    const std::vector<std::string> args = build_index_verify_args(index_abs, sig_abs, pub_abs);
+    plan.index_abs = resolve_abs_path_field(index_raw, current_cwd());
+    plan.sig_abs = resolve_abs_path_field(sig_raw, current_cwd());
+    plan.pub_abs = resolve_abs_path_field(pub_raw, current_cwd());
+    plan.args = build_index_verify_args(plan.index_abs, plan.sig_abs, plan.pub_abs);
     // index-verify needs no Relink checkout/ports: strip the bridge prefix so
     // the echo is exactly `index-verify ...` (read-only; no MOD_DIR, no
     // --relink, no writes).
-    rmwb::BridgeOptions bridge = state.bridge;
-    bridge.relink.clear();
-    bridge.ports.clear();
-    json result;
-    int code = 0;
-    std::string error;
-    if (!rmwb::run_rmtool_json(bridge, args, result, code, error)) {
+    plan.bridge = state.bridge;
+    plan.bridge.relink.clear();
+    plan.bridge.ports.clear();
+    plan.valid = true;
+    return plan;
+}
+
+// Apply the outcome of `index-verify` (sync run or worker).
+bool apply_index_verify_outcome(AppState& state, const std::string& args_echo, const std::string& index_abs, bool launched, const json& result,
+                                int code, const std::string& error, bool cancelled) {
+    state.release_index_verify_ran = true;
+    state.release_index_verify_open = true;
+    if (cancelled) {
+        state.release_index_verify_ok = false;
+        state.release_index_verify_cancelled = true;
+        state.release_index_verify_result = json();
+        state.release_index_verify_error = "cancelled";
+        state.release_index_verify_exit_code = -1;
+        state.release_index_verify_log = "index-verify cancelled: child process terminated; no result recorded";
+        state.status = "index-verify cancelled";
+        append_log(state, "[index-verify] " + state.release_index_verify_log + "\n[index-verify] command: " + args_echo);
+        return false;
+    }
+    state.release_index_verify_cancelled = false;
+    if (!launched) {
         state.release_index_verify_exit_code = code;
         state.release_index_verify_error = cli_error_summary(error);
         IndexVerifySummary fatal;
         fatal.exit_code = code;
         state.release_index_verify_log = index_verify_log_line(index_abs, fatal, state.release_index_verify_error);
         state.status = "index-verify failed";
-        append_log(state, "[index-verify] " + state.release_index_verify_log + "\n[index-verify] command: " + format_command_line(args));
+        append_log(state, "[index-verify] " + state.release_index_verify_log + "\n[index-verify] command: " + args_echo);
         return false;
     }
     state.release_index_verify_exit_code = code;
@@ -3670,8 +4430,88 @@ bool run_index_verify(AppState& state) {
     state.status = state.release_index_verify_ok ? "index-verify OK" : "index-verify failed";
     std::string log = "[index-verify] " + state.release_index_verify_log;
     for (const std::string& item : summary.errors) log += "\n[index-verify] error: " + item;
-    append_log(state, log + "\n[index-verify] command: " + format_command_line(args));
+    append_log(state, log + "\n[index-verify] command: " + args_echo);
     return state.release_index_verify_ok;
+}
+
+// Synchronous index-verify wrapper (demos / `--verify-index` / self-test).
+bool run_index_verify(AppState& state) {
+    if (async_refuse_if_busy(state, "index-verify", "index-verify")) return false;
+    const IndexVerifyPlan plan = prepare_index_verify(state);
+    if (!plan.valid) return false;
+    json result;
+    int code = 0;
+    std::string error;
+    const bool parsed = rmwb::run_rmtool_json(plan.bridge, plan.args, result, code, error);
+    return apply_index_verify_outcome(state, format_command_line(plan.args), plan.index_abs, parsed, result, code, error, false);
+}
+
+// Async index-verify starter for the 验证索引签名 button.
+bool start_index_verify(AppState& state) {
+    if (async_refuse_if_busy(state, "index-verify", "index-verify")) return false;
+    const IndexVerifyPlan plan = prepare_index_verify(state);
+    if (!plan.valid) return false;
+    state.release_index_verify_ran = false;  // running: the progress strip replaces the result card
+    if (!start_async_job(state, AsyncAction::IndexVerify, plan.bridge, plan.args, format_command_line(plan.args), {}, {}, {}, plan.index_abs,
+                         plan.sig_abs, plan.pub_abs, false)) {
+        state.release_index_verify_ran = true;
+        state.release_index_verify_error = state.async.error.empty() ? std::string("cannot start worker thread") : state.async.error;
+        state.release_index_verify_log = "index-verify failed: " + state.release_index_verify_error;
+        state.status = "index-verify failed";
+        return false;
+    }
+    return true;
+}
+
+// Called once per frame (top of `draw_ui`, before any Release controls are
+// drawn): honours the QA cancel timer, and when the worker is done joins it
+// and applies the outcome on the UI thread through the shared completion
+// helpers.  While the worker runs, the UI keeps rendering the progress strip +
+// elapsed seconds + 取消 button.
+void poll_async_job(AppState& state) {
+    AsyncJob& job = state.async;
+    if (job.action == AsyncAction::None) return;
+    if (state.qa_async_cancel_after_ms > 0 && !job.cancel_requested.load(std::memory_order_relaxed) &&
+        (async_now_seconds() - job.started_at) * 1000.0 >= static_cast<double>(state.qa_async_cancel_after_ms)) {
+        job.cancel_requested.store(true, std::memory_order_relaxed);
+    }
+    if (!job.done.load(std::memory_order_acquire)) return;
+    job.worker.join();
+    // Copy the outcome out and clear the job *before* applying: the completion
+    // helpers call append_log/state.status and may start nothing else, but a
+    // clean empty slot keeps `async_action_running()` false for the rest of
+    // this frame.
+    const AsyncAction action = job.action;
+    const bool launched = job.launched;
+    const bool cancelled = job.cancelled;
+    const json result = job.result;
+    const int code = job.exit_code;
+    const std::string error = job.error;
+    const std::string args_echo = job.args_echo;
+    const std::string mod = job.mod;
+    const std::string mod_label = job.mod_label;
+    const std::string verify_path = job.verify_path;
+    const std::string index_abs = job.index_abs;
+    const std::string sig_abs = job.sig_abs;
+    const std::string pub_abs = job.pub_abs;
+    const bool with_index = job.with_index;
+    reset_async_job(job);
+    switch (action) {
+        case AsyncAction::ReleaseArchive:
+            apply_release_archive_outcome(state, args_echo, mod, mod_label, with_index, launched, result, code, error, cancelled);
+            break;
+        case AsyncAction::ReleasePack:
+            apply_release_pack_outcome(state, args_echo, mod, mod_label, launched, result, code, error, cancelled);
+            break;
+        case AsyncAction::VerifyArchive:
+            apply_release_verify_outcome(state, args_echo, verify_path, launched, result, code, error, cancelled);
+            break;
+        case AsyncAction::IndexVerify:
+            apply_index_verify_outcome(state, args_echo, index_abs, launched, result, code, error, cancelled);
+            break;
+        case AsyncAction::None:
+            break;
+    }
 }
 
 // `使用打包页公钥`: copy the Pack tab public key path into the index-verify
@@ -8765,6 +9605,1061 @@ bool self_test_agent(AppState& state, const fs::path& selftest_dir) {
     return true;
 }
 
+// Pure helpers for the async/prefill/large-archive batch: elapsed formatting,
+// action keys, index-verify prefill candidate assembly + merge policy (empty /
+// previously auto-filled fields only unless forced; user-typed paths kept;
+// pinned --pub kept when the candidate has none), and the explicit
+// `从归档结果填入索引校验` state/log contract.  No subprocess/UI/ImGui state.
+bool self_test_release_async_pure() {
+#define AS_PURE(cond, msg)                                                                            \
+    do {                                                                                              \
+        if (!(cond)) {                                                                                \
+            std::fprintf(stderr, "self-test: release_async pure: %s\n", msg);                         \
+            return false;                                                                             \
+        }                                                                                             \
+    } while (0)
+    // Elapsed formatting: one decimal, clamped at 0, locale-independent.
+    AS_PURE(format_elapsed_seconds(0.0) == "0.0s" && format_elapsed_seconds(-3.0) == "0.0s" && format_elapsed_seconds(0.04) == "0.0s" &&
+                format_elapsed_seconds(0.06) == "0.1s" && format_elapsed_seconds(1.0) == "1.0s" && format_elapsed_seconds(1.24) == "1.2s" &&
+                format_elapsed_seconds(1.26) == "1.3s" && format_elapsed_seconds(12.34) == "12.3s" && format_elapsed_seconds(300.0) == "300.0s",
+            "format_elapsed_seconds mismatch");
+    {
+        const bool saved_cjk = g_cjk;
+        g_cjk = false;
+        const std::string en = elapsed_label(1.24);
+        g_cjk = true;
+        const std::string zh = elapsed_label(1.24);
+        g_cjk = saved_cjk;
+        AS_PURE(en == "elapsed 1.2s", "elapsed_label English mismatch");
+        AS_PURE(zh == "已用 1.2 秒", "elapsed_label Chinese mismatch");
+    }
+    AS_PURE(std::string(async_action_key(AsyncAction::ReleaseArchive)) == "release archive" &&
+                std::string(async_action_key(AsyncAction::ReleasePack)) == "pack-only release" &&
+                std::string(async_action_key(AsyncAction::VerifyArchive)) == "verify-archive" &&
+                std::string(async_action_key(AsyncAction::IndexVerify)) == "index-verify" &&
+                std::string(async_action_key(AsyncAction::None)) == "none",
+            "async_action_key mismatch");
+    // Public-key candidate: archive --pub first, then the Pack tab public key.
+    AS_PURE(index_verify_pub_candidate("/keys/archive.pub", "/keys/pack.pub") == "/keys/archive.pub", "archive --pub must win the pub candidate");
+    AS_PURE(index_verify_pub_candidate("  ", " /keys/pack.pub ") == "/keys/pack.pub", "Pack pub fallback mismatch");
+    AS_PURE(index_verify_pub_candidate("", "") == "", "empty pub candidate mismatch");
+
+    const auto generic_path = [](const std::string& value) { return fs::u8path(value).lexically_normal().generic_u8string(); };
+    const std::string abs_out = (fs::current_path() / "release-async-abs-out").u8string();
+    const std::string abs_index = (fs::u8path(abs_out) / "index.json").u8string();
+    const std::string abs_sig = (fs::u8path(abs_out) / "index.json.sig").u8string();
+    const std::string rel_cwd = (fs::current_path() / "release-async-rel-cwd").u8string();
+    // Archive report candidates (`--with-index`): signed index -> index + sig +
+    // pub; signature.path absent -> default <index>.sig; unsigned -> index only;
+    // no index / null index -> unavailable.
+    {
+        const json signed_report = {
+            {"ok", true},
+            {"mode", "pack"},
+            {"archive", {{"path", (fs::u8path(abs_out) / "hello-f1-1.0.0.rmod").u8string()}, {"sha256", "aa"}, {"size", 10}, {"signed", true}, {"verified", true}}},
+            {"index",
+             {{"path", abs_index},
+              {"count", 1},
+              {"returncode", 0},
+              {"entries", json::array({{{"file", "hello-f1-1.0.0.rmod"}}})},
+              {"signature", {{"path", abs_sig}, {"alg", "ed25519"}, {"signed", true}}}}}};
+        const IndexVerifyPrefill p = index_verify_prefill_from_archive(signed_report, "/keys/archive.pub", "/keys/pack.pub", "/cwd");
+        AS_PURE(p.available && generic_path(p.index) == generic_path(abs_index) && generic_path(p.sig) == generic_path(abs_sig) &&
+                    p.pub == "/keys/archive.pub",
+                "signed archive prefill mismatch");
+        const IndexVerifyPrefill p2 = index_verify_prefill_from_archive(signed_report, "", "/keys/pack.pub", "/cwd");
+        AS_PURE(p2.available && p2.pub == "/keys/pack.pub", "signed archive prefill must fall back to the Pack pub");
+        const IndexVerifyPrefill p3 = index_verify_prefill_from_archive(signed_report, "", "", "/cwd");
+        AS_PURE(p3.available && p3.pub.empty(), "signed archive prefill without any pub must leave pub empty");
+    }
+    {
+        const json default_sig_report = {
+            {"ok", true},
+            {"mode", "pack"},
+            {"archive", {{"path", (fs::u8path(abs_out) / "hello-f1-1.0.0.rmod").u8string()}, {"sha256", "aa"}, {"size", 10}, {"signed", true}, {"verified", true}}},
+            {"index",
+             {{"path", "dist/index.json"},
+              {"count", 1},
+              {"returncode", 0},
+              {"entries", json::array({{{"file", "hello-f1-1.0.0.rmod"}}})},
+              {"signature", {{"signed", true}}}}}};
+        const IndexVerifyPrefill p = index_verify_prefill_from_archive(default_sig_report, "/keys/archive.pub", "", rel_cwd);
+        AS_PURE(p.available && generic_path(p.index) == generic_path(rel_cwd + "/dist/index.json") &&
+                    generic_path(p.sig) == generic_path(rel_cwd + "/dist/index.json.sig") &&
+                    p.pub == "/keys/archive.pub",
+                "relative archive prefill / default <index>.sig mismatch");
+    }
+    {
+        const json unsigned_report = {
+            {"ok", true},
+            {"mode", "pack"},
+            {"archive", {{"path", (fs::u8path(abs_out) / "hello-f1-1.0.0.rmod").u8string()}, {"sha256", "aa"}, {"size", 10}, {"signed", false}, {"verified", false}}},
+            {"index",
+             {{"path", abs_index},
+              {"count", 1},
+              {"returncode", 0},
+              {"entries", json::array({{{"file", "hello-f1-1.0.0.rmod"}}})},
+              {"signature", nullptr}}}};
+        const IndexVerifyPrefill p = index_verify_prefill_from_archive(unsigned_report, "/keys/archive.pub", "/keys/pack.pub", "/cwd");
+        AS_PURE(p.available && generic_path(p.index) == generic_path(abs_index) && p.sig.empty() && p.pub.empty(), "unsigned archive prefill mismatch");
+        const IndexVerifyPrefill no_sig = index_verify_prefill_from_archive(unsigned_report, "", "", "/cwd");
+        AS_PURE(no_sig.available && no_sig.sig.empty(), "unsigned archive prefill must not invent a signature");
+    }
+    {
+        const json no_index = json::parse(R"({"ok": true, "mode": "pack", "archive": {"path": "/out/x.rmod", "sha256": "aa", "size": 1, "signed": false, "verified": false}})");
+        AS_PURE(!index_verify_prefill_from_archive(no_index, "", "", "/cwd").available, "report without index must not offer an archive prefill");
+        const json null_index = json::parse(R"({"ok": true, "mode": "pack", "index": null})");
+        AS_PURE(!index_verify_prefill_from_archive(null_index, "", "", "/cwd").available, "index=null must not offer an archive prefill");
+        const json empty_path = json::parse(R"({"ok": true, "mode": "pack", "index": {"path": "", "count": 1, "returncode": 0, "signature": null}})");
+        AS_PURE(!index_verify_prefill_from_archive(empty_path, "", "", "/cwd").available, "empty index.path must not offer an archive prefill");
+    }
+    // Verify-archive report candidates: invalid/not-ok/no-index reports offer
+    // nothing (file-existence cases are covered in the live fixture).
+    {
+        const json failed = json::parse(R"({"ok": false, "mode": "verify-archive", "bundle": {"path": "/out/a.zip", "sha256": "aa", "size": 1, "entries": ["release.json"]}, "errors": ["bad"]})");
+        AS_PURE(!index_verify_prefill_from_verify(failed, "", "", "/cwd").available, "failed verify report must not offer a prefill");
+        const json ok_no_index = json::parse(R"({"ok": true, "mode": "verify-archive", "bundle": {"path": "/out/a.zip", "sha256": "aa", "size": 1, "entries": ["release.json"]}, "errors": []})");
+        AS_PURE(!index_verify_prefill_from_verify(ok_no_index, "", "", "/cwd").available, "index-less verify report must not offer a prefill");
+        AS_PURE(!index_verify_prefill_from_verify(json(), "", "", "/cwd").available, "empty verify report must not offer a prefill");
+    }
+    // Merge policy: empty/auto fields only unless forced; manual paths kept;
+    // pinned --pub never cleared; unsigned candidate clears only auto sig.
+    {
+        AppState probe;
+        const IndexVerifyPrefill signed_prefill{true, "/out/index.json", "/out/index.json.sig", "/keys/ed25519.pub"};
+        AS_PURE(apply_index_verify_prefill(probe, signed_prefill, false), "auto prefill into empty fields must change");
+        AS_PURE(probe.release_index_verify_index == "/out/index.json" && probe.release_index_verify_sig == "/out/index.json.sig" &&
+                    probe.release_index_verify_pub == "/keys/ed25519.pub",
+                "auto prefill into empty fields mismatch");
+        AS_PURE(probe.release_index_verify_index_prefill == "/out/index.json" && probe.release_index_verify_sig_prefill == "/out/index.json.sig" &&
+                    probe.release_index_verify_pub_prefill == "/keys/ed25519.pub" && probe.release_index_verify_open,
+                "auto prefill trackers/open mismatch");
+        // Re-run with the same candidate: nothing changes, no re-open.
+        probe.release_index_verify_open = false;
+        AS_PURE(!apply_index_verify_prefill(probe, signed_prefill, false) && !probe.release_index_verify_open, "idempotent auto prefill must not report a change");
+        // New auto candidate replaces old auto values.
+        const IndexVerifyPrefill signed2{true, "/out2/index.json", "/out2/index.json.sig", "/keys/ed25519.pub"};
+        AS_PURE(apply_index_verify_prefill(probe, signed2, false) && probe.release_index_verify_index == "/out2/index.json" &&
+                    probe.release_index_verify_sig == "/out2/index.json.sig" && probe.release_index_verify_index_prefill == "/out2/index.json" &&
+                    probe.release_index_verify_open,
+                "auto prefill must replace previously auto-filled values");
+        // User-typed index/pub are kept on auto; auto signature still updates.
+        probe.release_index_verify_index = "/manual/index.json";
+        probe.release_index_verify_pub = "/manual/pinned.pub";
+        const IndexVerifyPrefill signed3{true, "/out3/index.json", "/out3/index.json.sig", "/keys/other.pub"};
+        AS_PURE(apply_index_verify_prefill(probe, signed3, false) && probe.release_index_verify_index == "/manual/index.json" &&
+                    probe.release_index_verify_pub == "/manual/pinned.pub" && probe.release_index_verify_sig == "/out3/index.json.sig",
+                "auto prefill must keep user-typed index/pub and update the auto signature");
+        // Unsigned candidate: auto signature cleared, manual signature kept;
+        // pinned pub kept (no candidate pub).
+        const IndexVerifyPrefill unsigned_prefill{true, "/out4/index.json", "", ""};
+        AS_PURE(apply_index_verify_prefill(probe, unsigned_prefill, false) && probe.release_index_verify_index == "/manual/index.json" &&
+                    probe.release_index_verify_sig.empty() && probe.release_index_verify_pub == "/manual/pinned.pub",
+                "unsigned auto prefill must clear only the auto signature");
+        probe.release_index_verify_sig = "/manual/my.sig";
+        AS_PURE(!apply_index_verify_prefill(probe, unsigned_prefill, false) && probe.release_index_verify_sig == "/manual/my.sig",
+                "unsigned auto prefill must keep a user-typed signature");
+        // Explicit force: index/signature replaced; pinned pub kept when the
+        // candidate has none; candidate pub replaces it when available.
+        AS_PURE(apply_index_verify_prefill(probe, unsigned_prefill, true) && probe.release_index_verify_index == "/out4/index.json" &&
+                    probe.release_index_verify_sig.empty() && probe.release_index_verify_pub == "/manual/pinned.pub",
+                "explicit fill from unsigned result mismatch");
+        AS_PURE(apply_index_verify_prefill(probe, signed3, true) && probe.release_index_verify_index == "/out3/index.json" &&
+                    probe.release_index_verify_sig == "/out3/index.json.sig" && probe.release_index_verify_pub == "/keys/other.pub",
+                "explicit fill from signed result mismatch");
+        // Unavailable candidate never changes anything.
+        const std::string idx_before = probe.release_index_verify_index;
+        AS_PURE(!apply_index_verify_prefill(probe, IndexVerifyPrefill{}, true) && probe.release_index_verify_index == idx_before,
+                "unavailable prefill must be a no-op");
+    }
+#undef AS_PURE
+    return true;
+}
+
+// Wait for the background job to finish: polls `poll_async_job` (the same
+// entry point the UI loop uses) until the slot is empty or `timeout_ms`
+// elapses.  Returns true on completion; `elapsed_ms` (optional) receives the
+// observed wall time (includes spawn + CLI + apply).
+bool self_test_wait_async(AppState& state, int timeout_ms, int* elapsed_ms = nullptr) {
+    const double start = async_now_seconds();
+    while (async_action_running(state)) {
+        poll_async_job(state);
+        if (!async_action_running(state)) break;
+        if ((async_now_seconds() - start) * 1000.0 > static_cast<double>(timeout_ms)) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (elapsed_ms) *elapsed_ms = static_cast<int>((async_now_seconds() - start) * 1000.0);
+    return true;
+}
+
+// True once `pid` is gone (or a zombie on Linux).  Used to prove that
+// cancellation terminated the whole fake process tree (parent + child).
+bool async_wait_process_dead(long long pid, int timeout_ms = 6000) {
+    if (pid <= 0) return true;
+    const double start = async_now_seconds();
+    for (;;) {
+#ifdef _WIN32
+        HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+        if (!handle) return true;
+        DWORD code = 0;
+        const bool ok = GetExitCodeProcess(handle, &code) != 0;
+        CloseHandle(handle);
+        if (ok && code != STILL_ACTIVE) return true;
+#else
+        if (kill(static_cast<pid_t>(pid), 0) != 0) return true;
+#if defined(__linux__)
+        {
+            std::ifstream stat_file("/proc/" + std::to_string(pid) + "/stat");
+            std::string line;
+            if (!std::getline(stat_file, line)) return true;  // /proc entry gone
+            const size_t close_paren = line.rfind(')');
+            if (close_paren != std::string::npos && close_paren + 2 < line.size() && line[close_paren + 2] == 'Z') return true;
+        }
+#endif
+#endif
+        if ((async_now_seconds() - start) * 1000.0 > static_cast<double>(timeout_ms)) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+}
+
+// Deterministic pseudo-random (xorshift64) bytes: incompressible enough that
+// the 36 MiB fixture produces a ~36 MiB .rmod / release ZIP (upstream packs
+// deflate, so repetitive data would compress to a few hundred KiB).
+std::string async_pseudo_random(uint64_t seed, size_t bytes) {
+    std::string out(bytes, '\0');
+    uint64_t x = seed ? seed : 0x9e3779b97f4a7c15ULL;
+    for (size_t i = 0; i < bytes; i += 8) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        for (size_t k = 0; k < 8 && i + k < bytes; ++k) out[i + k] = static_cast<char>((x >> (8 * k)) & 0xFF);
+    }
+    return out;
+}
+
+// Live async/prefill/large-archive coverage under `.work/workbench-selftest`:
+//   1. bridge-level cancellable run: fake rmtool package -> non-cancelled JSON
+//      run, then a tree job (python + sleeping child) cancelled mid-run; both
+//      the parent and the child must be dead (POSIX process group / Windows
+//      Job Object) and captured output kept.
+//   2. 36 MiB fixture (6 x 6 MiB incompressible assets in a copy of hello-f1):
+//      async archive (timed), async verify-archive (timed, read-only), cancel
+//      of a running verify, cancel of a running large archive (no partial
+//      result; stored report untouched; worker joined).
+//   3. async pack-only release + duplicate/concurrent start refusal.
+//   4. index-verify auto-prefill: unsigned `--with-index` (manual index kept,
+//      explicit fill overrides), signed `--with-index` (index + sig + pub auto,
+//      manual paths kept, pinned --pub kept, unsigned clears only auto sig),
+//      verify-archive prefill from `<bundle dir>/index.json` + `.sig` with the
+//      Pack pub fallback, missing index files -> no prefill, index-less bundle
+//      -> prefill source cleared, explicit fill unavailable without a result.
+//   5. async index-verify: cancel, fatal missing index, OK (when cryptography
+//      is available), read-only output dir.
+//   6. reset_release on a running job: cancel + join, no outcome applied/logged,
+//      auto-filled path inputs retained, explicit fill disabled.
+// Signed/index-verify-OK branches need Python `cryptography`; when unavailable
+// they are skipped with an explicit stderr note while unsigned archive/prefill,
+// verify, cancel, pack-only, large-fixture and fake-tree checks still run.
+bool self_test_release_async(AppState& state, const fs::path& selftest_dir) {
+    if (!self_test_release_async_pure()) return false;
+#define AS_CHECK(cond, msg)                                                                           \
+    do {                                                                                              \
+        if (!(cond)) {                                                                                \
+            std::fprintf(stderr, "self-test: release_async: %s\n", msg);                              \
+            return false;                                                                             \
+        }                                                                                             \
+    } while (0)
+    std::error_code ec;
+    // The mod directory must be named like the mod id (`hello-f1`), hence the
+    // parent workspace dir `release-async-large`.
+    const fs::path large_ws = selftest_dir / "release-async-large";
+    const fs::path large_mod = large_ws / "hello-f1";
+    const fs::path large_out = selftest_dir / "release-async-large-out";
+    const fs::path large_cancel_out = selftest_dir / "release-async-large-cancel-out";
+    const fs::path fake_root = selftest_dir / "release-async-fake";
+    const fs::path fake_pids = selftest_dir / "release-async-fake-pids";
+    const fs::path keys_dir = selftest_dir / "release-async-keys";
+    const fs::path prefill_out = selftest_dir / "release-async-prefill-out";
+    const fs::path prefill_out2 = selftest_dir / "release-async-prefill-out2";
+    const fs::path pack_out = selftest_dir / "release-async-pack-out";
+    const fs::path verify_prefill = selftest_dir / "release-async-verify-prefill";
+    const fs::path verify_noidx = selftest_dir / "release-async-verify-noidx";
+    for (const fs::path& dir :
+         {large_ws, large_out, large_cancel_out, fake_root, fake_pids, keys_dir, prefill_out, prefill_out2, pack_out, verify_prefill, verify_noidx}) {
+        fs::remove_all(dir, ec);
+    }
+    if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) {
+        std::fprintf(stderr, "self-test: release_async: no mod selected\n");
+        return false;
+    }
+    AS_CHECK(!async_action_running(state) && state.async.action == AsyncAction::None, "async worker slot not empty at start of release_async");
+
+    // Snapshot everything this test edits so later self-test sections and the
+    // final token line see the original examples state.
+    const std::string saved_status = state.status;
+    const std::string saved_relink = state.bridge.relink;
+    const int saved_selected = state.selected;
+    const size_t saved_mods_size = state.mods.size();
+    const bool saved_archive_opt = state.release_archive;
+    const std::string saved_archive_name = state.release_archive_name;
+    const std::string saved_archive_out = state.release_archive_out;
+    const bool saved_archive_force = state.release_archive_force;
+    const bool saved_with_index = state.release_archive_with_index;
+    const std::string saved_key = state.release_archive_key;
+    const std::string saved_pub = state.release_archive_pub;
+    const bool saved_pack_only = state.release_pack_only;
+    const std::string saved_siblings = state.release_siblings;
+    const std::string saved_verify_path = state.release_verify_path;
+    const std::string saved_iv_index = state.release_index_verify_index;
+    const std::string saved_iv_sig = state.release_index_verify_sig;
+    const std::string saved_iv_pub = state.release_index_verify_pub;
+    const std::string saved_iv_index_prefill = state.release_index_verify_index_prefill;
+    const std::string saved_iv_sig_prefill = state.release_index_verify_sig_prefill;
+    const std::string saved_iv_pub_prefill = state.release_index_verify_pub_prefill;
+    const std::string saved_prefill_source = state.release_index_prefill_source;
+    const std::string saved_pack_key = state.pack_key;
+    const std::string saved_pack_pub = state.pack_pub;
+    const int saved_cancel_after = state.qa_async_cancel_after_ms;
+    const int saved_shot_after = state.qa_shot_after_ms;
+    const bool saved_iv_open = state.release_index_verify_open;
+    const bool saved_verify_open = state.release_verify_open;
+    state.qa_async_cancel_after_ms = 0;
+    state.qa_shot_after_ms = 0;
+
+    auto clear_iv = [&]() {
+        state.release_index_verify_index.clear();
+        state.release_index_verify_sig.clear();
+        state.release_index_verify_pub.clear();
+        state.release_index_verify_index_prefill.clear();
+        state.release_index_verify_sig_prefill.clear();
+        state.release_index_verify_pub_prefill.clear();
+        state.release_index_prefill_source.clear();
+        state.release_index_verify_open = false;
+        state.release_index_verify_ran = false;
+        state.release_index_verify_ok = false;
+        state.release_index_verify_cancelled = false;
+        state.release_index_verify_result = json();
+        state.release_index_verify_error.clear();
+        state.release_index_verify_log.clear();
+        state.release_index_verify_exit_code = -1;
+    };
+
+    // ------------------------------------------------------------------ 1) cancellable bridge + process tree
+    {
+        fs::create_directories(fake_root / "rmtool", ec);
+        fs::create_directories(fake_pids, ec);
+        const std::string script =
+            "import os, subprocess, sys, time\n"
+            "mode = sys.argv[1] if len(sys.argv) > 1 else 'quick'\n"
+            "prefix = sys.argv[2] if len(sys.argv) > 2 else 'pid'\n"
+            "if mode == 'quick':\n"
+            "    print('{\"ok\": true, \"mode\": \"fake\"}')\n"
+            "    raise SystemExit(0)\n"
+            "print('fake rmtool tree started', flush=True)\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            "open(prefix + '.parent', 'w', encoding='utf-8').write(str(os.getpid()))\n"
+            "open(prefix + '.child', 'w', encoding='utf-8').write(str(child.pid))\n"
+            "time.sleep(60)\n";
+        AS_CHECK(write_text_file(fake_root / "rmtool" / "__main__.py", script), "cannot write fake rmtool package");
+        rmwb::BridgeOptions fake;
+        fake.rmtool_root = fake_root.u8string();
+        fake.python = state.bridge.python;
+        // `python -m` puts the working directory before PYTHONPATH on sys.path,
+        // and the worktree itself contains the real `rmtool/` package: run the
+        // fake bridge from the fake root so `-m rmtool` resolves to the fake.
+        const fs::path saved_cwd = fs::current_path();
+        fs::current_path(fake_root, ec);
+        AS_CHECK(!ec, "cannot switch cwd to the fake rmtool root");
+        {
+            std::atomic<bool> cancel{false};
+            json out;
+            int code = -1;
+            bool cancelled = true;
+            std::string error;
+            AS_CHECK(rmwb::run_rmtool_json_cancellable(fake, {"quick"}, cancel, out, code, cancelled, error),
+                     "cancellable bridge non-cancelled JSON run failed");
+            AS_CHECK(!cancelled && code == 0 && out.is_object() && json_bool(out, "ok", false) && json_string(out, "mode") == "fake" && error.empty(),
+                     "cancellable bridge non-cancelled JSON outcome mismatch");
+        }
+        {
+            const std::string prefix = (fake_pids / "tree").u8string();
+            std::atomic<bool> cancel{false};
+            std::string output;
+            int code = -1;
+            bool cancelled = false;
+            bool returned = false;
+            std::string error;
+            std::string run_error;
+            std::thread runner([&]() {
+                returned = rmwb::run_rmtool_cancellable(fake, {"tree", prefix}, cancel, output, code, cancelled, run_error);
+            });
+            long long parent_pid = -1;
+            long long child_pid = -1;
+            const double wait_start = async_now_seconds();
+            while ((async_now_seconds() - wait_start) < 15.0) {
+                std::error_code pec;
+                if (fs::is_regular_file(fs::u8path(prefix + ".parent"), pec) && fs::is_regular_file(fs::u8path(prefix + ".child"), pec)) {
+                    const std::string ptext = trim_copy(read_text_file(prefix + ".parent"));
+                    const std::string ctext = trim_copy(read_text_file(prefix + ".child"));
+                    if (!ptext.empty() && !ctext.empty()) {
+                        parent_pid = std::atoll(ptext.c_str());
+                        child_pid = std::atoll(ctext.c_str());
+                        break;
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            AS_CHECK(parent_pid > 0 && child_pid > 0, "fake tree job did not report its parent/child pids");
+            AS_CHECK(!returned, "fake tree job returned before cancellation");
+            const double cancel_at = async_now_seconds();
+            cancel.store(true, std::memory_order_relaxed);
+            runner.join();
+            const double cancel_ms = (async_now_seconds() - cancel_at) * 1000.0;
+            AS_CHECK(returned && cancelled, "fake tree job was not reported as cancelled");
+            AS_CHECK(error.empty() && run_error.empty(), "cancelled fake tree job reported an error");
+            AS_CHECK(output.find("fake rmtool tree started") != std::string::npos, "cancelled fake tree job lost captured output");
+            AS_CHECK(cancel_ms < 10000.0, "cancelling the fake tree job took too long");
+            AS_CHECK(async_wait_process_dead(parent_pid) && async_wait_process_dead(child_pid),
+                     "cancel did not terminate the fake process tree (parent or child still alive)");
+            (void)code;
+        }
+        fs::current_path(saved_cwd, ec);
+    }
+
+    // ------------------------------------------------------------------ 2) large fixture: async archive + verify + cancels
+    {
+        const fs::path hello = fs::u8path(state.mods[state.selected]);
+        fs::create_directories(large_ws, ec);
+        fs::copy(hello, large_mod, fs::copy_options::recursive, ec);
+        AS_CHECK(!ec && fs::is_directory(large_mod, ec), "cannot copy hello-f1 for the large fixture");
+        fs::create_directories(large_mod / "assets", ec);
+        for (int i = 0; i < 6; ++i) {
+            const fs::path file = large_mod / "assets" / ("payload_" + std::to_string(i) + ".bin");
+            const std::string chunk = async_pseudo_random(0x9e3779b97f4a7c15ULL * static_cast<uint64_t>(i + 1), 1u << 20);
+            std::ofstream handle(file, std::ios::binary);
+            for (int k = 0; k < 6; ++k) handle.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+            handle.close();
+            AS_CHECK(handle.good() || !handle.fail() || fs::file_size(file, ec) == 6u * 1024u * 1024u, "cannot write the large fixture asset");
+        }
+        AS_CHECK(fs::file_size(large_mod / "assets" / "payload_0.bin", ec) == 6u * 1024u * 1024u, "large fixture asset size mismatch");
+        state.mods.push_back(large_mod.u8string());
+        state.selected = static_cast<int>(state.mods.size()) - 1;
+        state.release_archive = true;
+        state.release_pack_only = false;
+        state.release_archive_name = "big.zip";
+        state.release_archive_out = large_out.u8string();
+        state.release_archive_force = false;
+        state.release_archive_with_index = false;
+        state.release_archive_key.clear();
+        state.release_archive_pub.clear();
+        state.release_siblings.clear();
+        state.release_verify_open = false;
+
+        // 2a) async large archive (writes ~36 MiB .rmod + ~36 MiB bundle).
+        AS_CHECK(start_release_archive(state), "async large archive did not start");
+        AS_CHECK(async_action_running(state) && state.async.action == AsyncAction::ReleaseArchive, "large archive job not running after start");
+        AS_CHECK(!state.release_archive_ran && state.release_archive_log.empty() && !state.release_archive_cancelled,
+                 "async archive start must clear the previous inline result");
+        int archive_ms = 0;
+        AS_CHECK(self_test_wait_async(state, 180000, &archive_ms), "async large archive timed out");
+        AS_CHECK(!async_action_running(state) && state.async.action == AsyncAction::None, "async worker slot not cleared after the large archive");
+        AS_CHECK(state.release_archive_ran && state.release_archive_ok && !state.release_archive_cancelled && state.release_archive_exit_code == 0 &&
+                     state.status == "release archive OK",
+                 "async large archive state mismatch");
+        const BundleSummary large_bundle = parse_bundle_summary(state.release_result);
+        AS_CHECK(large_bundle.valid && large_bundle.name == "big.zip" && large_bundle.entries.size() == 4 && large_bundle.sha256.size() == 64 &&
+                     large_bundle.size > 30LL * 1024 * 1024 &&
+                     fs::is_regular_file(large_out / "big.zip", ec) && fs::file_size(large_out / "big.zip", ec) == static_cast<uintmax_t>(large_bundle.size),
+                 "async large archive bundle mismatch");
+        AS_CHECK(state.release_archive_log == release_archive_ok_log_line(large_bundle), "async large archive inline line mismatch");
+        AS_CHECK(state.log.find("[release] hello-f1: READY (pack+archive, rc=0)") != std::string::npos &&
+                     state.log.find("[release] command: release ") != std::string::npos && state.log.find(" --archive --archive-name big.zip") != std::string::npos,
+                 "async large archive log mismatch");
+        AS_CHECK(archive_ms >= 0 && archive_ms < 180000, "async large archive elapsed time out of range");
+
+        // 2b) async verify-archive on the large bundle (read-only, timed).
+        auto dir_snapshot = [](const fs::path& dir) {
+            std::vector<std::string> entries;
+            std::error_code sec;
+            for (const auto& entry : fs::directory_iterator(dir, sec)) {
+                std::error_code fec;
+                const auto size = fs::is_regular_file(entry.path(), fec) ? fs::file_size(entry.path(), fec) : 0;
+                entries.push_back(entry.path().filename().u8string() + ":" + std::to_string(size));
+            }
+            std::sort(entries.begin(), entries.end());
+            return entries;
+        };
+        const std::vector<std::string> large_out_before = dir_snapshot(large_out);
+        const std::string large_zip = (large_out / "big.zip").u8string();
+        state.release_verify_path = large_zip;
+        state.release_verify_open = false;
+        AS_CHECK(start_release_verify(state), "async large verify-archive did not start");
+        AS_CHECK(async_action_running(state) && state.async.action == AsyncAction::VerifyArchive && !state.release_verify_ran,
+                 "large verify job state mismatch after start");
+        int verify_ms = 0;
+        AS_CHECK(self_test_wait_async(state, 120000, &verify_ms), "async large verify-archive timed out");
+        AS_CHECK(state.release_verify_ran && state.release_verify_ok && !state.release_verify_cancelled && state.release_verify_exit_code == 0 &&
+                     state.status == "verify-archive OK",
+                 "async large verify-archive state mismatch");
+        {
+            const VerifyArchiveSummary vs = parse_verify_archive_report(state.release_verify_result, state.release_verify_exit_code);
+            AS_CHECK(vs.valid && vs.ok && vs.bundle.sha256 == large_bundle.sha256 && vs.bundle.size == large_bundle.size &&
+                         vs.bundle.entries.size() == 4,
+                     "async large verify-archive result mismatch");
+            AS_CHECK(state.release_verify_log == verify_archive_log_line(large_zip, vs, ""), "async large verify-archive inline line mismatch");
+            AS_CHECK(state.log.find("[verify-archive] verify-archive OK: " + large_zip) != std::string::npos, "async large verify-archive log mismatch");
+        }
+        AS_CHECK(dir_snapshot(large_out) == large_out_before, "async verify-archive must be read-only");
+        AS_CHECK(verify_ms >= 0 && verify_ms < 120000, "async large verify-archive elapsed time out of range");
+        std::fprintf(stderr, "self-test: release_async: large fixture 36 MiB (6 x 6 MiB): async archive %.2fs, async verify-archive %.2fs\n",
+                     archive_ms / 1000.0, verify_ms / 1000.0);
+
+        // 2c) cancel a running verify-archive: cancelled state, no result, no writes.
+        state.release_verify_open = false;
+        AS_CHECK(start_release_verify(state), "async verify for cancel did not start");
+        AS_CHECK(async_action_running(state) && !state.release_verify_ran, "verify cancel job state mismatch after start");
+        state.async.cancel_requested.store(true, std::memory_order_relaxed);
+        int verify_cancel_ms = 0;
+        AS_CHECK(self_test_wait_async(state, 30000, &verify_cancel_ms), "cancelled verify-archive timed out");
+        AS_CHECK(state.release_verify_ran && !state.release_verify_ok && state.release_verify_cancelled && state.release_verify_error == "cancelled" &&
+                     state.release_verify_exit_code == -1 && !state.release_verify_result.is_object() &&
+                     state.release_verify_log == "verify-archive cancelled: child process terminated; no result recorded" &&
+                     state.status == "verify-archive cancelled" && state.log.find("[verify-archive] verify-archive cancelled: child process terminated") != std::string::npos,
+                 "cancelled verify-archive state mismatch");
+        AS_CHECK(dir_snapshot(large_out) == large_out_before, "cancelled verify-archive must not write anything");
+        AS_CHECK(verify_cancel_ms < 15000, "cancelling verify-archive took too long");
+
+        // 2d) cancel a running large archive mid-run: the child tree is killed,
+        // no partial result is recorded and the previous stored report stays.
+        state.release_archive_out = large_cancel_out.u8string();
+        state.release_archive_name = "cancel.zip";
+        state.release_archive_ran = false;
+        state.release_archive_ok = false;
+        state.release_archive_log.clear();
+        const std::string log_before_cancel = state.log;
+        const json report_before_cancel = state.release_result;
+        AS_CHECK(start_release_archive(state), "async archive for cancel did not start");
+        const double cancel_started = async_now_seconds();
+        while ((async_now_seconds() - cancel_started) * 1000.0 < 150.0) {
+            poll_async_job(state);
+            if (!async_action_running(state)) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        AS_CHECK(async_action_running(state), "large archive finished before the cancellation test could cancel it");
+        AS_CHECK(!state.release_archive_ran, "a running archive must not expose a partial inline result");
+        state.async.cancel_requested.store(true, std::memory_order_relaxed);
+        int archive_cancel_ms = 0;
+        AS_CHECK(self_test_wait_async(state, 30000, &archive_cancel_ms), "cancelled large archive timed out");
+        AS_CHECK(state.release_archive_ran && !state.release_archive_ok && state.release_archive_cancelled && state.release_archive_error == "cancelled" &&
+                     state.release_archive_exit_code == -1 &&
+                     state.release_archive_log == "release archive cancelled: child process terminated; no result recorded" &&
+                     state.status == "release archive cancelled" &&
+                     state.log.find("[release] hello-f1: CANCELLED (pack+archive)") != std::string::npos &&
+                     state.log.find("[release] command: release ") != std::string::npos,
+                 "cancelled archive state mismatch");
+        AS_CHECK(state.release_result == report_before_cancel, "cancelled archive must not replace or partially update the stored report");
+        AS_CHECK(state.log.find(log_before_cancel) == 0, "cancelled archive must only append to the log");
+        AS_CHECK(make_release_stage_scope(large_cancel_out.u8string(), current_cwd()).existing.empty(),
+                 "cancelled archive left a .<out>.rmtool-release-* staging dir / partial .tmp behind");
+        AS_CHECK(archive_cancel_ms < 15000, "cancelling the large archive took too long");
+
+        // Restore the examples selection for the small-fixture checks.
+        state.selected = saved_selected;
+        state.mods.pop_back();
+        fs::remove_all(large_cancel_out, ec);
+    }
+
+    // ------------------------------------------------------------------ 3) keys probe (cryptography)
+    bool signed_available = false;
+    {
+        std::string output;
+        int code = -1;
+        std::string error;
+        // `run_rmtool` does not add the bridge's --relink prefix (only the JSON
+        // helpers do), so pass it explicitly for this raw probe.
+        std::vector<std::string> probe_args;
+        if (!state.bridge.relink.empty()) {
+            probe_args.push_back("--relink");
+            probe_args.push_back(state.bridge.relink);
+        }
+        if (!state.bridge.ports.empty()) {
+            probe_args.push_back("--ports");
+            probe_args.push_back(state.bridge.ports);
+        }
+        probe_args.insert(probe_args.end(), {"pack", "keygen", "--out", keys_dir.u8string()});
+        if (rmwb::run_rmtool(state.bridge, probe_args, output, code, error) && code == 0 &&
+            fs::is_regular_file(keys_dir / "ed25519.key", ec) && fs::is_regular_file(keys_dir / "ed25519.pub", ec)) {
+            signed_available = true;
+        } else {
+            std::string detail = trim_copy(output + " " + error);
+            if (detail.size() > 200) detail = detail.substr(0, 200);
+            std::fprintf(stderr, "self-test: release_async: keygen probe failed (code=%d): %s; skipping signed archive/index-verify-OK checks "
+                                 "(unsigned --with-index, verify, prefill, async cancel/pack/large checks still run)\n",
+                         code, detail.c_str());
+        }
+    }
+    const std::string key_path = (keys_dir / "ed25519.key").u8string();
+    const std::string pub_path = (keys_dir / "ed25519.pub").u8string();
+
+    // ------------------------------------------------------------------ 4) unsigned `--with-index` prefill + explicit fill
+    {
+        clear_iv();
+        state.release_index_verify_index = "/manual/index.json";
+        state.release_archive = true;
+        state.release_pack_only = false;
+        state.release_archive_name = "unsigned.zip";
+        state.release_archive_out = prefill_out.u8string();
+        state.release_archive_force = false;
+        state.release_archive_with_index = true;
+        state.release_archive_key.clear();
+        state.release_archive_pub.clear();
+        state.release_siblings.clear();
+        state.pack_key.clear();
+        state.pack_pub.clear();
+        const std::string log_before_unsigned = state.log;
+        AS_CHECK(start_release_archive(state), "async unsigned --with-index archive did not start");
+        AS_CHECK(async_action_running(state) && !state.release_archive_ran, "async unsigned archive running state mismatch");
+        AS_CHECK(self_test_wait_async(state, 60000, nullptr), "async unsigned --with-index archive timed out");
+        const ReleaseIndexSummary idx = parse_release_index_summary(state.release_result);
+        AS_CHECK(state.release_archive_ran && state.release_archive_ok && idx.requested && idx.present && !idx.is_signed && idx.count == 1 && idx.returncode == 0,
+                 "async unsigned --with-index archive state mismatch");
+        AS_CHECK(fs::is_regular_file(prefill_out / "index.json", ec) && !fs::exists(prefill_out / "index.json.sig", ec), "unsigned index outputs missing");
+        AS_CHECK(state.release_index_verify_index == "/manual/index.json", "auto-prefill must not clobber a user-typed index path");
+        AS_CHECK(state.release_index_verify_sig.empty() && state.release_index_verify_pub.empty(), "unsigned index must not prefill sig/pub");
+        AS_CHECK(state.release_index_verify_index_prefill.empty() && state.release_index_prefill_source == "archive",
+                 "unsigned archive prefill tracker/source mismatch");
+        AS_CHECK(!state.release_index_verify_open, "auto-prefill that changed nothing must not force-open the panel");
+        AS_CHECK(state.log.compare(0, log_before_unsigned.size(), log_before_unsigned) == 0 &&
+                     state.log.substr(log_before_unsigned.size()).find("[index-verify] prefilled from archive result") == std::string::npos,
+                 "auto-prefill must not log when nothing changed");
+        // Explicit button: overrides the user-typed index with the archive output.
+        AS_CHECK(apply_index_verify_fill_from_result(state), "explicit fill from the unsigned archive failed");
+        AS_CHECK(state.release_index_verify_index == (prefill_out / "index.json").u8string() && state.release_index_verify_sig.empty() &&
+                     state.release_index_verify_pub.empty() && state.release_index_verify_index_prefill == (prefill_out / "index.json").u8string(),
+                 "explicit fill from the unsigned archive mismatch");
+        AS_CHECK(state.release_index_verify_open && state.status == "index verify prefilled from archive result" &&
+                     state.log.find("[index-verify] prefilled from archive result (explicit): index=" + (prefill_out / "index.json").u8string()) !=
+                         std::string::npos,
+                 "explicit fill state/log mismatch");
+        // No archive/verify result -> explicit fill is refused with a clear log.
+        const std::string log_before_unavailable = state.log;
+        state.release_index_prefill_source.clear();
+        AS_CHECK(!apply_index_verify_fill_from_result(state), "explicit fill without a stored result must fail");
+        AS_CHECK(state.status == "index verify prefill unavailable" &&
+                     state.log.find("prefilled from archive result failed: no successful archive --with-index or verify-archive result") != std::string::npos &&
+                     state.log != log_before_unavailable,
+                 "explicit fill unavailable state/log mismatch");
+        AS_CHECK(!index_verify_prefill_for_state(state).available, "cleared prefill source must be unavailable");
+    }
+
+    // ------------------------------------------------------------------ 5) signed archive prefill, manual/pinned preservation, explicit fill
+    if (signed_available) {
+        clear_iv();
+        state.release_archive_key = key_path;
+        state.release_archive_pub = pub_path;
+        state.release_archive_name = "signed.zip";
+        state.release_archive_out = prefill_out2.u8string();
+        state.release_archive_force = false;
+        state.release_archive_with_index = true;
+        state.pack_key.clear();
+        state.pack_pub.clear();
+        AS_CHECK(start_release_archive(state), "async signed --with-index archive did not start");
+        AS_CHECK(async_action_running(state) && !state.release_archive_ran, "async signed archive running state mismatch");
+        AS_CHECK(self_test_wait_async(state, 60000, nullptr), "async signed --with-index archive timed out");
+        const ReleaseIndexSummary idx = parse_release_index_summary(state.release_result);
+        AS_CHECK(state.release_archive_ran && state.release_archive_ok && idx.requested && idx.present && idx.is_signed && idx.verified && idx.count == 1,
+                 "async signed --with-index archive state mismatch");
+        const std::string out2_index = (prefill_out2 / "index.json").u8string();
+        const std::string out2_sig = (prefill_out2 / "index.json.sig").u8string();
+        AS_CHECK(state.release_index_verify_index == out2_index && state.release_index_verify_sig == out2_sig &&
+                     state.release_index_verify_pub == pub_path,
+                 "signed archive auto-prefill (index/sig/pub) mismatch");
+        AS_CHECK(state.release_index_verify_index_prefill == out2_index && state.release_index_verify_sig_prefill == out2_sig &&
+                     state.release_index_verify_pub_prefill == pub_path && state.release_index_verify_open && state.release_index_prefill_source == "archive",
+                 "signed archive auto-prefill trackers/open/source mismatch");
+        AS_CHECK(state.log.find("[index-verify] prefilled from archive result: index=" + out2_index + " sig=" + out2_sig + " pub=" + pub_path) !=
+                     std::string::npos,
+                 "signed archive auto-prefill log mismatch");
+
+        // User-typed index + pinned pub are kept on the next auto-prefill; the
+        // auto signature still follows the new result.
+        state.release_index_verify_index = "/manual/keep.json";
+        state.release_index_verify_pub = "/manual/pinned.pub";
+        state.release_archive_force = true;
+        state.release_archive_name = "signed2.zip";
+        AS_CHECK(start_release_archive(state), "signed re-archive for manual-keep test did not start");
+        AS_CHECK(self_test_wait_async(state, 60000, nullptr), "signed re-archive for manual-keep test timed out");
+        AS_CHECK(state.release_archive_ran && state.release_archive_ok, "signed re-archive for manual-keep test failed");
+        AS_CHECK(state.release_index_verify_index == "/manual/keep.json" && state.release_index_verify_pub == "/manual/pinned.pub" &&
+                     state.release_index_verify_sig == out2_sig,
+                 "auto-prefill must keep user-typed index/pinned pub and update the auto signature");
+        // Explicit button overrides the typed index/signature and the pinned pub
+        // when the archive result has a public key.
+        AS_CHECK(apply_index_verify_fill_from_result(state), "explicit fill from the signed archive failed");
+        AS_CHECK(state.release_index_verify_index == out2_index && state.release_index_verify_sig == out2_sig && state.release_index_verify_pub == pub_path,
+                 "explicit fill from the signed archive mismatch");
+        AS_CHECK(state.status == "index verify prefilled from archive result" &&
+                     state.log.find("[index-verify] prefilled from archive result (explicit): index=" + out2_index + " sig=" + out2_sig +
+                                    " pub=" + pub_path) != std::string::npos,
+                 "explicit signed fill state/log mismatch");
+
+        // Signed index with --key but no --pub: previously auto-filled sig is
+        // updated; auto pub is cleared; a manually pinned pub is kept.
+        clear_iv();
+        state.release_index_verify_pub = "/manual/pinned.pub";
+        state.release_archive_pub.clear();
+        state.pack_pub.clear();
+        state.release_archive_force = true;
+        state.release_archive_name = "nopub.zip";
+        AS_CHECK(start_release_archive(state), "key-without-pub archive for prefill test did not start");
+        AS_CHECK(self_test_wait_async(state, 60000, nullptr), "key-without-pub archive for prefill test timed out");
+        const ReleaseIndexSummary nopub_idx = parse_release_index_summary(state.release_result);
+        AS_CHECK(state.release_archive_ran && state.release_archive_ok && nopub_idx.present && nopub_idx.is_signed && !nopub_idx.verified,
+                 "key-without-pub archive prefill test state mismatch");
+        AS_CHECK(state.release_index_verify_index == out2_index && state.release_index_verify_sig == out2_sig &&
+                     state.release_index_verify_pub == "/manual/pinned.pub",
+                 "key-without-pub auto-prefill mismatch (auto index/sig + pinned pub kept)");
+        AS_CHECK(state.log.find("[index-verify] prefilled from archive result: index=" + out2_index + " sig=" + out2_sig + " (auto;") != std::string::npos,
+                 "key-without-pub auto-prefill must log only auto-filled fields");
+        // Explicit fill with no candidate pub keeps the pinned pub and says so.
+        AS_CHECK(apply_index_verify_fill_from_result(state), "explicit fill from key-without-pub archive failed");
+        AS_CHECK(state.release_index_verify_index == out2_index && state.release_index_verify_sig == out2_sig &&
+                     state.release_index_verify_pub == "/manual/pinned.pub" &&
+                     state.log.find("(pinned --pub kept: /manual/pinned.pub)") != std::string::npos,
+                 "explicit fill without a candidate pub must keep the pinned --pub");
+        // Stash the signed key-without-pub bundle + its sibling index files for
+        // the verify-archive prefill checks (the unsigned follow-up below
+        // overwrites out2's index.json).
+        fs::create_directories(verify_prefill, ec);
+        fs::copy_file(prefill_out2 / "nopub.zip", verify_prefill / "verify-prefill.zip", fs::copy_options::overwrite_existing, ec);
+        AS_CHECK(!ec, "cannot copy the signed bundle for verify prefill");
+        fs::copy_file(prefill_out2 / "index.json", verify_prefill / "index.json", fs::copy_options::overwrite_existing, ec);
+        AS_CHECK(!ec, "cannot copy index.json for verify prefill");
+        fs::copy_file(prefill_out2 / "index.json.sig", verify_prefill / "index.json.sig", fs::copy_options::overwrite_existing, ec);
+        AS_CHECK(!ec, "cannot copy index.json.sig for verify prefill");
+        // Auto sig from a previous signed result is cleared when the new result
+        // is unsigned (no auto sig to keep), while a manual sig stays.
+        clear_iv();
+        AS_CHECK(apply_index_verify_prefill(state, IndexVerifyPrefill{true, "/seed/index.json", "/seed/index.json.sig", "/seed/pub.pem"}, false),
+                 "seed prefill for unsigned-clear test failed");
+        state.release_archive_key.clear();
+        state.release_archive_pub.clear();
+        state.release_archive_name = "unsigned2.zip";
+        state.release_archive_force = true;
+        fs::remove(prefill_out2 / "index.json.sig", ec);  // avoid a stale signature from the signed runs
+        AS_CHECK(start_release_archive(state), "unsigned follow-up archive did not start");
+        AS_CHECK(self_test_wait_async(state, 60000, nullptr), "unsigned follow-up archive timed out");
+        AS_CHECK(state.release_archive_ran && state.release_archive_ok && parse_release_index_summary(state.release_result).present,
+                 "unsigned follow-up archive state mismatch");
+        AS_CHECK(state.release_index_verify_index == out2_index && state.release_index_verify_sig.empty() &&
+                     state.release_index_verify_pub.empty() && state.release_index_verify_pub_prefill.empty(),
+                 "unsigned auto-prefill must clear auto sig/pub and update the auto index");
+    } else {
+        std::fprintf(stderr, "self-test: release_async: skipping signed archive prefill checks (no cryptography)\n");
+    }
+
+    // ------------------------------------------------------------------ 6) verify-archive prefill + explicit fill + missing files
+    {
+        // Build a clean bundle directory with the index files next to the ZIP:
+        // signed (stashed from step 5) or the unsigned archive from step 4.
+        // The bundle's embedded release.json decides what verify-archive
+        // reports; prefill reads the sibling files.
+        fs::create_directories(verify_prefill, ec);
+        const std::string bundle_name = "verify-prefill.zip";
+        const std::string bundle_path = (verify_prefill / bundle_name).u8string();
+        const std::string dir_index = (verify_prefill / "index.json").u8string();
+        const std::string dir_sig = (verify_prefill / "index.json.sig").u8string();
+        if (!fs::is_regular_file(verify_prefill / bundle_name, ec)) {
+            fs::copy_file(prefill_out / "unsigned.zip", verify_prefill / bundle_name, fs::copy_options::overwrite_existing, ec);
+            AS_CHECK(!ec, "cannot copy the unsigned bundle for verify prefill");
+            fs::copy_file(prefill_out / "index.json", verify_prefill / "index.json", fs::copy_options::overwrite_existing, ec);
+            AS_CHECK(!ec, "cannot copy the unsigned index.json for verify prefill");
+        }
+        AS_CHECK(fs::is_regular_file(verify_prefill / bundle_name, ec) && fs::is_regular_file(verify_prefill / "index.json", ec),
+                 "verify prefill fixtures missing");
+        clear_iv();
+        // Typed signature must be kept on auto-prefill; pub comes from the Pack
+        // tab public key when the archive --pub field is empty.
+        state.release_index_verify_sig = "/manual/my.sig";
+        state.release_archive_key.clear();
+        state.release_archive_pub.clear();
+        state.pack_pub = signed_available ? pub_path : std::string();
+        state.release_verify_path = bundle_path;
+        state.release_verify_open = false;
+        AS_CHECK(start_release_verify(state), "async verify for prefill did not start");
+        AS_CHECK(async_action_running(state) && state.async.action == AsyncAction::VerifyArchive && !state.release_verify_ran,
+                 "async verify for prefill running state mismatch");
+        AS_CHECK(self_test_wait_async(state, 60000, nullptr), "async verify for prefill timed out");
+        AS_CHECK(state.release_verify_ran && state.release_verify_ok && state.status == "verify-archive OK", "async verify for prefill failed");
+        AS_CHECK(state.release_index_verify_index == dir_index && state.release_index_verify_sig == "/manual/my.sig",
+                 "verify-archive auto-prefill must fill the index and keep a user-typed signature");
+        AS_CHECK(state.release_index_verify_index_prefill == dir_index && state.release_index_verify_sig_prefill.empty(),
+                 "verify-archive auto-prefill trackers mismatch");
+        if (signed_available) {
+            AS_CHECK(state.release_index_verify_pub == pub_path && state.release_index_verify_pub_prefill == pub_path &&
+                         state.release_index_prefill_source == "verify" && state.release_index_verify_open,
+                     "verify-archive auto-prefill must fill pub from the Pack pub fallback");
+            AS_CHECK(state.log.find("[index-verify] prefilled from verify-archive result: index=" + dir_index + " pub=" + pub_path) != std::string::npos,
+                     "verify-archive auto-prefill log mismatch");
+        } else {
+            AS_CHECK(state.release_index_verify_pub.empty() && state.release_index_prefill_source == "verify" && state.release_index_verify_open,
+                     "unsigned verify-archive auto-prefill state mismatch");
+        }
+        // Explicit fill replaces the user-typed signature from the bundle dir.
+        AS_CHECK(apply_index_verify_fill_from_result(state), "explicit fill from verify-archive failed");
+        AS_CHECK(state.release_index_verify_index == dir_index && state.release_index_verify_sig == (signed_available ? dir_sig : std::string()) &&
+                     state.log.find("[index-verify] prefilled from verify-archive result (explicit): index=" + dir_index) != std::string::npos,
+                 "explicit fill from verify-archive mismatch");
+        if (signed_available) {
+            AS_CHECK(state.release_index_verify_sig == dir_sig && state.release_index_verify_pub == pub_path,
+                     "explicit verify-archive fill must use the bundle dir signature and Pack pub");
+        }
+    }
+    {
+        // Bundle copied to a directory WITHOUT index.json/index.json.sig: verify
+        // still succeeds (index is embedded), but no prefill is offered; the
+        // previous "verify" source is cleared and typed fields stay untouched.
+        fs::create_directories(verify_noidx, ec);
+        const fs::path src_bundle = verify_prefill / "verify-prefill.zip";
+        const fs::path dst_bundle = verify_noidx / "noidx-next-to-bundle.zip";
+        fs::copy_file(src_bundle, dst_bundle, fs::copy_options::overwrite_existing, ec);
+        AS_CHECK(!ec && fs::is_regular_file(dst_bundle, ec), "cannot copy verify-no-index fixture");
+        state.release_index_verify_index = "/manual/verify.json";
+        state.release_index_verify_sig = "/manual/verify.sig";
+        state.release_index_prefill_source = "verify";
+        state.release_verify_path = dst_bundle.u8string();
+        state.release_verify_open = false;
+        AS_CHECK(start_release_verify(state), "async verify without next-to-bundle index did not start");
+        AS_CHECK(self_test_wait_async(state, 60000, nullptr), "async verify without next-to-bundle index timed out");
+        AS_CHECK(state.release_verify_ok, "verify without next-to-bundle index should still pass (index is embedded)");
+        AS_CHECK(state.release_index_verify_index == "/manual/verify.json" && state.release_index_verify_sig == "/manual/verify.sig",
+                 "verify without next-to-bundle index must not touch the fields");
+        AS_CHECK(state.release_index_prefill_source.empty() && !index_verify_prefill_for_state(state).available,
+                 "verify without next-to-bundle index must clear the verify prefill source");
+    }
+
+    // ------------------------------------------------------------------ 7) async pack-only + duplicate action refusal
+    {
+        clear_iv();
+        state.release_pack_only = true;
+        state.release_archive = false;
+        state.release_archive_name.clear();
+        state.release_archive_out = pack_out.u8string();
+        state.release_archive_force = false;
+        state.release_archive_with_index = false;
+        state.release_archive_key.clear();
+        state.release_archive_pub.clear();
+        state.release_siblings.clear();
+        AS_CHECK(start_release_pack(state), "async pack-only release did not start");
+        AS_CHECK(async_action_running(state) && state.async.action == AsyncAction::ReleasePack && !state.release_pack_ran && state.release_pack_log.empty(),
+                 "async pack-only running state mismatch");
+        // Concurrent starts are refused (and never spawn a second CLI / touch
+        // the running job's state).
+        AS_CHECK(!start_release_archive(state), "duplicate archive start while pack-only runs must be refused");
+        AS_CHECK(state.status == "release archive refused: another action is running" &&
+                     state.log.find("release archive refused: pack-only release is still running") != std::string::npos,
+                 "duplicate archive start refusal state/log mismatch");
+        AS_CHECK(!start_release_verify(state) && state.status == "verify-archive refused: another action is running" &&
+                     state.log.find("verify-archive refused: pack-only release is still running") != std::string::npos,
+                 "duplicate verify start refusal state/log mismatch");
+        AS_CHECK(!start_index_verify(state) && state.log.find("index-verify refused: pack-only release is still running") != std::string::npos,
+                 "duplicate index-verify start refusal state/log mismatch");
+        AS_CHECK(!run_release_archive(state) && state.log.find("release archive refused: pack-only release is still running") != std::string::npos,
+                 "sync archive wrapper while async runs must be refused");
+        AS_CHECK(state.async.action == AsyncAction::ReleasePack && !state.release_archive_ran, "refused starts must not disturb the running job");
+        AS_CHECK(self_test_wait_async(state, 60000, nullptr), "async pack-only release timed out");
+        AS_CHECK(state.release_pack_ran && state.release_pack_ok && !state.release_pack_cancelled && state.release_pack_exit_code == 0 &&
+                     state.status == "release pack OK" && !state.release_archive_ran,
+                 "async pack-only state mismatch");
+        const ReleasePackSummary pack = parse_release_pack_summary(state.release_result);
+        AS_CHECK(pack.valid && pack.path == (pack_out / "hello-f1-1.0.0.rmod").u8string() && state.release_pack_log == release_pack_ok_log_line(pack),
+                 "async pack-only result/inline line mismatch");
+        AS_CHECK(fs::is_regular_file(pack_out / "hello-f1-1.0.0.rmod", ec) && !fs::exists(pack_out / "index.json", ec) &&
+                     state.log.find("[release] hello-f1: READY (pack-only, rc=0)") != std::string::npos,
+                 "async pack-only outputs/log mismatch");
+    }
+
+    // ------------------------------------------------------------------ 8) async index-verify: cancel, fatal, OK
+    {
+        clear_iv();
+        state.release_index_verify_index = (prefill_out / "index.json").u8string();
+        state.release_index_verify_pub = signed_available ? pub_path : std::string("/dummy/ed25519.pub");
+        AS_CHECK(start_index_verify(state), "async index-verify for cancel did not start");
+        AS_CHECK(async_action_running(state) && state.async.action == AsyncAction::IndexVerify && !state.release_index_verify_ran,
+                 "async index-verify running state mismatch");
+        state.async.cancel_requested.store(true, std::memory_order_relaxed);
+        int iv_cancel_ms = 0;
+        AS_CHECK(self_test_wait_async(state, 30000, &iv_cancel_ms), "cancelled index-verify timed out");
+        AS_CHECK(state.release_index_verify_ran && !state.release_index_verify_ok && state.release_index_verify_cancelled &&
+                     state.release_index_verify_error == "cancelled" && state.release_index_verify_exit_code == -1 &&
+                     !state.release_index_verify_result.is_object() &&
+                     state.release_index_verify_log == "index-verify cancelled: child process terminated; no result recorded" &&
+                     state.status == "index-verify cancelled" && state.log.find("[index-verify] index-verify cancelled: child process terminated") != std::string::npos,
+                 "cancelled index-verify state mismatch");
+        AS_CHECK(iv_cancel_ms < 15000, "cancelling index-verify took too long");
+
+        // Fatal path (missing index, exit 2, no JSON) needs no cryptography.
+        state.release_index_verify_index = (selftest_dir / "release-async-missing-index.json").u8string();
+        state.release_index_verify_sig.clear();
+        state.release_index_verify_pub = signed_available ? pub_path : std::string("/dummy/ed25519.pub");
+        AS_CHECK(start_index_verify(state), "async index-verify fatal fixture did not start");
+        AS_CHECK(self_test_wait_async(state, 60000, nullptr), "async index-verify fatal fixture timed out");
+        AS_CHECK(state.release_index_verify_ran && !state.release_index_verify_ok && !state.release_index_verify_cancelled &&
+                     state.release_index_verify_exit_code == 2 && !state.release_index_verify_result.is_object() &&
+                     state.release_index_verify_error.find("index not found") != std::string::npos &&
+                     state.release_index_verify_log.find("index-verify failed (rc=2):") == 0 && state.status == "index-verify failed" &&
+                     state.log.find("[index-verify] index-verify failed (rc=2):") != std::string::npos,
+                 "async index-verify fatal missing-index state mismatch");
+
+        if (signed_available) {
+            // The signed index + index.json.sig + bundle stashed in verify_prefill
+            // (out2's index.json was overwritten by the unsigned follow-up).
+            const fs::path iv_dir = verify_prefill;
+            const std::vector<std::string> before = [&]() {
+                std::vector<std::string> entries;
+                std::error_code sec;
+                for (const auto& entry : fs::directory_iterator(iv_dir, sec)) {
+                    std::error_code fec;
+                    entries.push_back(entry.path().filename().u8string() + ":" +
+                                      std::to_string(fs::is_regular_file(entry.path(), fec) ? fs::file_size(entry.path(), fec) : 0));
+                }
+                std::sort(entries.begin(), entries.end());
+                return entries;
+            }();
+            state.release_index_verify_index = (iv_dir / "index.json").u8string();
+            state.release_index_verify_sig = (iv_dir / "index.json.sig").u8string();
+            state.release_index_verify_pub = pub_path;
+            const std::string log_before_iv_ok = state.log;
+            AS_CHECK(start_index_verify(state), "async index-verify OK did not start");
+            AS_CHECK(async_action_running(state) && state.async.action == AsyncAction::IndexVerify && !state.release_index_verify_ran,
+                     "async index-verify OK running state mismatch");
+            AS_CHECK(self_test_wait_async(state, 60000, nullptr), "async index-verify OK timed out");
+            AS_CHECK(state.release_index_verify_ran && state.release_index_verify_ok && !state.release_index_verify_cancelled &&
+                         state.release_index_verify_exit_code == 0 && state.status == "index-verify OK",
+                     "async index-verify OK state mismatch");
+            const IndexVerifySummary iv = parse_index_verify_report(state.release_index_verify_result, state.release_index_verify_exit_code);
+            AS_CHECK(iv.valid && iv.ok && iv.signature_verified && iv.index_count == 1 && state.release_index_verify_log == index_verify_log_line(
+                                                                                                              (iv_dir / "index.json").u8string(), iv),
+                     "async index-verify OK result/inline line mismatch");
+            // Only inspect the lines appended by this run: earlier actions in the
+            // self-test log may legitimately mention --relink elsewhere.
+            const std::string iv_new_log =
+                state.log.compare(0, log_before_iv_ok.size(), log_before_iv_ok) == 0 ? state.log.substr(log_before_iv_ok.size()) : state.log;
+            AS_CHECK(iv_new_log.find("[index-verify] command: index-verify ") != std::string::npos && iv_new_log.find(" --sig ") != std::string::npos &&
+                         iv_new_log.find(" --pub ") != std::string::npos && iv_new_log.find("--relink") == std::string::npos &&
+                         iv_new_log.find("--ports") == std::string::npos,
+                     "async index-verify OK command echo mismatch");
+            const std::vector<std::string> after = [&]() {
+                std::vector<std::string> entries;
+                std::error_code sec;
+                for (const auto& entry : fs::directory_iterator(iv_dir, sec)) {
+                    std::error_code fec;
+                    entries.push_back(entry.path().filename().u8string() + ":" +
+                                      std::to_string(fs::is_regular_file(entry.path(), fec) ? fs::file_size(entry.path(), fec) : 0));
+                }
+                std::sort(entries.begin(), entries.end());
+                return entries;
+            }();
+            AS_CHECK(before == after, "async index-verify must be read-only");
+        } else {
+            std::fprintf(stderr, "self-test: release_async: skipping async index-verify OK check (no cryptography)\n");
+        }
+    }
+
+    // ------------------------------------------------------------------ 9) reset_release on a running job
+    {
+        clear_iv();
+        state.release_index_verify_index = (prefill_out / "index.json").u8string();
+        state.release_index_verify_pub = "/manual/pinned.pub";
+        state.release_verify_path = (large_out / "big.zip").u8string();
+        state.release_verify_open = false;
+        state.release_verify_ran = false;
+        const std::string log_before_reset = state.log;
+        AS_CHECK(start_release_verify(state), "async verify for reset test did not start");
+        AS_CHECK(async_action_running(state) && state.async.action == AsyncAction::VerifyArchive, "verify for reset test not running");
+        reset_release(state);
+        AS_CHECK(!async_action_running(state) && state.async.action == AsyncAction::None, "reset_release did not cancel/join the running worker");
+        AS_CHECK(!state.release_verify_ran && !state.release_verify_ok && !state.release_verify_result.is_object() && !state.release_verify_open &&
+                     !state.release_verify_cancelled,
+                 "reset_release applied or kept a cancelled verify outcome");
+        AS_CHECK(state.log == log_before_reset, "reset_release of a running action must not log a result");
+        AS_CHECK(state.release_index_verify_index == (prefill_out / "index.json").u8string() && state.release_index_verify_pub == "/manual/pinned.pub" &&
+                     !state.release_index_verify_ran && !state.release_index_verify_result.is_object() && !state.release_index_verify_open,
+                 "reset_release must clear results while keeping index-verify path inputs");
+        AS_CHECK(!index_verify_prefill_for_state(state).available, "reset_release must clear the prefill origin (explicit fill unavailable)");
+        AS_CHECK(state.release_index_verify_pub_prefill.empty(), "reset_release must not invent an auto-fill tracker");
+        // reset_release on a running archive: worker joined + discarded (no
+        // applied cancel outcome), staging dir cleaned, nothing logged as a
+        // result, and the out dir is not published.
+        state.release_archive = true;
+        state.release_pack_only = false;
+        state.release_archive_name = "reset.zip";
+        state.release_archive_out = large_cancel_out.u8string();
+        state.release_archive_force = false;
+        state.release_archive_with_index = false;
+        state.release_archive_key.clear();
+        state.release_archive_pub.clear();
+        const double archive_reset_start = async_now_seconds();
+        AS_CHECK(start_release_archive(state), "async archive for reset test did not start");
+        // Small-fixture archive: 80 ms is comfortably inside the CLI run (the
+        // reset must cancel a *running* job, not one that already finished).
+        while ((async_now_seconds() - archive_reset_start) * 1000.0 < 80.0 && async_action_running(state)) {
+            poll_async_job(state);
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        AS_CHECK(async_action_running(state) && state.async.action == AsyncAction::ReleaseArchive, "archive for reset test not running");
+        const std::string log_before_archive_reset = state.log;
+        reset_release(state);
+        AS_CHECK(!async_action_running(state) && state.async.action == AsyncAction::None, "reset_release did not cancel/join the running archive");
+        AS_CHECK(!state.release_archive_ran && !state.release_archive_ok && !state.release_archive_cancelled && state.release_archive_log.empty() &&
+                     state.release_archive_error.empty() && !state.release_result.is_object(),
+                 "reset_release applied or kept a cancelled archive outcome");
+        const std::string reset_suffix = state.log.substr(std::min(log_before_archive_reset.size(), state.log.size()));
+        AS_CHECK(reset_suffix.find("CANCELLED (pack+archive)") == std::string::npos && reset_suffix.find("release archive cancelled:") == std::string::npos,
+                 "reset_release of a running archive must not log a cancelled/result outcome");
+        AS_CHECK(make_release_stage_scope(large_cancel_out.u8string(), current_cwd()).existing.empty(),
+                 "reset_release left the cancelled archive staging dir behind");
+        AS_CHECK(!fs::exists(large_cancel_out, ec), "reset_release of a running archive must not publish outputs");
+    }
+
+    // ------------------------------------------------------------------ cleanup + restore
+    for (const fs::path& dir :
+         {large_ws, large_out, large_cancel_out, fake_root, fake_pids, keys_dir, prefill_out, prefill_out2, pack_out, verify_prefill, verify_noidx}) {
+        fs::remove_all(dir, ec);
+    }
+    while (state.mods.size() > saved_mods_size) state.mods.pop_back();
+    state.release_archive = saved_archive_opt;
+    state.release_pack_only = saved_pack_only;
+    state.release_archive_name = saved_archive_name;
+    state.release_archive_out = saved_archive_out;
+    state.release_archive_force = saved_archive_force;
+    state.release_archive_with_index = saved_with_index;
+    state.release_archive_key = saved_key;
+    state.release_archive_pub = saved_pub;
+    state.release_siblings = saved_siblings;
+    state.release_verify_path = saved_verify_path;
+    state.release_index_verify_index = saved_iv_index;
+    state.release_index_verify_sig = saved_iv_sig;
+    state.release_index_verify_pub = saved_iv_pub;
+    state.release_index_verify_index_prefill = saved_iv_index_prefill;
+    state.release_index_verify_sig_prefill = saved_iv_sig_prefill;
+    state.release_index_verify_pub_prefill = saved_iv_pub_prefill;
+    state.release_index_prefill_source = saved_prefill_source;
+    state.pack_key = saved_pack_key;
+    state.pack_pub = saved_pack_pub;
+    state.release_index_verify_open = saved_iv_open;
+    state.release_verify_open = saved_verify_open;
+    state.qa_async_cancel_after_ms = saved_cancel_after;
+    state.qa_shot_after_ms = saved_shot_after;
+    state.bridge.relink = saved_relink;
+    state.selected = saved_selected;
+    if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) state.selected = state.mods.empty() ? -1 : 0;
+    load_manifest(state);
+    state.status = saved_status;
+#undef AS_CHECK
+    return true;
+}
+
 int self_test(AppState& state) {
     if (state.bridge.relink.empty() || !fs::is_directory(fs::u8path(state.bridge.relink))) {
         std::fprintf(stderr, "self-test: --relink must point at a MHGUXX-Relink checkout\n");
@@ -10941,12 +12836,21 @@ int self_test(AppState& state) {
     // tokens/order stay unchanged.
     if (!self_test_agent(state, selftest_dir)) return 1;
 
+    // Release async worker/cancel + index-verify auto-prefill + large-archive
+    // benchmark: pure elapsed/action/prefill helpers + live bridge-level
+    // process-tree kill, 36 MiB fixture async archive/verify/cancel, signed and
+    // unsigned archive/verify prefill (manual/pinned paths kept), async
+    // pack-only/index-verify, duplicate-start refusal and reset/shutdown join.
+    // The new tokens `archive_async=ok prefill=ok large_archive=ok` are
+    // appended after `agent=ok`; older tokens/order stay unchanged.
+    if (!self_test_release_async(state, selftest_dir)) return 1;
+
     fs::remove_all(selftest_dir, ec);
     const std::string ports_suffix = state.bridge.ports.empty()
         ? std::string()
         : (" ports=" + std::to_string(ports_count) + " ports_check=ok ports_render=ok ports_cmd=ok");
     std::printf(
-        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok builder=ok api_matches=%zu explain=ok locale=ok %s %s %s%s %s builder_fields=ok coexist=ok overview=ok editor=ok highlight=ok graph=ok find=ok archive=ok archive_sign=ok release_pack=ok index_verify=ok agent=ok\n",
+        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok builder=ok api_matches=%zu explain=ok locale=ok %s %s %s%s %s builder_fields=ok coexist=ok overview=ok editor=ok highlight=ok graph=ok find=ok archive=ok archive_sign=ok release_pack=ok index_verify=ok agent=ok archive_async=ok prefill=ok large_archive=ok\n",
         state.mods.size(),
         relative_label(state, state.mods[chosen]).c_str(),
         state.catalog["hooks"].size(),
@@ -15811,8 +17715,10 @@ bool release_section_header(const char* id, const char* title, const char* hint 
 // plus an optional trailing checkbox on the current section header row.
 // Returns a bitmask: bit 0..2 = button i pressed, bit 3 = checkbox changed.
 // Controls stay clickable while the section is collapsed (AllowOverlap).
+// `disabled` renders the whole control group disabled (e.g. while a background
+// Release action owns the worker/CLI slot) while still allowing tooltips.
 int release_header_controls(const char* const labels[3], const char* const tips[3], bool* checkbox_value, const char* checkbox_label,
-                            const char* checkbox_tip, int primary_index = 0) {
+                            const char* checkbox_tip, int primary_index = 0, bool disabled = false) {
     const ImGuiStyle& style = ImGui::GetStyle();
     float total = 0.0f;
     int count = 0;
@@ -15830,18 +17736,20 @@ int release_header_controls(const char* const labels[3], const char* const tips[
     if (avail > total) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail - total));
     int pressed = 0;
     const float btn_h = ImGui::GetFrameHeight();
+    if (disabled) ImGui::BeginDisabled();
     for (int i = 0; i < count; ++i) {
         if (i) ImGui::SameLine();
         const bool clicked = (i == primary_index) ? ui::primary_button(labels[i], ImVec2(ui::button_width(labels[i]), btn_h))
                                                    : ui::secondary_button(labels[i], ImVec2(ui::button_width(labels[i]), btn_h));
         if (clicked) pressed |= (1 << i);
-        if (ImGui::IsItemHovered() && tips[i]) ImGui::SetTooltip("%s", tips[i]);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) && tips[i]) ImGui::SetTooltip("%s", tips[i]);
     }
     if (checkbox_label) {
         if (count) ImGui::SameLine();
         if (ImGui::Checkbox(checkbox_label, checkbox_value)) pressed |= (1 << 3);
-        if (ImGui::IsItemHovered() && checkbox_tip) ImGui::SetTooltip("%s", checkbox_tip);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) && checkbox_tip) ImGui::SetTooltip("%s", checkbox_tip);
     }
+    if (disabled) ImGui::EndDisabled();
     return pressed;
 }
 
@@ -15858,7 +17766,8 @@ void draw_release_index_section(AppState& state) {
     const int pressed = release_header_controls(
         labels, tips, &state.release_index_force, tr("Overwrite existing index.json (--force)", "覆盖已有 index.json（--force）"),
         tr("Pass --force to `rmtool index`: overwrite an existing <out dir>/index.json and signature; without a Signing key a stale sibling <out>.sig is removed so an old signature cannot look valid for the new index (ignored for a new index)",
-           "向 `rmtool index` 传 --force：覆盖已存在的 <输出目录>/index.json 与签名；未设置签名私钥时会删除旧的同目录 <out>.sig，避免旧签名被误认为对应新索引（新索引时无影响）"));
+           "向 `rmtool index` 传 --force：覆盖已存在的 <输出目录>/index.json 与签名；未设置签名私钥时会删除旧的同目录 <out>.sig，避免旧签名被误认为对应新索引（新索引时无影响）"),
+        0, async_action_running(state));
     if (pressed & 1) run_release_index(state);
     if (pressed & 2) open_pack_output_folder(state);
     if (!open) return;
@@ -15968,7 +17877,8 @@ void draw_release_install_section(AppState& state) {
     const int pressed = release_header_controls(
         labels, tips, &state.release_install_force, tr("Overwrite installed target (--force)", "覆盖已安装目标（--force）"),
         tr("Pass --force to `rmtool install` so an existing <game>/runtime_mods/<mod id> target is replaced (old files may be overwritten; see the CLI report for details)",
-           "向 `rmtool install` 传 --force 以覆盖已存在的 <游戏根>/runtime_mods/<模组 ID> 目标（旧文件可能被覆盖；详见 CLI 报告）"), 1);
+           "向 `rmtool install` 传 --force 以覆盖已存在的 <游戏根>/runtime_mods/<模组 ID> 目标（旧文件可能被覆盖；详见 CLI 报告）"),
+        1, async_action_running(state));
     if (pressed & 1) run_release_install(state, true);
     if (pressed & 2) run_release_install(state, false);
     if (!open) return;
@@ -16082,7 +17992,7 @@ void draw_release_ci_section(AppState& state) {
            "运行 `rmtool ci init <仓库> --relink-ref <ref> [--force] --json`：写入 <仓库>/.github/workflows/rm-mod.yml。仅点击触发；已有工作流需勾选“强制覆盖（--force）”。"),
         tr("Copy the previewed/written workflow YAML to the clipboard (run Preview workflow first)",
            "把预览/写入的工作流 YAML 复制到剪贴板（请先运行“预览工作流”）")};
-    const int pressed = release_header_controls(labels, tips, nullptr, nullptr, nullptr);
+    const int pressed = release_header_controls(labels, tips, nullptr, nullptr, nullptr, 0, async_action_running(state));
     if (pressed & 1) run_author_ci(state, true);
     if (pressed & 2) run_author_ci(state, false);
     if (pressed & 4) {
@@ -16144,6 +18054,7 @@ void draw_release_ci_section(AppState& state) {
 // collapsible body; a run (or the `--verify-archive FILE` startup flag) opens
 // it.  The CLI never writes anything in this mode.
 void draw_release_verify_section(AppState& state) {
+    const bool async_busy = async_action_running(state);
     const bool force_open = state.release_verify_open;
     state.release_verify_open = false;
     const bool open = release_section_header("release-verify", tr("Verify release archive", "校验发布归档"), "rmtool release --verify-archive",
@@ -16170,19 +18081,39 @@ void draw_release_verify_section(AppState& state) {
     ImGui::PopStyleVar();
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Choose the release bundle ZIP to verify", "选择要校验的发布归档 ZIP 文件"));
     ImGui::SameLine(0.0f, 6.0f);
-    if (ui::primary_button(verify_label, ImVec2(btn_w, row_h))) run_release_verify(state);
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("%s",
-                          tr("Run `rmtool release --verify-archive FILE --json`: read-only ZIP/SHA256SUMS/cross-file verification (works without a Relink checkout or selected mod; writes nothing).",
-                             "运行 `rmtool release --verify-archive FILE --json`：只读校验 ZIP/SHA256SUMS/跨文件一致性（无需 Relink 检出或选择模组；不写任何文件）。"));
+    ImGui::BeginDisabled(async_busy);
+    if (ui::primary_button(verify_label, ImVec2(btn_w, row_h))) start_release_verify(state);
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        if (async_busy) {
+            ImGui::SetTooltip("%s", tr("Another Release action is running; wait for it to finish or click 取消 (Cancel) in the progress strip above.",
+                                        "另一项发布操作正在运行；请等待完成，或点击上方进度条中的“取消”。"));
+        } else {
+            ImGui::SetTooltip("%s",
+                              tr("Run `rmtool release --verify-archive FILE --json`: read-only ZIP/SHA256SUMS/cross-file verification (works without a Relink checkout or selected mod; writes nothing).",
+                                 "运行 `rmtool release --verify-archive FILE --json`：只读校验 ZIP/SHA256SUMS/跨文件一致性（无需 Relink 检出或选择模组；不写任何文件）。"));
+        }
     }
     if (!open) return;
+    if (async_busy && state.async.action == AsyncAction::VerifyArchive) {
+        small_hint(tr("Verify-archive is running on the background worker: see the progress strip, elapsed time and 取消 (Cancel) button above. Read-only: nothing is written; cancelling kills the child process tree and records no result.",
+                      "校验发布归档正在后台线程运行：进度条、已用时间与“取消”按钮见上方运行条。只读、不写任何文件；取消会终止子进程树且不记录结果。"));
+        return;
+    }
     if (!state.release_verify_ran) {
         small_hint(tr("Read-only check of a release bundle: ZIP entries + SHA256SUMS + release.json/index.json cross-checks. No Relink checkout or mod selection needed; nothing is written; Ed25519 archive/index signatures are checked for format only, not authenticated.",
                       "只读校验发布归档：ZIP 结构与条目、SHA256SUMS、release.json/index.json 交叉一致。无需 Relink 检出或选择模组；不写任何文件；归档/索引的 Ed25519 签名仅做格式检查，不做签名认证。"));
         return;
     }
     if (!state.release_verify_result.is_object()) {
+        if (state.release_verify_cancelled) {
+            ImGui::PushStyleColor(ImGuiCol_Text, diag_warn_color(state));
+            ImGui::TextWrapped("%s", state.release_verify_log.c_str());
+            ImGui::PopStyleColor();
+            small_hint(tr("Cancelled: the child process tree was terminated and no verification result was recorded. Nothing was written (read-only check); click Verify archive again when ready.",
+                          "已取消：子进程树已被终止，未记录校验结果。未写入任何文件（只读检查）；需要时请重新点击“校验归档”。"));
+            return;
+        }
         ImGui::PushStyleColor(ImGuiCol_Text, diag_error_color(state));
         ImGui::TextWrapped("%s", state.release_verify_log.c_str());
         ImGui::PopStyleColor();
@@ -16289,6 +18220,24 @@ void draw_release_verify_section(AppState& state) {
         }
     }
     ui::card_end();
+    {
+        const IndexVerifyPrefill prefill_now = index_verify_prefill_from_verify(report, state.release_archive_pub, state.pack_pub, current_cwd());
+        const bool index_auto = !state.release_index_verify_index_prefill.empty() &&
+                                state.release_index_verify_index == state.release_index_verify_index_prefill;
+        if (prefill_now.available && index_auto) {
+            ui::push_font(ui::small_font());
+            ImGui::PushStyleColor(ImGuiCol_Text, diag_ok_color(state));
+            ImGui::TextWrapped("%s", tr("Index verification paths were auto-filled in 校验索引签名 below (index.json + signature next to the bundle); fill --pub if it is empty, then click Verify index signature.",
+                                         "已在下方的“校验索引签名”自动填入索引路径（归档同目录的 index.json + 签名）；如公钥为空请填写 --pub，再点击“验证索引签名”。"));
+            ImGui::PopStyleColor();
+            ui::pop_font(ui::small_font());
+        } else if (prefill_now.available) {
+            ui::push_font(ui::small_font());
+            ImGui::TextDisabled("%s", tr("An index was found next to the bundle; 校验索引签名 can be filled from this result (从归档结果填入索引校验) without overwriting your typed paths.",
+                                         "归档同目录存在索引；可在“校验索引签名”中点击“从归档结果填入索引校验”填入，不会覆盖你手填的路径。"));
+            ui::pop_font(ui::small_font());
+        }
+    }
     small_hint(tr("Read-only: nothing was written. This verifies the manifest/entries/cross-file consistency only; it does not authenticate Ed25519 signatures — both the archive signature and the optional index signature (index.json.sig) are format-checked only (use `pack verify --ed25519-pub` / `install --index-sig --pub` for publisher identity).",
                   "只读校验：未写入任何文件。仅校验清单/条目/跨文件一致性，不认证 Ed25519 签名——归档签名与可选的索引签名（index.json.sig）均仅做格式检查（发布者身份请用 `pack verify --ed25519-pub` / `install --index-sig --pub`）。"));
 }
@@ -16303,18 +18252,23 @@ void draw_release_verify_section(AppState& state) {
 // so the panel stays compact; the body holds the three path inputs/pickers and
 // the result card.  A run (or `--verify-index FILE`) opens the section.
 void draw_release_index_verify_section(AppState& state) {
+    const bool async_busy = async_action_running(state);
     const bool force_open = state.release_index_verify_open;
     state.release_index_verify_open = false;
     const bool open =
         release_section_header("release-index-verify", tr("Verify index signature", "校验索引签名"), "rmtool index-verify", false, force_open);
     const char* verify_label = tr("Verify index signature", "验证索引签名");
-    const char* labels[3] = {verify_label, nullptr, nullptr};
+    const char* fill_label = tr("Fill from archive result", "从归档结果填入索引校验");
+    const char* labels[3] = {verify_label, fill_label, nullptr};
     const char* tips[3] = {
         tr("Run `rmtool index-verify <index> [--sig SIG] --pub PUBLIC.pem --json`: read-only verification of the detached Ed25519 signature over the exact index bytes + index structure. No Relink checkout, no MOD_DIR, nothing written. Empty Signature verifies the default <index>.sig.",
            "运行 `rmtool index-verify <索引> [--sig 签名] --pub 公钥.pem --json`：只读校验索引原始字节上的分离式 Ed25519 签名与索引结构。无需 Relink 检出、不传 MOD_DIR、不写任何文件。签名文件留空时验证默认的 <索引>.sig。"),
-        nullptr, nullptr};
-    const int pressed = release_header_controls(labels, tips, nullptr, nullptr, nullptr);
-    if (pressed & 1) run_index_verify(state);
+        tr("Fill Index / Signature / Public key from the last successful `release --archive --with-index` or `verify-archive` result (index.json + index.json.sig next to the bundle + --pub/Pack public key when available). Explicit click: overrides user-typed Index/Signature; a pinned --pub is kept when the result has no public key. Never runs a command.",
+           "从最近一次成功的 `release --archive --with-index` 或 `verify-archive` 结果填入索引/签名/公钥（归档同目录的 index.json + index.json.sig，以及可用的 --pub/打包页公钥）。显式点击：会覆盖手填的索引/签名；结果没有公钥时保留已填的 --pub。不执行任何命令。"),
+        nullptr};
+    const int pressed = release_header_controls(labels, tips, nullptr, nullptr, nullptr, 0, async_busy);
+    if (pressed & 1) start_index_verify(state);
+    if (pressed & 2) apply_index_verify_fill_from_result(state);
     if (!open) return;
     const float row_h = ImGui::GetFrameHeight();
     const float picker_w = 28.0f;
@@ -16410,12 +18364,40 @@ void draw_release_index_verify_section(AppState& state) {
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", sig_hint.c_str());
         ui::pop_font(ui::small_font());
     }
+    {
+        const bool index_auto = !state.release_index_verify_index_prefill.empty() &&
+                                state.release_index_verify_index == state.release_index_verify_index_prefill;
+        if (index_auto && state.release_index_verify_ran && state.release_index_verify_cancelled) {
+            // Keep the auto-fill note out of the cancelled branch; the cancelled
+            // log + hint below are the important state.
+        } else if (index_auto) {
+            ui::push_font(ui::small_font());
+            ImGui::PushStyleColor(ImGuiCol_Text, diag_ok_color(state));
+            ImGui::TextWrapped("%s", tr("Index / signature automatically filled from the last successful archive --with-index or verify-archive result. User-typed paths are never clobbered; 从归档结果填入索引校验 overrides them explicitly.",
+                                         "索引/签名已从上一次成功的归档（--with-index）或校验发布归档结果自动填入。手填路径不会被覆盖；“从归档结果填入索引校验”可显式覆盖。"));
+            ImGui::PopStyleColor();
+            ui::pop_font(ui::small_font());
+        }
+    }
     if (!state.release_index_verify_ran) {
+        if (async_busy && state.async.action == AsyncAction::IndexVerify) {
+            small_hint(tr("index-verify is running on the background worker: see the progress strip, elapsed time and 取消 (Cancel) button above. Read-only: nothing is written; cancelling kills the child process tree and records no result.",
+                          "索引签名校验正在后台线程运行：进度条、已用时间与“取消”按钮见上方运行条。只读、不写任何文件；取消会终止子进程树且不记录结果。"));
+            return;
+        }
         small_hint(tr("Read-only: nothing is written. No Relink checkout, no MOD_DIR, no mod selection needed. Verifies only the detached Ed25519 signature over the exact index bytes and the index structure — never archive signatures, SHA-256 entries or mod contents.",
                       "只读：不写入任何文件。无需 Relink 检出、不传 MOD_DIR、无需选择模组。仅校验索引原始字节的分离式 Ed25519 签名与索引结构——不验证归档签名、条目 SHA-256 或模组内容。"));
         return;
     }
     if (!state.release_index_verify_result.is_object()) {
+        if (state.release_index_verify_cancelled) {
+            ImGui::PushStyleColor(ImGuiCol_Text, diag_warn_color(state));
+            ImGui::TextWrapped("%s", state.release_index_verify_log.c_str());
+            ImGui::PopStyleColor();
+            small_hint(tr("Cancelled: the child process tree was terminated and no verification result was recorded. Nothing was written (read-only check); click 验证索引签名 again when ready.",
+                          "已取消：子进程树已被终止，未记录校验结果。未写入任何文件（只读检查）；需要时请重新点击“验证索引签名”。"));
+            return;
+        }
         ImGui::PushStyleColor(ImGuiCol_Text, diag_error_color(state));
         ImGui::TextWrapped("%s", state.release_index_verify_log.c_str());
         ImGui::PopStyleColor();
@@ -16494,10 +18476,93 @@ void draw_release_index_verify_section(AppState& state) {
                   "只读校验：未写入任何文件。仅用 pin 的 --pub 认证索引原始字节上的分离式 Ed25519 签名并检查索引结构；不验证归档签名、条目 SHA-256 或模组内容（归档/内容请用 `pack verify --ed25519-pub` / `release --verify-archive` 与安装校验）。"));
 }
 
+// Indeterminate animated progress strip for the running background Release
+// action: pulsing dot + action label + elapsed seconds + 取消 (Cancel) button +
+// a moving highlight bar over a track.  Custom drawn (no ImGui progress
+// widget) so it is indeterminate and animates every frame; the UI keeps
+// rendering/accepting input while the child runs on the worker thread.
+void draw_release_async_strip(AppState& state) {
+    AsyncJob& job = state.async;
+    if (job.action == AsyncAction::None) return;
+    const double elapsed = std::max(0.0, async_now_seconds() - job.started_at);
+    const char* action_en = "release archive";
+    const char* action_zh = "发布归档（--archive）";
+    switch (job.action) {
+        case AsyncAction::ReleaseArchive: action_en = "release archive (--archive)"; action_zh = "打包发布归档（--archive）"; break;
+        case AsyncAction::ReleasePack: action_en = "pack-only release"; action_zh = "仅打包发布（不归档）"; break;
+        case AsyncAction::VerifyArchive: action_en = "verify-archive"; action_zh = "校验发布归档"; break;
+        case AsyncAction::IndexVerify: action_en = "index-verify"; action_zh = "校验索引签名"; break;
+        case AsyncAction::None: break;
+    }
+    const char* cancel_label = tr("Cancel", "取消");
+    const float row_h = ImGui::GetFrameHeight();
+    const float cancel_w = ui::button_width(cancel_label);
+    const float avail_w = std::max(160.0f, ImGui::GetContentRegionAvail().x);
+    ui::card_begin("release-async-strip");
+    {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float lh = ui::font_size(ui::body_font());
+        const float pulse = 0.55f + 0.45f * static_cast<float>(0.5 + 0.5 * std::sin(ImGui::GetTime() * 6.0));
+        dl->AddCircleFilled(ImVec2(p.x + 5.0f, p.y + lh * 0.5f), 4.0f, ImGui::GetColorU32(ui::alpha(ui::g_pal.accent, pulse)));
+        ImGui::Dummy(ImVec2(14.0f, lh));
+        ImGui::SameLine(0.0f, 2.0f);
+        ui::push_font(ui::bold_font());
+        const std::string label = std::string(tr("Running: ", "正在运行：")) + tr(action_en, action_zh);
+        ImGui::TextColored(ui::g_pal.accent, "%s", label.c_str());
+        ui::pop_font(ui::bold_font());
+        ImGui::SameLine(0.0f, 10.0f);
+        ui::push_font(ui::small_font());
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (lh - ui::font_size(ui::small_font())) * 0.5f);
+        ImGui::TextDisabled("%s", elapsed_label(elapsed).c_str());
+        ui::pop_font(ui::small_font());
+        ImGui::SameLine(0.0f, 10.0f);
+        const float cancel_x = ImGui::GetCursorPosX() + std::max(0.0f, ImGui::GetContentRegionAvail().x - cancel_w);
+        ImGui::SetCursorPosX(cancel_x);
+        if (ui::danger_button(cancel_label, ImVec2(cancel_w, row_h))) {
+            state.async.cancel_requested.store(true, std::memory_order_relaxed);
+            state.status = std::string("cancelling ") + async_action_key(state.async.action);
+            append_log(state, std::string("[async] cancel requested: ") + async_action_key(state.async.action) +
+                                  " (terminating the child process tree; no partial result kept)");
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s", tr("Cancel the running action: terminates the child process tree immediately (POSIX process group / Windows Job Object); the worker is joined and no partial result is recorded. Archive outputs already written before the kill are left on disk (re-run with --force); verify-archive and index-verify are read-only.",
+                                        "取消正在运行的操作：立即终止子进程树（POSIX 进程组 / Windows Job Object）；工作线程会被回收，不记录部分结果。终止前已写入的归档产物会留在磁盘上（可加 --force 重跑）；校验归档与索引校验为只读。"));
+        }
+        // Indeterminate bar: rounded track + moving accent segment.
+        const float bar_w = std::max(80.0f, ImGui::GetContentRegionAvail().x);
+        const float bar_h = 6.0f;
+        const ImVec2 bp = ImGui::GetCursorScreenPos();
+        ImGui::Dummy(ImVec2(bar_w, bar_h + 2.0f));
+        dl->AddRectFilled(ImVec2(bp.x, bp.y), ImVec2(bp.x + bar_w, bp.y + bar_h), ImGui::GetColorU32(ui::g_pal.raised), bar_h * 0.5f);
+        dl->AddRect(ImVec2(bp.x, bp.y), ImVec2(bp.x + bar_w, bp.y + bar_h), ImGui::GetColorU32(ui::g_pal.border), bar_h * 0.5f, 0, 1.0f);
+        const float cycle = 1.8f;
+        const float phase = static_cast<float>(std::fmod(ImGui::GetTime(), static_cast<double>(cycle)) / cycle);
+        const float seg_w = std::max(56.0f, bar_w * 0.28f);
+        const float head = -seg_w * 0.35f + phase * (bar_w + seg_w * 0.7f);
+        const float seg_x0 = std::max(0.0f, head);
+        const float seg_x1 = std::min(bar_w, head + seg_w);
+        if (seg_x1 > seg_x0) {
+            dl->AddRectFilled(ImVec2(bp.x + seg_x0, bp.y + 1.0f), ImVec2(bp.x + seg_x1, bp.y + bar_h - 1.0f),
+                              ImGui::GetColorU32(ui::g_pal.accent), (bar_h - 2.0f) * 0.5f);
+        }
+        // Small tail dots so the bar reads as activity even at the ends.
+        const float tail_x = bp.x + std::fmod(ImGui::GetTime() * 34.0, static_cast<double>(bar_w));
+        dl->AddCircleFilled(ImVec2(tail_x, bp.y + bar_h * 0.5f), 2.6f, ImGui::GetColorU32(ui::alpha(ui::g_pal.accent_hover, 0.9f)));
+        ui::push_font(ui::small_font());
+        ImGui::TextDisabled("%s", tr("UI stays responsive while the CLI runs on the worker thread. 取消 terminates the child process tree; no partial result is kept.",
+                                     "CLI 在后台线程运行，界面保持响应。取消会终止子进程树；不保留部分结果。"));
+        ui::pop_font(ui::small_font());
+    }
+    ui::card_end();
+    ImGui::Dummy(ImVec2(0.0f, 1.0f));
+}
+
 void draw_release_tab(AppState& state) {
     const bool has_mod = state.selected >= 0 && state.selected < static_cast<int>(state.mods.size());
     const bool archive_mode = state.release_archive;
     const bool pack_only_mode = !archive_mode && state.release_pack_only;
+    const bool async_busy = async_action_running(state);
     std::string mod;
     ImGuiStyle& style = ImGui::GetStyle();
     if (!has_mod) {
@@ -16514,7 +18579,10 @@ void draw_release_tab(AppState& state) {
         // first review; keep it visible instead of letting the initial
         // read-only review wipe it (the review itself is still stored so the
         // card shows the report-only baseline).
-        if (state.release_mod != mod) {
+        // While a background action is running there is no synchronous auto
+        // review: the review would block the UI and race the pack/archive
+        // report.  It runs after the job finishes if it still applies.
+        if (state.release_mod != mod && !async_busy) {
             const bool keep_archive_failure =
                 state.release_archive_ran && !state.release_archive_ok &&
                 !(state.release_result.is_object() && json_string(state.release_result, "mode") == "pack");
@@ -16553,21 +18621,28 @@ void draw_release_tab(AppState& state) {
         const char* run_label = archive_mode ? tr("Run release archive", "运行发布归档")
                                              : (pack_only_mode ? tr("Run release (no archive)", "运行发布（不归档）")
                                                                : tr("Run release review", "运行发布检查"));
+        ImGui::BeginDisabled(async_busy);
         if (ui::primary_button(run_label, ImVec2(ui::button_width(run_label), row_h))) {
-            if (archive_mode) run_release_archive(state);
-            else if (pack_only_mode) run_release_pack(state);
+            if (archive_mode) start_release_archive(state);
+            else if (pack_only_mode) start_release_pack(state);
             else run_release_review(state);
         }
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("%s",
-                              archive_mode
-                                  ? tr("Run `rmtool release <mod> --archive [--archive-name FILE] [--out DIR] [--with-index] [--key PRIVATE.pem] [--pub PUBLIC.pem] [--force] --json`: packs/verifies the .rmod, writes release.json/RELEASE.md and the deterministic release ZIP + SHA256SUMS under --out (default dist); with --with-index also writes index.json (+ index.json.sig when --key is set). Writes files!",
-                                       "对当前模组运行 `rmtool release <mod> --archive [--archive-name 文件名] [--out 目录] [--with-index] [--key 私钥.pem] [--pub 公钥.pem] [--force] --json`：打包/校验 .rmod，写入 release.json/RELEASE.md 与确定性发布 ZIP + SHA256SUMS（--out 默认 dist）；勾选 --with-index 时另写 index.json（设置 --key 时含 index.json.sig）。会写入文件！")
-                                  : (pack_only_mode
-                                         ? tr("Run `rmtool release <mod> [--out DIR] [--siblings DIR] [--force] --json` (no --archive): validates, writes the .rmod + release.json + RELEASE.md under --out (default dist) and no release ZIP. --with-index/--key/--pub/--archive-name stay archive-only and are not passed. Writes files!",
-                                              "对当前模组运行 `rmtool release <mod> [--out 目录] [--siblings 目录] [--force] --json`（不传 --archive）：校验后写入 .rmod + release.json + RELEASE.md（--out 默认 dist），不生成发布 ZIP。--with-index/--key/--pub/--archive-name 仍仅在归档模式使用，不会传入。会写入文件！")
-                                         : tr("Run `rmtool release <mod> --report-only --json` for this mod (read-only; no archive or files are written)",
-                                              "对当前模组运行 `rmtool release <mod> --report-only --json`（只读；不生成归档或写入文件）")));
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            if (async_busy) {
+                ImGui::SetTooltip("%s", tr("Another Release action is running on the background worker; wait for it to finish or click 取消 (Cancel) in the progress strip. Duplicate/concurrent actions are refused.",
+                                            "另一项发布操作正在后台线程运行；请等待完成，或点击进度条中的“取消”。重复/并发操作会被拒绝。"));
+            } else {
+                ImGui::SetTooltip("%s",
+                                  archive_mode
+                                      ? tr("Run `rmtool release <mod> --archive [--archive-name FILE] [--out DIR] [--with-index] [--key PRIVATE.pem] [--pub PUBLIC.pem] [--force] --json`: packs/verifies the .rmod, writes release.json/RELEASE.md and the deterministic release ZIP + SHA256SUMS under --out (default dist); with --with-index also writes index.json (+ index.json.sig when --key is set). Writes files! Runs on a background worker: indeterminate progress bar + elapsed + 取消; cancelling kills the child process tree and records no partial result.",
+                                         "对当前模组运行 `rmtool release <mod> --archive [--archive-name 文件名] [--out 目录] [--with-index] [--key 私钥.pem] [--pub 公钥.pem] [--force] --json`：打包/校验 .rmod，写入 release.json/RELEASE.md 与确定性发布 ZIP + SHA256SUMS（--out 默认 dist）；勾选 --with-index 时另写 index.json（设置 --key 时含 index.json.sig）。会写入文件！在后台线程运行：动画进度条 + 已用时间 + 取消；取消会终止子进程树，不记录部分结果。")
+                                      : (pack_only_mode
+                                             ? tr("Run `rmtool release <mod> [--out DIR] [--siblings DIR] [--force] --json` (no --archive): validates, writes the .rmod + release.json + RELEASE.md under --out (default dist) and no release ZIP. --with-index/--key/--pub/--archive-name stay archive-only and are not passed. Writes files! Runs on a background worker with progress + 取消.",
+                                                  "对当前模组运行 `rmtool release <mod> [--out 目录] [--siblings 目录] [--force] --json`（不传 --archive）：校验后写入 .rmod + release.json + RELEASE.md（--out 默认 dist），不生成发布 ZIP。--with-index/--key/--pub/--archive-name 仍仅在归档模式使用，不会传入。会写入文件！在后台线程运行，带进度条与取消。")
+                                             : tr("Run `rmtool release <mod> --report-only --json` for this mod (read-only; no archive or files are written)",
+                                                  "对当前模组运行 `rmtool release <mod> --report-only --json`（只读；不生成归档或写入文件）")));
+            }
         }
         ImGui::SameLine(0.0f, 8.0f);
         const bool has_report = state.release_result.is_object();
@@ -16773,25 +18848,33 @@ void draw_release_tab(AppState& state) {
             const std::string pack_key_now = trim_copy(state.pack_key);
             const std::string pack_pub_now = trim_copy(state.pack_pub);
             ImGui::SetCursorScreenPos(ImVec2(row_x, row4_y));
-            ImGui::BeginDisabled(pack_key_now.empty() && pack_pub_now.empty());
+            ImGui::BeginDisabled(async_busy || (pack_key_now.empty() && pack_pub_now.empty()));
             const char* use_pack_label = tr("Use Pack key", "使用打包页密钥（Use Pack key）");
             if (ui::secondary_button(use_pack_label, ImVec2(ui::button_width(use_pack_label), row_h))) apply_release_use_pack_key(state);
             ImGui::EndDisabled();
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
                 ImGui::SetTooltip("%s",
-                                  pack_key_now.empty() && pack_pub_now.empty()
-                                      ? tr("Set the Pack tab private/public key first (Keygen or the Signing/Public key fields); only paths are copied into --key/--pub",
-                                           "请先在“打包”页设置私钥/公钥（生成密钥或填写签名私钥/公钥字段）；这里只把路径复制到 --key/--pub")
-                                      : tr("Copy the Pack tab private/public key paths into --key/--pub (does not run anything; key contents are never read). An empty Pack field clears the matching archive field (Pack key only = sign unverified; Pack pub without key = refused before running).",
-                                           "把“打包”页的私钥/公钥路径复制到 --key/--pub（不会执行任何命令；不读取密钥内容）。打包页字段为空时清空对应归档字段（仅私钥 = 签名但未验签；只有公钥无 --key = 运行前拒绝）。"));
+                                  async_busy
+                                      ? tr("Another Release action is running; wait for it to finish or click 取消 (Cancel) first.",
+                                           "另一项发布操作正在运行；请先等待完成或点击“取消”。")
+                                      : (pack_key_now.empty() && pack_pub_now.empty()
+                                             ? tr("Set the Pack tab private/public key first (Keygen or the Signing/Public key fields); only paths are copied into --key/--pub",
+                                                  "请先在“打包”页设置私钥/公钥（生成密钥或填写签名私钥/公钥字段）；这里只把路径复制到 --key/--pub")
+                                             : tr("Copy the Pack tab private/public key paths into --key/--pub (does not run anything; key contents are never read). An empty Pack field clears the matching archive field (Pack key only = sign unverified; Pack pub without key = refused before running).",
+                                                  "把“打包”页的私钥/公钥路径复制到 --key/--pub（不会执行任何命令；不读取密钥内容）。打包页字段为空时清空对应归档字段（仅私钥 = 签名但未验签；只有公钥无 --key = 运行前拒绝）。")));
             }
             ImGui::SameLine(0.0f, 8.0f);
             const char* keygen_label = tr("Generate key (pack keygen)", "生成密钥（pack keygen）");
+            ImGui::BeginDisabled(async_busy);
             if (ui::secondary_button(keygen_label, ImVec2(ui::button_width(keygen_label), row_h))) run_release_keygen(state);
-            if (ImGui::IsItemHovered()) {
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
                 ImGui::SetTooltip("%s",
-                                  tr("Run `rmtool pack keygen --out <key dir>` to write ed25519.key (private) + ed25519.pub (public) into the key directory, then fill `--key`/`--pub` with those paths. Existing key files are refused unless Overwrite existing keys is ticked; the Relink checkout is refused. Only paths are filled/logged; keys are outside the release archive and must never be committed. Needs Python `cryptography`.",
-                                     "运行 `rmtool pack keygen --out <密钥目录>`，在密钥目录写入 ed25519.key（私钥）与 ed25519.pub（公钥），并把路径填入 `--key`/`--pub`。已有密钥文件时默认拒绝（勾选“覆盖已有密钥”才允许）；拒绝写入 Relink 检出。只填入/记录路径；密钥在发布归档之外，切勿提交到版本库。需要 Python `cryptography`。"));
+                                  async_busy
+                                      ? tr("Another Release action is running; wait for it to finish or click 取消 (Cancel) first.",
+                                           "另一项发布操作正在运行；请先等待完成或点击“取消”。")
+                                      : tr("Run `rmtool pack keygen --out <key dir>` to write ed25519.key (private) + ed25519.pub (public) into the key directory, then fill `--key`/`--pub` with those paths. Existing key files are refused unless Overwrite existing keys is ticked; the Relink checkout is refused. Only paths are filled/logged; keys are outside the release archive and must never be committed. Needs Python `cryptography`.",
+                                           "运行 `rmtool pack keygen --out <密钥目录>`，在密钥目录写入 ed25519.key（私钥）与 ed25519.pub（公钥），并把路径填入 `--key`/`--pub`。已有密钥文件时默认拒绝（勾选“覆盖已有密钥”才允许）；拒绝写入 Relink 检出。只填入/记录路径；密钥在发布归档之外，切勿提交到版本库。需要 Python `cryptography`。"));
             }
             ImGui::SameLine(0.0f, 10.0f);
             small_label(tr("Key dir (keygen)", "密钥目录（keygen）"));
@@ -16834,20 +18917,29 @@ void draw_release_tab(AppState& state) {
         }
         if (state.release_archive_ran) {
             ImGui::SetCursorScreenPos(ImVec2(row_x, next_y));
-            ImGui::PushStyleColor(ImGuiCol_Text, state.release_archive_ok ? diag_ok_color(state) : diag_error_color(state));
+            ImGui::PushStyleColor(ImGuiCol_Text, state.release_archive_ok
+                                                      ? diag_ok_color(state)
+                                                      : (state.release_archive_cancelled ? diag_warn_color(state) : diag_error_color(state)));
             ImGui::TextWrapped("%s", state.release_archive_log.c_str());
             ImGui::PopStyleColor();
             next_y = ImGui::GetCursorScreenPos().y + style.ItemSpacing.y;
         }
         if (state.release_pack_ran) {
             ImGui::SetCursorScreenPos(ImVec2(row_x, next_y));
-            ImGui::PushStyleColor(ImGuiCol_Text, state.release_pack_ok ? diag_ok_color(state) : diag_error_color(state));
+            ImGui::PushStyleColor(ImGuiCol_Text, state.release_pack_ok
+                                                      ? diag_ok_color(state)
+                                                      : (state.release_pack_cancelled ? diag_warn_color(state) : diag_error_color(state)));
             ImGui::TextWrapped("%s", state.release_pack_log.c_str());
             ImGui::PopStyleColor();
             next_y = ImGui::GetCursorScreenPos().y + style.ItemSpacing.y;
         }
         ImGui::SetCursorScreenPos(ImVec2(row_x, next_y));
     }
+    // Running background action: indeterminate animated bar + elapsed seconds
+    // + 取消 button, shown above the review/sections for every async action
+    // (also when no mod is selected, since verify-archive/index-verify work
+    // without a mod).
+    if (async_action_running(state)) draw_release_async_strip(state);
     // Upper region: read-only release review (scrolls).  Lower region:
     // verify/archive + distribution/CI sections (scrolls when command output,
     // result cards or YAML are shown).  The lower region keeps the verify
@@ -16865,12 +18957,23 @@ void draw_release_tab(AppState& state) {
     // 1360x860).
     const bool archive_rows = has_mod && (state.release_archive || state.release_archive_ran);
     const bool pack_rows = has_mod && (state.release_pack_only || state.release_pack_ran);
-    const bool index_verify_visible = state.release_index_verify_ran || state.release_index_verify_open;
+    // Auto-filled index-verify fields mean the panel was opened by a prefill
+    // (the one-shot `release_index_verify_open` is consumed by the section
+    // header on the first frame), so keep allocating room for it.
+    const bool index_prefill_visible = !state.release_index_verify_index.empty() && !state.release_index_verify_index_prefill.empty();
+    const bool index_verify_visible = state.release_index_verify_ran || state.release_index_verify_open ||
+                                      (async_busy && state.async.action == AsyncAction::IndexVerify) || index_prefill_visible;
     float dist_h = 0.0f;
     if (archive_rows) {
         dist_h = std::min(188.0f, std::max(160.0f, avail_y * 0.38f));
     } else if (pack_rows) {
         dist_h = std::min(214.0f, std::max(184.0f, avail_y * 0.42f));
+    } else if (index_verify_visible && state.release_verify_ran && index_prefill_visible) {
+        // A verify-archive result AND the auto-prefilled index-verify panel are
+        // both open: give the lower region the remaining height (the review
+        // keeps a compact 80 px) so both are visible without scrolling at
+        // 1360x860.
+        dist_h = std::min(520.0f, std::max(360.0f, avail_y - 80.0f - 14.0f));
     } else if (index_verify_visible) {
         dist_h = std::min(394.0f, std::max(336.0f, avail_y * 0.72f));
     } else {
@@ -18136,6 +20239,10 @@ void draw_detail_content(AppState& state) {
 // --------------------------------------------------------------------------- root shell
 
 void draw_ui(AppState& state) {
+    // Background Release worker: honour the QA cancel timer and apply a
+    // finished/cancelled outcome on the UI thread before this frame draws the
+    // Release tab (so completion/cancelled state is visible the same frame).
+    poll_async_job(state);
     ImGuiIO& io = ImGui::GetIO();
     if (state.pending_tab >= 0 && state.pending_tab < kTabCount) {
         state.active_tab = state.pending_tab;
@@ -18306,10 +20413,16 @@ void print_usage() {
         "  --verify-index FILE  open Release, fill 校验索引签名 with FILE and run `rmtool index-verify FILE [--sig SIG] --pub PUB --json` on startup (read-only; no Relink checkout or mod needed; combine with --index-verify-sig/--index-verify-pub)\n"
         "  --index-verify-sig FILE  prefill the detached index signature (--sig) for 校验索引签名 (empty = default <index>.sig)\n"
         "  --index-verify-pub FILE  prefill the Ed25519 public key (--pub, required) for 校验索引签名\n"
+        "  --archive-async-demo  open Release, tick 打包发布归档 and start the archive action on the background worker at startup (indeterminate progress bar + elapsed + 取消; writes --out/default dist like --release-archive-demo; combine with --archive-name/--archive-with-index/--archive-key/--archive-pub; for screenshots/QA)\n"
+        "  --pack-async-demo    open Release, tick 仅打包发布（不归档） and start the pack-only action on the background worker at startup (writes .rmod + release.json + RELEASE.md, no ZIP; for screenshots/QA)\n"
+        "  --verify-async-demo FILE  open Release, fill 校验发布归档 with FILE and start the read-only verify-archive on the background worker at startup (indeterminate progress bar + elapsed + 取消; combines with --pack-pub for index-verify prefill)\n"
+        "  --index-verify-async-demo FILE  open Release, fill 校验索引签名 with FILE and start the read-only index-verify on the background worker at startup (combine with --index-verify-sig/--index-verify-pub; no Relink/mod needed)\n"
+        "  --async-cancel-after MS  QA/screenshots: request cancellation of the running async Release action MS milliseconds after it starts (combine with the --*-async-demo flags; the worker kills the child process tree and records the cancelled state)\n"
+        "  --shot-after-ms MS   QA/screenshots: with --screenshot, keep rendering until at least MS ms have elapsed since the async action/loop started, then save the frame (captures running/cancelled/completed states deterministically; combines with --frames as a minimum frame count)\n"
         "  --agent-probe        open the Agent (AI/MCP) tab and run one read-only `rmtool agent call presets --args '{}' --json` probe on startup (no writes; for screenshots/QA)\n"
         "  --tab NAME|N         start on a detail tab; N is the visual position 0..15 (0 manifest, 1 check, 2 load-plan, 3 audit, 4 inspect, 5 files, 6 locales, 7 builder, 8 pack, 9 catalog, 10 ports, 11 run, 12 diagnostics, 13 release, 14 coexist, 15 agent)\n"
         "                       NAME: manifest check load-plan audit inspect files locales builder pack catalog ports run diagnostics release coexist agent (aliases: ai, mcp)\n"
-        "  --self-test          headless check of catalog + snippet insertion + checks/audit/diagnostics + release review/archive/verify/index/sign/pack-only/index-verify + agent/MCP manifest/config/read-only-probe/write-gate + pack/install/launch/builder + ports forms + editor undo/redo + syntax tokenizer + find/jump/copy helpers (no window; for CI)\n"
+        "  --self-test          headless check of catalog + snippet insertion + checks/audit/diagnostics + release review/archive/verify/index/sign/pack-only/index-verify + async worker/cancel/auto-prefill/large-archive benchmark + agent/MCP manifest/config/read-only-probe/write-gate + pack/install/launch/builder + ports forms + editor undo/redo + syntax tokenizer + find/jump/copy helpers (no window; for CI)\n"
         "  --self-test-authoring  read-only template and dependency checks; prints `authoring self-test OK: mods=... ready=... templates=... available=... edges=... problems=...`\n"
         "  --load-plan          check all scanned mods (alias: --deps-report)\n"
         "  --graph              start Load plan in the dependency-graph view (`rmtool deps --json <workspace>`; implies --tab load-plan)\n"
@@ -18788,6 +20901,17 @@ int main(int argc, char** argv) {
     bool release_use_pack_key_demo = false;
     std::string initial_verify_index;
     bool verify_index_flag = false;
+    // Async Release demo/QA flags: start one background action on startup
+    // instead of running the CLI synchronously; `--async-cancel-after MS`
+    // requests cancellation of the running job and `--shot-after-ms MS` delays
+    // the screenshot until the requested state (running/cancelled/done) is on
+    // screen (see print_usage).
+    bool archive_async_demo = false;
+    bool pack_async_demo = false;
+    std::string initial_verify_async;
+    bool verify_async_flag = false;
+    std::string initial_index_verify_async;
+    bool index_verify_async_flag = false;
     bool agent_probe_flag = false;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -18949,6 +21073,30 @@ int main(int argc, char** argv) {
             if (!next(state.release_index_verify_sig)) return 2;
         } else if (arg == "--index-verify-pub") {
             if (!next(state.release_index_verify_pub)) return 2;
+        } else if (arg == "--archive-async-demo") {
+            archive_async_demo = true;
+            state.release_archive = true;
+            state.release_pack_only = false;
+        } else if (arg == "--pack-async-demo") {
+            pack_async_demo = true;
+            state.release_pack_only = true;
+            state.release_archive = false;
+        } else if (arg == "--verify-async-demo") {
+            if (!next(initial_verify_async)) return 2;
+            verify_async_flag = true;
+            state.release_verify_path = initial_verify_async;
+        } else if (arg == "--index-verify-async-demo") {
+            if (!next(initial_index_verify_async)) return 2;
+            index_verify_async_flag = true;
+            state.release_index_verify_index = initial_index_verify_async;
+        } else if (arg == "--async-cancel-after") {
+            std::string value;
+            if (!next(value)) return 2;
+            state.qa_async_cancel_after_ms = std::max(0, std::atoi(value.c_str()));
+        } else if (arg == "--shot-after-ms") {
+            std::string value;
+            if (!next(value)) return 2;
+            state.qa_shot_after_ms = std::max(0, std::atoi(value.c_str()));
         } else if (arg == "--tab") {
             std::string value;
             if (!next(value)) return 2;
@@ -19014,9 +21162,11 @@ int main(int argc, char** argv) {
         state.pending_tab = TabFiles;
     }
     // --verify-archive / --release-archive-demo / --release-pack-demo /
-    // --verify-index act on the Release tab; without an explicit --tab also
-    // open it.
-    if ((verify_archive_flag || release_archive_demo || release_pack_demo || verify_index_flag) && !explicit_tab) {
+    // --verify-index and their async demo variants act on the Release tab;
+    // without an explicit --tab also open it.
+    if ((verify_archive_flag || release_archive_demo || release_pack_demo || verify_index_flag || verify_async_flag || archive_async_demo ||
+         pack_async_demo || index_verify_async_flag) &&
+        !explicit_tab) {
         state.active_tab = TabRelease;
         state.pending_tab = TabRelease;
     }
@@ -19186,6 +21336,14 @@ int main(int argc, char** argv) {
     if (release_archive_demo) run_release_archive(state);
     if (verify_index_flag) run_index_verify(state);
     if (verify_archive_flag) run_release_verify(state);
+    // Async demo hooks: start the background worker (one at a time; a second
+    // start while one is running is refused with a log/status line).  The
+    // frame loop polls `poll_async_job` and applies the outcome; `--frames` /
+    // `--shot-after-ms` / `--async-cancel-after` control the captured state.
+    if (pack_async_demo) start_release_pack(state);
+    if (archive_async_demo) start_release_archive(state);
+    if (index_verify_async_flag) start_index_verify(state);
+    if (verify_async_flag) start_release_verify(state);
     if (agent_probe_flag) state.agent_probe_requested = true;
 
     // --find / --jump-line / --copy-demo: screenshot/QA state on the active
@@ -19234,6 +21392,10 @@ int main(int argc, char** argv) {
 
     bool done = false;
     int frame = 0;
+    // Reference point for `--shot-after-ms` (the loop starts immediately after
+    // the startup demo hooks, so this is within a few ms of the async job's
+    // own `started_at`, and it stays valid after the job finishes).
+    const double loop_started_at = async_now_seconds();
     while (!done) {
 #ifdef RM_WB_QA
         qa::inject_editor_script(window, frame);
@@ -19246,7 +21408,17 @@ int main(int argc, char** argv) {
             if (event.type == SDL_EVENT_QUIT) done = true;
             if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && event.window.windowID == SDL_GetWindowID(window)) done = true;
         }
-        if (done || (frames > 0 && frame >= frames)) break;
+        if (done) break;
+        // Fixed-frame runs stop after `--frames` renders.  With `--shot-after-ms`
+        // a screenshot run keeps rendering until the requested moment (so the
+        // captured frame shows running / cancelled / completed state
+        // deterministically); `--frames` remains a minimum frame count.
+        const bool want_shot = !screenshot_path.empty();
+        const double elapsed_loop_ms = (async_now_seconds() - loop_started_at) * 1000.0;
+        const bool shot_time_ready = state.qa_shot_after_ms <= 0 || elapsed_loop_ms >= static_cast<double>(state.qa_shot_after_ms);
+        const bool shot_frame_ready = frames <= 0 || frame >= frames - 1;
+        if (frames > 0 && frame >= frames && !(want_shot && state.qa_shot_after_ms > 0)) break;
+        const bool take_shot = want_shot && shot_frame_ready && shot_time_ready;
         {
             std::lock_guard<std::mutex> guard(dialog_mutex);
             for (const auto& item : dialog_results) apply_selection(state, item.first, item.second);
@@ -19262,7 +21434,7 @@ int main(int argc, char** argv) {
                                static_cast<Uint8>(ui::g_pal.bg.z * 255.0f + 0.5f), 255);
         SDL_RenderClear(renderer);
         ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
-        if (!screenshot_path.empty() && frame == (frames > 0 ? frames - 1 : 0)) {
+        if (take_shot) {
             SDL_Surface* shot = SDL_RenderReadPixels(renderer, nullptr);
             if (shot) {
                 if (!SDL_SaveBMP(shot, screenshot_path.c_str())) {
@@ -19275,8 +21447,13 @@ int main(int argc, char** argv) {
         }
         SDL_RenderPresent(renderer);
         ++frame;
+        if (take_shot) break;
     }
 
+    // Never leave the worker (or its child process tree) running when the
+    // window closes, a frame-limited screenshot run ends, or startup fails
+    // after the loop: cancel + join and discard any unpolled outcome.
+    cancel_async_action(state);
     ImGui_ImplSDLRenderer3_Shutdown();
     ImGui_ImplSDL3_Shutdown();
     ImGui::DestroyContext();

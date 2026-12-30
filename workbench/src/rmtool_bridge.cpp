@@ -1,6 +1,9 @@
 // Cross-platform subprocess bridge to the Python `rmtool` CLI.
 #include "rmtool_bridge.h"
 
+#include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -13,6 +16,8 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -134,6 +139,117 @@ bool capture_python(const std::string& python, const std::vector<std::string>& a
     exit_code = static_cast<int>(code);
     return true;
 }
+
+// Cancellable Windows capture: CreateProcessW in a Job Object, polled every
+// ~20 ms so a `cancel` request from another thread terminates the whole
+// process tree (python + upstream tools) with TerminateJobObject.  The child
+// starts suspended so it is assigned to the job before it can spawn children.
+bool capture_python_cancellable(const std::string& python, const std::vector<std::string>& args,
+                                const std::atomic<bool>& cancel, std::string& output, int& exit_code,
+                                bool& cancelled, std::string& error) {
+    output.clear();
+    exit_code = -1;
+    cancelled = false;
+    std::wstring command = quote_argument(python) + L" -m rmtool";
+    for (const auto& arg : args) command += L" " + quote_argument(arg);
+    SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+    HANDLE reader = nullptr, writer = nullptr;
+    if (!CreatePipe(&reader, &writer, &sa, 0) || !SetHandleInformation(reader, HANDLE_FLAG_INHERIT, 0)) {
+        error = "Cannot open Python output pipe: " + std::to_string(GetLastError());
+        if (reader) CloseHandle(reader);
+        if (writer) CloseHandle(writer);
+        return false;
+    }
+    HANDLE nul_stdin = open_inheritable_nul_stdin();
+    if (nul_stdin == INVALID_HANDLE_VALUE) {
+        const DWORD nul_error = GetLastError();
+        CloseHandle(reader);
+        CloseHandle(writer);
+        error = "Cannot open NUL stdin handle: " + std::to_string(nul_error);
+        return false;
+    }
+    // Job object: children inherit it; KILL_ON_JOB_CLOSE is a safety net and
+    // TerminateJobObject is the explicit cancellation path.
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+            CloseHandle(job);
+            job = nullptr;
+        }
+    }
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = nul_stdin;
+    si.hStdOutput = si.hStdError = writer;
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> cmdline(command.begin(), command.end());
+    cmdline.push_back(L'\0');
+    const BOOL started = CreateProcessW(nullptr, cmdline.data(), nullptr, nullptr, TRUE,
+                                        CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi);
+    const DWORD start_error = GetLastError();
+    CloseHandle(nul_stdin);
+    CloseHandle(writer);
+    if (!started) {
+        CloseHandle(reader);
+        if (job) CloseHandle(job);
+        error = "Cannot launch " + python + " (Windows error " + std::to_string(start_error) + ")";
+        return false;
+    }
+    if (job) AssignProcessToJobObject(job, pi.hProcess);
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+    auto drain = [&]() {
+        for (;;) {
+            DWORD available = 0;
+            if (!PeekNamedPipe(reader, nullptr, 0, nullptr, &available, nullptr) || available == 0) break;
+            char buffer[8192];
+            const DWORD want = available < sizeof(buffer) ? available : static_cast<DWORD>(sizeof(buffer));
+            DWORD got = 0;
+            if (!ReadFile(reader, buffer, want, &got, nullptr) || got == 0) break;
+            output.append(buffer, got);
+        }
+    };
+    bool terminating = false;
+    ULONGLONG term_start = 0;
+    for (;;) {
+        if (!terminating && cancel.load(std::memory_order_relaxed)) {
+            terminating = true;
+            cancelled = true;
+            term_start = GetTickCount64();
+            if (job) {
+                TerminateJobObject(job, 1);
+            } else {
+                TerminateProcess(pi.hProcess, 1);
+            }
+        }
+        drain();
+        if (WaitForSingleObject(pi.hProcess, 20) == WAIT_OBJECT_0) {
+            drain();
+            break;
+        }
+        if (terminating && GetTickCount64() - term_start > 2000) break;
+    }
+    if (cancelled) {
+        if (job) {
+            TerminateJobObject(job, 1);
+        } else {
+            TerminateProcess(pi.hProcess, 1);
+        }
+        WaitForSingleObject(pi.hProcess, 2000);
+    }
+    CloseHandle(reader);
+    DWORD code = 0;
+    if (WaitForSingleObject(pi.hProcess, 5000) != WAIT_OBJECT_0 || !GetExitCodeProcess(pi.hProcess, &code)) {
+        code = cancelled ? 1 : static_cast<DWORD>(-1);
+    }
+    exit_code = static_cast<int>(code);
+    CloseHandle(pi.hProcess);
+    if (job) CloseHandle(job);
+    return true;
+}
 #else
 std::string shell_quote(const std::string& arg) {
     std::string out = "'";
@@ -143,6 +259,112 @@ std::string shell_quote(const std::string& arg) {
     }
     out += '\'';
     return out;
+}
+
+// Cancellable POSIX capture: fork/exec (no shell) with the child in its own
+// process group, merged stdout+stderr through a pipe, and a poll loop that
+// notices `cancel` within ~50 ms.  On cancellation the whole process group
+// gets SIGTERM and, after a short grace period, SIGKILL so upstream children
+// (rmod_pack.py etc.) die with the python parent.  Output captured before
+// termination is still returned.
+bool capture_cancellable(const std::string& python, const std::vector<std::string>& args,
+                         const std::atomic<bool>& cancel, std::string& output, int& exit_code,
+                         bool& cancelled, std::string& error) {
+    output.clear();
+    exit_code = -1;
+    cancelled = false;
+    int fds[2] = {-1, -1};
+    if (pipe(fds) != 0) {
+        error = "failed to create output pipe";
+        return false;
+    }
+    const pid_t pid = fork();
+    if (pid < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        error = "fork failed";
+        return false;
+    }
+    if (pid == 0) {
+        // Own process group so `kill(-pid, ...)` reaches every descendant that
+        // did not create a new group/session.
+        setpgid(0, 0);
+        const int devnull = open("/dev/null", O_RDONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            if (devnull > 2) close(devnull);
+        }
+        dup2(fds[1], STDOUT_FILENO);
+        dup2(fds[1], STDERR_FILENO);
+        close(fds[0]);
+        close(fds[1]);
+        std::vector<char*> argv;
+        argv.push_back(const_cast<char*>(python.c_str()));
+        argv.push_back(const_cast<char*>("-m"));
+        argv.push_back(const_cast<char*>("rmtool"));
+        for (const std::string& arg : args) argv.push_back(const_cast<char*>(arg.c_str()));
+        argv.push_back(nullptr);
+        execvp(python.c_str(), argv.data());
+        _exit(127);
+    }
+    // Also set the group from the parent to avoid a race with the child's call.
+    setpgid(pid, pid);
+    close(fds[1]);
+    bool terminating = false;
+    bool escalated = false;
+    std::chrono::steady_clock::time_point term_start;
+    for (;;) {
+        if (!terminating && cancel.load(std::memory_order_relaxed)) {
+            terminating = true;
+            cancelled = true;
+            term_start = std::chrono::steady_clock::now();
+            kill(-pid, SIGTERM);
+            kill(pid, SIGTERM);
+        }
+        if (terminating) {
+            const auto waited = std::chrono::steady_clock::now() - term_start;
+            if (!escalated && waited > std::chrono::milliseconds(400)) {
+                kill(-pid, SIGKILL);
+                kill(pid, SIGKILL);
+                escalated = true;
+            }
+            // Hard stop: never let a stuck descendant keep the UI waiting.
+            if (waited > std::chrono::milliseconds(3000)) {
+                kill(-pid, SIGKILL);
+                kill(pid, SIGKILL);
+                break;
+            }
+        }
+        struct pollfd pfd {};
+        pfd.fd = fds[0];
+        pfd.events = POLLIN;
+        const int ready = poll(&pfd, 1, 50);
+        if (ready > 0) {
+            char buffer[8192];
+            const ssize_t got = read(fds[0], buffer, sizeof buffer);
+            if (got > 0) {
+                output.append(buffer, static_cast<size_t>(got));
+            } else if (got == 0) {
+                break;  // EOF: every writer closed the pipe
+            } else if (errno != EINTR) {
+                break;
+            }
+        } else if (ready < 0 && errno != EINTR) {
+            break;
+        }
+    }
+    close(fds[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    if (WIFEXITED(status)) {
+        exit_code = WEXITSTATUS(status);
+    } else if (WIFSIGNALED(status)) {
+        exit_code = 128 + WTERMSIG(status);
+    } else {
+        exit_code = -1;
+    }
+    return true;
 }
 #endif
 
@@ -191,18 +413,18 @@ std::string default_python() {
 #endif
 }
 
-bool run_rmtool(const BridgeOptions& opt, const std::vector<std::string>& args,
-                std::string& output, int& exit_code, std::string& error) {
-    output.clear();
-    exit_code = -1;
-    error.clear();
+namespace {
 
+// Resolve the rmtool package root and python executable, and export the child
+// environment (PYTHONPATH, UTF-8, no bytecode).  Shared by the sync and
+// cancellable runners so both build identical commands.
+bool prepare_run_env(const BridgeOptions& opt, std::string& python, std::string& error) {
     std::string root = find_existing_root(opt.rmtool_root);
     if (root.empty()) {
         error = "cannot locate rmtool package root (use --rmtool-root or RMTOOL_HOME)";
         return false;
     }
-    std::string python = opt.python.empty() ? default_python() : opt.python;
+    python = opt.python.empty() ? default_python() : opt.python;
 
     std::string pythonpath = root;
     static const std::string existing = env_value("PYTHONPATH");
@@ -216,6 +438,19 @@ bool run_rmtool(const BridgeOptions& opt, const std::vector<std::string>& args,
     set_env("PYTHONPATH", pythonpath);
     set_env("PYTHONUTF8", "1");
     set_env("PYTHONDONTWRITEBYTECODE", "1");
+    return true;
+}
+
+}  // namespace
+
+bool run_rmtool(const BridgeOptions& opt, const std::vector<std::string>& args,
+                std::string& output, int& exit_code, std::string& error) {
+    output.clear();
+    exit_code = -1;
+    error.clear();
+
+    std::string python;
+    if (!prepare_run_env(opt, python, error)) return false;
 
 #ifdef _WIN32
     return capture_python(python, args, output, exit_code, error);
@@ -247,6 +482,22 @@ bool run_rmtool(const BridgeOptions& opt, const std::vector<std::string>& args,
 #endif
 }
 
+bool run_rmtool_cancellable(const BridgeOptions& opt, const std::vector<std::string>& args,
+                            const std::atomic<bool>& cancel, std::string& output,
+                            int& exit_code, bool& cancelled, std::string& error) {
+    output.clear();
+    exit_code = -1;
+    cancelled = false;
+    error.clear();
+    std::string python;
+    if (!prepare_run_env(opt, python, error)) return false;
+#ifdef _WIN32
+    return capture_python_cancellable(python, args, cancel, output, exit_code, cancelled, error);
+#else
+    return capture_cancellable(python, args, cancel, output, exit_code, cancelled, error);
+#endif
+}
+
 bool run_rmtool_json(const BridgeOptions& opt, const std::vector<std::string>& args,
                      nlohmann::json& out, int& exit_code, std::string& error) {
     out = nlohmann::json();
@@ -264,6 +515,40 @@ bool run_rmtool_json(const BridgeOptions& opt, const std::vector<std::string>& a
 
     std::string output;
     if (!run_rmtool(opt, full, output, exit_code, error)) return false;
+    try {
+        out = nlohmann::json::parse(output);
+    } catch (const std::exception& exc) {
+        error = std::string("invalid JSON from `rmtool ") + (args.empty() ? "" : args[0]) + "`: " + exc.what();
+        if (!output.empty()) error += "\n--- output ---\n" + output.substr(0, 2000);
+        return false;
+    }
+    return true;
+}
+
+bool run_rmtool_json_cancellable(const BridgeOptions& opt, const std::vector<std::string>& args,
+                                 const std::atomic<bool>& cancel, nlohmann::json& out,
+                                 int& exit_code, bool& cancelled, std::string& error) {
+    out = nlohmann::json();
+    error.clear();
+    exit_code = -1;
+    cancelled = false;
+    std::vector<std::string> full;
+    if (!opt.ports.empty()) {
+        full.push_back("--ports");
+        full.push_back(opt.ports);
+    }
+    if (!opt.relink.empty()) {
+        full.push_back("--relink");
+        full.push_back(opt.relink);
+    }
+    for (const std::string& arg : args) full.push_back(arg);
+
+    std::string output;
+    if (!run_rmtool_cancellable(opt, full, cancel, output, exit_code, cancelled, error)) return false;
+    if (cancelled) {
+        error.clear();
+        return false;
+    }
     try {
         out = nlohmann::json::parse(output);
     } catch (const std::exception& exc) {
