@@ -915,7 +915,7 @@ Next steps:
   1. Review the workflow and commit it: git add ".work/tutorial/ci-demo/.github/workflows/rm-mod.yml"
   2. Push to GitHub: Actions runs check + audit + pack + verify on ubuntu-latest and windows-latest, then uploads rm-mod-<os> artifacts.
   3. Download the archives from the workflow run (dist/*.rmod -> rm-mod-ubuntu-latest / rm-mod-windows-latest).
-  4. Optional signing: follow the commented Ed25519 step in the workflow (never commit the private key).
+  4. Optional signing: rerun with --sign and add GitHub Secrets RM_SIGNING_KEY_B64 / RM_PUBLIC_KEY_B64 (see AUTHORING §签名、CI 签名与信任锚/密钥轮换; never commit the private key).
 ```
 
 `ci init` 会自己找到 git 仓库根并判断模组相对路径。之后按提示提交并推送（演示仓库不推送）：
@@ -933,7 +933,8 @@ git -C .work/tutorial/ci-demo commit -qm "Add RM mod CI"
 - 步骤：checkout → setup-python 3.12 → 克隆公开 `https://github.com/MHRelink/MHGUXX-Relink.git`（`--relink-ref`，默认 `master`；分支/tag 用 `git clone --branch`，commit SHA 自动回退到 `git init` + `fetch` + `checkout FETCH_HEAD`）→ 准备模组 → `rmod_check.py` → `rmod_audit.py` → `rmod_pack.py pack` → 注释的可选签名步骤 → `rmod_pack.py verify` → `upload-artifact`（`rm-mod-ubuntu-latest` / `rm-mod-windows-latest`，来自 `dist/*.rmod`）。
 - **root 布局暂存**：当 `MOD_PATH` 是 `.`（模组在仓库根）时，工作流先用 `git archive HEAD` 把已跟踪文件解到 `.rm-ci/<mod-id>`，并剔除 `.git/.github/.gitignore/.gitattributes/.gitmodules/.rm-ci/dist`（`tar` 不可用时回退 `git ls-files` + `cp`），再交给 SDK 工具。这样 `rmod_check` 看到的目录名等于模组 ID，归档也不会夹带仓库/CI 杂项。**root 布局会打包仓库里所有已跟踪文件（除上述剔除项）**——文档/脚本/测试等若不需要随模组发布，请放到子目录布局或另建发布分支。
 - **`runner.temp` 只在 step 级 `env`**（`RELINK_DIR: "${{ runner.temp }}/MHGUXX-Relink"`）；job 级会令 GitHub 拒绝整个工作流。
-- 工作流不依赖本工具仓库、不需要 secret；`--force` 覆盖已有 workflow，否则已存在时退出码 2。
+- 工作流不依赖本工具仓库；默认不需要 secret。`--sign` 追加 **可执行 Ed25519 签名/验签**：在仓库 Settings → Secrets and variables → Actions 配置 `RM_SIGNING_KEY_B64`（base64 的 Ed25519 私钥 PEM，单行）与 `RM_PUBLIC_KEY_B64`（base64 公钥 PEM）；两 secret 都在 → 安装 `cryptography`、在 `$RUNNER_TEMP` 临时解码并 `rmod_pack pack --ed25519-key` / `verify --ed25519-pub`、用后删除临时密钥并上传签名 `.rmod`；都缺失 → `::warning::` 回落未签名；只设一个 → `::error::` 失败（fork PR 拿不到 secrets，故走 warning 回落）。`pull_request_target` 不使用。密钥生成/归档、公钥 SHA-256 指纹信任锚与双公布窗口轮换/泄露吊销流程见 `AUTHORING.md`「签名、CI 签名与信任锚/密钥轮换」及 `evidence/2026-12-30-ci-signing-trust.md`；JSON payload 含 `sign`/`secrets`。`--force` 覆盖已有 workflow，否则已存在时退出码 2。
+- 真实 GitHub Actions 带 secrets 的三态（无 secret/单 secret/双 secret）仍需作者测试仓库验证；本仓库测试只验证生成 YAML 结构/密钥卫生/`bash -n`/本地模拟命令链与 `--dry-run`。
 
 ### 7.2 模组在仓库子目录（subdir 布局）
 
