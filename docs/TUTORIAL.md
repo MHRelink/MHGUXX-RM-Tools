@@ -900,14 +900,60 @@ release: OK (packed)
 | `workshop-kit-localized-1.0.0.rmod` | 归档；`rmod.pack.json` 记录文件 sha256，签名归档另含 `rmod.pack.sig`（Ed25519） |
 | `index.json` | 上游 `pack index` 生成的索引：`format: 1`、`mods[]`（id/version/kind/api/game/file/sha256/size/signed/signature） |
 | `index.json.sig` | **索引的分离签名**：`ed25519:<base64(对 index.json 原始字节的 64 字节签名)>\n`；`--with-index` + `--key` 时自动生成 |
-| `release.json` | 机器可读报告：`ok`/`mode`、`mod`（含 `risk`）、`checks.{check,audit,inspect,locale,deps}`、`archive.{path,sha256,size,signed,verified}`、`index.{path,count,entries,returncode,signature}`、`errors`/`warnings`、`manual_checklist` |
+| `release.json` | 机器可读报告：`ok`/`mode`、`mod`（含 `risk`）、`checks.{check,audit,inspect,locale,deps}`、`archive.{path,sha256,size,signed,verified}`、`index.{path,count,entries,returncode,signature}`、`errors`/`warnings`、`manual_checklist`；`--archive` 时另有 `bundle.{path,name,format,sha256,size,entries,manifest,manifest_sha256}`（additive，默认流程无此键） |
 | `RELEASE.md` | 人类可读发布说明：身份、归档 sha256/签名、Index 段（含签名路径/alg/entries 与安装命令）、验证摘要、审计命中、警告、安装步骤、6 项人工清单 |
+| `<id>-<version>-release.zip` | `--archive` 生成的确定性发布归档：`.rmod`、`release.json`（归档前清单，无 `bundle` 键）、`RELEASE.md`、可选 `index.json`/`index.json.sig`、排序的 `SHA256SUMS`；固定 1980 时间戳/`0644`/字典序/`ZIP_STORED`；已存在需 `--force` |
 
 - 报告**不含时间戳**：相同输入与密钥可复现相同 sha256/报告（同一环境下两次 `--with-index` 生成的 `.rmod` sha256 一致；`--force` 重跑后一致）。
 - `--with-index` 在打包/验签后对最终 `--out` 目录运行 `pack index`（签名归档用 `--pub` 校验），然后把索引摘要写进 `release.json`/`RELEASE.md`；如果目录里混入其他不匹配公钥/未签名归档，上游会跳过并以非零退出 → `release` 以 `ok: false` 退出 1，但保留归档与报告（`errors`/`index` 记录原因）。**常规用法是让 `--out` 只放本次发布产物**。
 - 已存在的归档/`release.json`/`RELEASE.md`/`index.json`/`index.json.sig` 默认拒绝覆盖；加 `--force` 才覆盖（并清理旧索引签名）。校验失败时不会创建输出目录。
 - 变体（均实测）：不带 `--key` 的 `release` 生成未签名归档（`signed: false, verified: false`）；`--key` 不带 `--pub` 会签名但警告 `signature not independently verified: … no --pub was given`；`--pub` 不带 `--key` 是致命错误（`--pub requires --key: …`，退出码 2）。
 - 报告的 `manual_checklist` 就是第 8 步的 6 项清单；发布前请真的逐项做。
+
+### 6.3.1 确定性发布归档与只读校验（`--archive` / `--verify-archive`）
+
+`--archive` 在打包/验签（及可选 `--with-index`）成功后额外生成 `<out>/<id>-<version>-release.zip`（`--archive-name FILE` 可改为 `--out` 内纯文件名，默认名 `<id>-<version>-release.zip`）。归档**只含本次运行的产物**：`.rmod`、`release.json`（归档前清单：与发布版相同但没有 `bundle` 键，因为文件不能记录所在 ZIP 自身的 sha256）、`RELEASE.md`、可选 `index.json`/`index.json.sig`，以及按文件名排序、`sha256sum -c` 兼容的 `SHA256SUMS`（每行 `<64 位小写 hex>  <文件名>`）。ZIP 条目按字典序、固定 `1980-01-01 00:00:00`、Unix `0644`（`create_system=3`）与 `ZIP_STORED` 写入，因此相同输入/相同 `--out`/相同 Python 版本重跑逐字节一致；归档在临时目录生成后原子 `os.replace` 发布，已存在需 `--force`。归档的 `sha256`/`size`/`entries`/`manifest_sha256` 记在 `<out>/release.json` 的 `bundle` 字段、`--json` 与人类输出里；`.rmod` 仍由原 `archive` 字段描述（向后兼容）。
+
+```sh
+python3 -B -m rmtool release .work/tutorial/rmtool-out/workshop-kit-localized --relink "$RELINK" \
+  --out .work/tutorial/dist --key .work/tutorial/keys/ed25519.key --pub .work/tutorial/keys/ed25519.pub \
+  --with-index --archive
+# 只读校验（不需要 --relink / MOD_DIR；给 MOD_DIR 时额外核对 mod id/version）：
+python3 -B -m rmtool release --verify-archive .work/tutorial/dist/workshop-kit-localized-1.0.0-release.zip
+python3 -B -m rmtool release .work/tutorial/rmtool-out/workshop-kit-localized \
+  --verify-archive .work/tutorial/dist/workshop-kit-localized-1.0.0-release.zip --json
+# 解压后也可用系统 sha256sum 核对（Linux/coreutils）：
+python3 -c "import zipfile; zipfile.ZipFile('.work/tutorial/dist/workshop-kit-localized-1.0.0-release.zip').extractall('.work/tutorial/unpacked')"
+(cd .work/tutorial/unpacked && sha256sum -c --strict SHA256SUMS)
+```
+
+`--out` 新增 `...-release.zip`；人类输出新增：
+
+```text
+bundle: …/dist/hello-f1-1.0.0-release.zip
+  sha256: e80eda51fa0199c74112bcbfde567844355ea62b268a45d6ea273ac912bb93ad
+  size: 5648 bytes
+  entries: 4 (RELEASE.md, SHA256SUMS, hello-f1-1.0.0.rmod, release.json)
+  manifest: SHA256SUMS (sha256 62444241466dc85eeadc87f9f83c84b043b45bc82430f898440d34d8dbc5d39c)
+```
+
+`--verify-archive FILE` 是**只读**校验模式：不调用上游工具、不需要 Relink 检出、不写任何文件；校验 ZIP 可读/CRC、条目名安全扁平（拒绝绝对路径/`..`/反斜杠/重复/目录/符号链接/加密项/未知条目）、恰好一个 `.rmod` + `RELEASE.md`/`release.json`/`SHA256SUMS` 及可选 `index.json`/`index.json.sig`、`SHA256SUMS` 排序/覆盖/哈希、`release.json` 的 `archive` sha256/size/`signed`/`verified` 与 `.rmod` 字节一致、`archive.path` 文件名匹配，以及 `index.json` 与 `release.json.index`/归档条目一致、`index.json.sig` 格式（`ed25519:<base64 64 字节>\n`）。退出码：0 有效、1 校验失败（打印报告）、2 致命（缺文件/参数冲突/不可读，仅 stderr）；不能与 `--archive`/`--archive-name`/`--with-index`/`--report-only`/`--force`/`--key`/`--pub`/`--out`/`--siblings` 组合。
+
+```text
+verify-archive: …/dist/hello-f1-1.0.0-release.zip
+  sha256: e80eda51fa0199c74112bcbfde567844355ea62b268a45d6ea273ac912bb93ad
+  size: 5648 bytes
+  entries: 4 (RELEASE.md, SHA256SUMS, hello-f1-1.0.0.rmod, release.json)
+  mod: hello-f1 1.0.0
+  archive: hello-f1-1.0.0.rmod (sha256 43442030d8fe7e19949b20f2ccecaa558521a16b6fc2e7ac0d84def373966bec, 435 bytes, unsigned)
+  index: none
+verify-archive: OK
+```
+
+- **失败策略**：校验失败/验签失败/打包失败不创建 `--out`、不产生发布归档；`--with-index` 失败沿用既有策略保留 `.rmod`/`index.json`/报告但**不生成** `...-release.zip`，`release.json` 的 `bundle` 为 `null` 且 `errors` 追加 `bundle: not created because the release did not succeed`（exit 1）。归档构建失败（如磁盘满）是 fatal 2 并清理暂存，不留下半成品/报告。
+- **排除项**：只打包显式产物；私钥（即使 `--key` 指向 `--out` 内文件）、其他密钥/秘密、临时文件、`--out` 中陈旧文件/别的 `.rmod`、`--out` 外路径都不会进入 ZIP。`--with-index` 仍按既有行为索引整个 `--out`（可能列出其他归档），此时 `index.json` 会进归档（可能引用未打包归档），`release.json.warnings` 会提示 `index.json lists N archive(s) ...`；要自包含归档请用干净的 `--out`，或只带 `--archive` 不带 `--with-index`。
+- **确定性范围**：相同输入 + 相同 `--out` 路径 + 相同 Python/zipfile 版本，`--force` 重跑逐字节一致；报告/清单含绝对 `--out` 路径，换 `--out` 会改变内容；`--with-index` 时上游 `index.json` 的不稳定字节也会改变归档（本仓库不改写上游索引）。ZIP 内 `release.json` 无 `bundle` 键；`--json`/`<out>/release.json` 才有。
+- **限制**：`--verify-archive` 不验证 Ed25519 签名（只检查格式并警告）；`SHA256SUMS` 是完整性清单而非发布者身份证明——能整体重写 ZIP 与 `SHA256SUMS` 的攻击者仍可通过。需要身份保证时仍用 pin 的公钥执行 `pack verify <rmod> --ed25519-pub` / `install ... --index-sig ... --pub`。归档不改变 `.rmod`/索引签名格式，也不替代 mock/真实游戏内冒烟。
 
 独立验证签名（可选；不需要 `rmtool`）：
 
@@ -985,10 +1031,10 @@ python3 -B -m rmtool check .work/tutorial/runtime_mods/workshop-kit-localized --
 - **`--pub` 不可省（要身份保证时）**：只给 `--key` 打包会有 `verified: false`/未独立验签警告；`install` 不传 `--pub` 只做 sha256 校验并警告。签名/验签是“发布者身份 + 完整性”，**不是**安全审计或游戏兼容性保证；仍要做 `audit` 审阅与第 8 步冒烟。
 - **HMAC 适用场景**：离线/内部小圈子共享密钥时仍可用 `pack --key …` / `verify --key …` / `index --key …` / `install --key …`；但任何拿到 HMAC 密钥的人都能伪造，不适合公开分发。优先 Ed25519。
 - **`cryptography` 缺失**：`pack keygen`、`release --key`、`index --sign-key`、`install --index-sig` 会失败并提示 `python -m pip install cryptography`；未签名 `pack`/`release`/`index` 仍可用。
-- **`--force` 与旧签名**：`release --force`/`index --force` 会重建索引并清理旧 `index.json.sig`；如果只覆盖归档而保留旧索引/签名，用户会验签失败——发布目录请整体重建或保持一致。
+- **`--force` 与旧签名**：`release --force`/`index --force` 会重建索引并清理旧 `index.json.sig`；如果只覆盖归档而保留旧索引/签名，用户会验签失败——发布目录请整体重建或保持一致。`release --force --archive` 会重新打包并原子替换同名发布归档（确定性内容不变）；`--archive-name` 改成新名字时旧 ZIP 不会被自动删除，需手动清理。
 - **密钥轮换**：生成新 key 对（新 `keys/`），重新 `release --with-index` 并发布新公钥指纹；旧归档需要旧公钥验证，保留旧公钥或重新签名。
 
-**English:** Generate an Ed25519 key pair with `rmtool pack keygen --out DIR` (needs `cryptography`), publish `ed25519.pub` and its sha256 fingerprint for pinning, and never commit `ed25519.key`. `release --report-only` reviews check/audit/inspect/locale/deps without writing. `release --with-index --key … --pub … --out dist` packs and verifies the archive, writes `release.json`/`RELEASE.md`, builds `index.json`, and signs the exact index bytes into `index.json.sig`. `index DIR` rebuilds/signs an existing archive directory (`--force` to overwrite; `--pub` verifies archive signatures; `--sign-key` signs the index). `install INDEX ID` validates index/id/filename/sha256/signatures, supports `--dry-run` (no writes), `--index-sig` + `--pub` (verify index signature before parsing), refuses existing targets without `--force`, checks the installed target with `rmod_check`, and reports `ok = installed && verified && check_ok`. Without `--pub` the archive signature is not independently verified (sha256 is still checked). Ed25519 (`--pub`/`--ed25519-pub`) and legacy HMAC (`--key`) are not interchangeable.
+**English:** Generate an Ed25519 key pair with `rmtool pack keygen --out DIR` (needs `cryptography`), publish `ed25519.pub` and its sha256 fingerprint for pinning, and never commit `ed25519.key`. `release --report-only` reviews check/audit/inspect/locale/deps without writing. `release --with-index --key … --pub … --out dist` packs and verifies the archive, writes `release.json`/`RELEASE.md`, builds `index.json`, and signs the exact index bytes into `index.json.sig`. `release --archive` additionally builds the deterministic `<out>/<id>-<version>-release.zip` (this run's artifacts + sorted `SHA256SUMS`; fixed timestamps/modes/order/`ZIP_STORED`; bundle sha256/size in `release.json.bundle`; `--force` to overwrite; rejected with `--report-only`; never includes keys/secrets/stale or outside files); `release --verify-archive FILE [--json]` verifies such a bundle read-only without a Relink checkout (SHA256SUMS + safe flat entries + cross-file consistency; exit 0/1/2; optional `MOD_DIR` cross-checks id/version) but does not verify Ed25519 signatures — `SHA256SUMS` is an integrity manifest, so use a pinned public key with `pack verify --ed25519-pub` / `install --index-sig --pub` for authenticity. `index DIR` rebuilds/signs an existing archive directory (`--force` to overwrite; `--pub` verifies archive signatures; `--sign-key` signs the index). `install INDEX ID` validates index/id/filename/sha256/signatures, supports `--dry-run` (no writes), `--index-sig` + `--pub` (verify index signature before parsing), refuses existing targets without `--force`, checks the installed target with `rmod_check`, and reports `ok = installed && verified && check_ok`. Without `--pub` the archive signature is not independently verified (sha256 is still checked). Ed25519 (`--pub`/`--ed25519-pub`) and legacy HMAC (`--key`) are not interchangeable.
 
 ---
 

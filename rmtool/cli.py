@@ -1249,19 +1249,25 @@ def build_parser() -> argparse.ArgumentParser:
 
     rel = sub.add_parser(
         "release",
-        help="M4: validate a mod, pack/sign/verify it and write release.json + RELEASE.md",
+        help="M4: validate a mod, pack/sign/verify it, write release.json + RELEASE.md and optionally a deterministic release bundle",
         description=(
             "Run check, audit, inspect, locale and deps; by default pack + verify "
             "<out>/<mod-id>-<version>.rmod and write release.json + RELEASE.md. "
+            "With --archive also build a deterministic <out>/<mod-id>-<version>-release.zip "
+            "containing the produced artifacts plus a sha256sum-compatible SHA256SUMS manifest "
+            "(fixed timestamps/order/modes; the bundle sha256/size is recorded under 'bundle' "
+            "in release.json); --archive-name overrides the plain file name inside --out. "
             "With --with-index also generate <out>/index.json via upstream pack index; "
             "with --key, sign it into the detached <out>/index.json.sig. "
-            "With --report-only nothing is written. Exit 0 ok, 1 validation/verification "
-            "failure, 2 fatal."
+            "With --report-only nothing is written. With --verify-archive FILE, verify a "
+            "release bundle read-only (SHA256SUMS + entries + cross-file consistency; no Relink "
+            "checkout or writes; MOD_DIR is optional and only cross-checks mod id/version). "
+            "Exit 0 ok, 1 validation/verification failure, 2 fatal."
         ),
     )
     _add_common_relink(rel)
-    rel.add_argument("mod", metavar="MOD_DIR", help="mod directory (or its mod.ini)")
-    rel.add_argument("--out", metavar="DIR", default="dist", help="output directory, cwd-relative (default: dist)")
+    rel.add_argument("mod", metavar="MOD_DIR", nargs="?", default=None, help="mod directory (or its mod.ini); optional with --verify-archive")
+    rel.add_argument("--out", metavar="DIR", default=None, help="output directory, cwd-relative (default: dist)")
     rel.add_argument(
         "--key",
         metavar="PRIVATE.pem",
@@ -1269,7 +1275,32 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rel.add_argument("--pub", metavar="PUBLIC.pem", help="Ed25519 public key PEM to verify the signature (requires --key)")
     rel.add_argument("--report-only", action="store_true", help="run validations and print the checklist; write nothing")
-    rel.add_argument("--force", action="store_true", help="overwrite existing archive/release.json/RELEASE.md in --out")
+    rel.add_argument("--force", action="store_true", help="overwrite existing archive/reports/index/release bundle in --out")
+    rel.add_argument(
+        "--archive",
+        action="store_true",
+        help=(
+            "also build a deterministic release bundle <out>/<mod-id>-<version>-release.zip "
+            "(produced artifacts + SHA256SUMS; pack mode only, cannot be combined with --report-only)"
+        ),
+    )
+    rel.add_argument(
+        "--archive-name",
+        metavar="FILE",
+        help=(
+            "release bundle file name inside --out (default: <mod-id>-<version>-release.zip; "
+            "plain name only, no path separators or '..'; requires --archive)"
+        ),
+    )
+    rel.add_argument(
+        "--verify-archive",
+        metavar="FILE",
+        help=(
+            "read-only verification of a release bundle: SHA256SUMS + entries + cross-file "
+            "consistency; needs no Relink checkout and writes nothing. MOD_DIR is optional "
+            "(cross-checks the bundle's mod id/version). Exit 0 valid, 1 invalid, 2 fatal"
+        ),
+    )
     rel.add_argument(
         "--with-index",
         action="store_true",
