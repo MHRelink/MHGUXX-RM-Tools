@@ -6762,8 +6762,12 @@ bool self_test_release_archive_sign(AppState& state, const fs::path& selftest_di
         RS_CHECK(state.log.find("[release] index: " + (signed_out / "index.json").u8string() + " (1 mods, signed=true, ed25519, verified=true, signature=index.json.sig)") !=
                      std::string::npos,
                  "signed index log line mismatch");
+        // Windows paths contain backslashes and quote_port_arg wraps them in
+        // single quotes; compare against the same formatter used for the echo.
+        const std::string key_flag = format_command_line({"--key", key_path.u8string()});
+        const std::string pub_flag = format_command_line({"--pub", pub_path.u8string()});
         RS_CHECK(state.log.find("[release] command: release ") != std::string::npos && state.log.find("--with-index") != std::string::npos &&
-                     state.log.find("--key " + key_path.u8string()) != std::string::npos && state.log.find("--pub " + pub_path.u8string()) != std::string::npos,
+                     state.log.find(key_flag) != std::string::npos && state.log.find(pub_flag) != std::string::npos,
                  "signed command echo mismatch");
         {
             const std::string summary = release_summary(state);
