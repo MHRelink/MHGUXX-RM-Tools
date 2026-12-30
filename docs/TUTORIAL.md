@@ -19,7 +19,8 @@ This tutorial walks through a complete Runtime Mod lifecycle: scaffolding → co
 | --- | --- | --- |
 | Python 3.10+（推荐；`pyproject.toml` 最低 3.9，CI 覆盖 3.10/3.12/3.13） | 是 / Yes | 本教程用 `python3 -B -m rmtool ...`；`-B` 只是避免写 `__pycache__`。`pip install -e .` 后可用 `rmtool`。 |
 | 可信的 `MHGUXX-Relink` 检出 | 是 / Yes | 需要 `sdk/runtime-mod/rmod_*.py`、`lib/` 与 `docs/RUNTIME-MODS-*.md`。用 `--relink` 或 `MHGUXX_RELINK` 指定。 |
-| Python `cryptography` 包 | 仅签名 / Signing only | `python3 -m pip install cryptography`。`pack keygen`、`release --key`、`index --sign-key`、`install --index-sig` 需要；其余命令不需要。 |
+| Python `cryptography` 包 | 仅签名 / Signing only | `python3 -m pip install cryptography`。`pack keygen`、`release --key`、`index --sign-key`、`install --index-sig`、`ci keys`、`ci secrets`（设置时校验密钥对）需要；其余命令不需要。 |
+| GitHub CLI `gh`（已 `gh auth login`，有仓库 secrets 读写权限） | 仅自动配置 CI secrets / `ci secrets` only | 仅 `rmtool ci secrets`（非 `--dry-run`）需要；`--status` 需要读 secrets 列表权限，设置/吊销需要写权限；`ci keys`、`ci init` 与 `--dry-run` 不需要。 |
 | `MHGUXX-Monster-Ports` 检出 | 可选 / Optional | 仅[第 9 步](#9-ports-工具链快速开始--monster-ports-quickstart)需要；用 `--ports` 或 `MHGUXX_MONSTER_PORTS` 指定。 |
 | 游戏 1.4.0、存档、MinGW/NDK、04_assets | 仅真实运行/构建 / Runtime & builds only | 静态检查、打包、发布、索引、安装前检查都不需要游戏数据；真实游戏内验证见第 8 步，Ports 真实构建见第 9 步。 |
 | git 与 GitHub 仓库 | 作者 CI / Author CI | 仅第 7 步需要网络与 GitHub Actions。 |
@@ -1038,7 +1039,7 @@ git -C .work/tutorial/ci-demo commit -qm "Add RM mod CI"
 - **root 布局暂存**：当 `MOD_PATH` 是 `.`（模组在仓库根）时，工作流先用 `git archive HEAD` 把已跟踪文件解到 `.rm-ci/<mod-id>`，并剔除 `.git/.github/.gitignore/.gitattributes/.gitmodules/.rm-ci/dist`（`tar` 不可用时回退 `git ls-files` + `cp`），再交给 SDK 工具。这样 `rmod_check` 看到的目录名等于模组 ID，归档也不会夹带仓库/CI 杂项。**root 布局会打包仓库里所有已跟踪文件（除上述剔除项）**——文档/脚本/测试等若不需要随模组发布，请放到子目录布局或另建发布分支。
 - **`runner.temp` 只在 step 级 `env`**（`RELINK_DIR: "${{ runner.temp }}/MHGUXX-Relink"`）；job 级会令 GitHub 拒绝整个工作流。
 - 工作流不依赖本工具仓库；默认不需要 secret。`--sign` 追加 **可执行 Ed25519 签名/验签**：在仓库 Settings → Secrets and variables → Actions 配置 `RM_SIGNING_KEY_B64`（base64 的 Ed25519 私钥 PEM，单行）与 `RM_PUBLIC_KEY_B64`（base64 公钥 PEM）；两 secret 都在 → 安装 `cryptography`、在 `$RUNNER_TEMP` 临时解码并 `rmod_pack pack --ed25519-key` / `verify --ed25519-pub`、用后删除临时密钥并上传签名 `.rmod`；都缺失 → `::warning::` 回落未签名；只设一个 → `::error::` 失败（fork PR 拿不到 secrets，故走 warning 回落）。`pull_request_target` 不使用。密钥生成/归档、公钥 SHA-256 指纹信任锚与双公布窗口轮换/泄露吊销流程见 `AUTHORING.md`「签名、CI 签名与信任锚/密钥轮换」及 `evidence/2026-12-30-ci-signing-trust.md`；JSON payload 含 `sign`/`secrets`。`--force` 覆盖已有 workflow，否则已存在时退出码 2。
-- 真实 GitHub Actions 带 secrets 的三态（无 secret/单 secret/双 secret）仍需作者测试仓库验证；本仓库测试只验证生成 YAML 结构/密钥卫生/`bash -n`/本地模拟命令链与 `--dry-run`。
+- **真实 GitHub Actions 带 secrets 的三态已实跑**（临时作者仓库，已删）：无 secret→`::warning`+未签名成功、单 secret（仅私钥/仅公钥）→`::error` 失败、双 secret→签名+`verify --ed25519-pub` 通过（`evidence/2026-12-30-ci-signing-real-actions.md`）；密钥轮换/吊销演练与自动化 `ci keys`/`ci secrets` 流程也已实跑（`evidence/2026-12-30-ci-signing-key-rotation.md`、`evidence/2026-12-30-ci-secrets-automation.md`）。fork PR 无 secrets 的降级与 Environment 保护仍按文档/条件表达式推导，未单独实跑。
 
 ### 7.2 模组在仓库子目录（subdir 布局）
 
@@ -1072,7 +1073,57 @@ python3 -B -m rmtool ci init .work/tutorial/ci-nogit --mod-path . --out rm-mod.y
 - **真实 GitHub Actions 验证**：本仓库的 [evidence/2026-12-30-m4-distribution-ci.md](evidence/2026-12-30-m4-distribution-ci.md) 记录了生成的工作流在真实 GitHub Actions（临时仓库，已删）上通过：root 布局、子目录布局、含空格/Unicode 路径、commit SHA ref、`workflow_dispatch`、强制 `git ls-files` 回退，`ubuntu-latest` + `windows-latest` 全部成功，上传归档仅含 mod 文件（不含 `.git/.rm-ci/dist/.github`）。**本次教程验证只重新生成了 YAML 并做了本地检查（root/subdir/dry-run/--force/`--mod-path`），没有重新运行真实 GitHub Actions。** 未真实测试：git submodule、超过 8MiB/大仓库、PR 触发、Relink tag；第一次运行前请在 `Actions` 页确认 YAML 可解析。
 - 工作流很轻量：只依赖公开的 `MHGUXX-Relink` 与 PyPI 的 `cryptography`（仅取消注释签名步骤时才安装）。它不运行 Workbench、Ports 构建或游戏内测试；这些仍需本地/人工验证。
 
-**English:** Run `rmtool ci init [MOD_DIR] [--relink-ref REF] [--dry-run] [--force] [--json]` inside the mod's git repository (or pass `--mod-path`/`--out` outside git). It writes `.github/workflows/rm-mod.yml`: Linux + Windows matrix, public `MHGUXX-Relink` clone (branch/tag/commit SHA), root-layout staging via `git archive` (fallback `git ls-files`, pruning repo/CI junk), `rmod_check`, `rmod_audit`, `rmod_pack pack+verify`, and `.rmod` artifact upload. No dependency on this tool repo or secrets; signing steps are commented examples using `RM_SIGNING_KEY` and `cryptography`. The generated workflow was verified on real GitHub Actions for root/subdir/Unicode/SHA/`workflow_dispatch`/`git ls-files` fallback (see evidence); this tutorial run only regenerated the YAML and did not rerun Actions.
+### 7.5 自动配置 CI 签名密钥与 secrets（`ci keys` / `ci secrets`）
+
+> 需要 Python `cryptography`（`ci keys` 与 `ci secrets set` 校验密钥对）和已登录、对目标仓库有 secrets 读写权限的 `gh`；`--dry-run` 不需要 `gh`。**不要把 `ed25519.key` 或 `*.key.b64` 提交到仓库**；临时测试仓库与密钥用完即删。下面命令在真实临时仓库 `MEKCCK/rm-ci-secrets-test`（已删除）上实测，`OWNER/REPO` 换成你的仓库即可。
+
+```sh
+# 1) 生成 Ed25519 密钥对：ed25519.key/.pub + 单行 base64 的 ed25519.key.b64/.pub.b64
+#    输出含公钥 SHA-256 指纹与下一步；私钥 PEM/base64 不会打印；已存在需 --force
+python3 -B -m rmtool ci keys --out .work/tutorial/ci-keys
+# 2) 干跑：只校验本地参数/密钥对并打印将执行的 gh 命令，不调用 gh、不改仓库
+python3 -B -m rmtool ci secrets --repo OWNER/REPO --key-dir .work/tutorial/ci-keys --dry-run
+# 3) 设置：先校验密钥对配套，再把两个 base64 值经 stdin 传给 gh secret set，
+#    最后用 gh secret list 校验两个名字都存在（值从不打印、不进 argv）
+python3 -B -m rmtool ci secrets --repo OWNER/REPO --key-dir .work/tutorial/ci-keys
+# 4) 查看状态：只列哪些 secret 存在/更新时间（不读取值）
+python3 -B -m rmtool ci secrets --repo OWNER/REPO --status
+# 5) 轮换：新目录生成新密钥，再运行同一条 set 命令同时更新两个 secret
+python3 -B -m rmtool ci keys --out .work/tutorial/ci-keys2
+python3 -B -m rmtool ci secrets --repo OWNER/REPO --key-dir .work/tutorial/ci-keys2
+# 6) 吊销：删除两个 secrets（旧签名/旧归档仍有效；需另行公告旧指纹退役）
+python3 -B -m rmtool ci secrets --repo OWNER/REPO --revoke
+```
+
+本次真实运行的关键输出（临时密钥 K1/K2 与仓库已删除，指纹仅作记录）：
+
+```text
+$ python3 -B -m rmtool ci keys --out .work/tmp/real-secrets/keys --json
+{"ok": true, "mode": "keys", "fingerprint": "e3ec23c9dbbbbab1a6fb100e8ea029edd85c7a6cab1e7c962d4dba7eb31aaec8", ...}
+
+$ python3 -B -m rmtool ci secrets --repo MEKCCK/rm-ci-secrets-test --key-dir .work/tmp/real-secrets/keys --json
+{"ok": true, "action": "set", "set": ["RM_SIGNING_KEY_B64", "RM_PUBLIC_KEY_B64"], "verified": true,
+ "state": "configured", "present": ["RM_SIGNING_KEY_B64", "RM_PUBLIC_KEY_B64"], "missing": [], ...}
+
+$ python3 -B -m rmtool ci secrets --repo MEKCCK/rm-ci-secrets-test --status
+repository: MEKCCK/rm-ci-secrets-test
+  RM_SIGNING_KEY_B64: present (updated 2026-12-30T13:23:47Z)
+  RM_PUBLIC_KEY_B64: present (updated 2026-12-30T13:23:48Z)
+  signing state: configured (both secrets are set; signed workflow runs sign and verify archives)
+
+$ python3 -B -m rmtool ci secrets --repo MEKCCK/rm-ci-secrets-test --key-dir .work/tmp/real-secrets/keys2 --json
+{"ok": true, "action": "set", "fingerprint": "ab7fc53a653f4d5b55ea045d6267a34c21690316404e888861bbb7f4cd0e1865",
+ "set": ["RM_SIGNING_KEY_B64", "RM_PUBLIC_KEY_B64"], "verified": true, "state": "configured", ...}
+
+$ python3 -B -m rmtool ci secrets --repo MEKCCK/rm-ci-secrets-test --revoke --json
+{"ok": true, "action": "revoke", "deleted": ["RM_SIGNING_KEY_B64", "RM_PUBLIC_KEY_B64"], "failed": [],
+ "already_absent": [], "verified": true, "state": "absent", "present": [], "warnings": ["existing signatures ... remain valid ..."], ...}
+```
+
+- 真实 Actions 结果：设置 K1 后 push 的 run `52759141324` 两 OS success，下载的 `.rmod` 用 `ci keys` 生成的 `ed25519.pub` 本地 `verify --ed25519-pub` 通过（zip 内含 `rmod.pack.sig`）；轮换到 K2 后 run `52759387298` 用 K2 公钥验签通过、用 K1 公钥验签 `ed25519 signature mismatch`，而 K1 签的旧归档仍用 K1 公钥验证通过；`--revoke` 后 run `52759601300` 两 OS success、日志 `##[warning]Neither RM_SIGNING_KEY_B64 nor RM_PUBLIC_KEY_B64 is set...`、产物无 `rmod.pack.sig`。设 secret 之前触发的 run `52759043481` 走未签名回落（warning+success）。完整记录见 [`evidence/2026-12-30-ci-secrets-automation.md`](evidence/2026-12-30-ci-secrets-automation.md)。
+- 行为与边界：`set`/`revoke`/`status` 也可写成位置参数（`ci secrets set|status|revoke`）；`--no-verify` 跳过设置后的 `gh secret list` 校验；`--json` 字段与退出码（0 成功 / 1 `gh` 操作或校验失败含部分成功 / 2 致命）见 `AUTHORING.md` 与 `ci secrets --help`。不配套的密钥对在调用 `gh` 前被拒绝；`gh` 无原子多 secret 更新，两次 `set` 之间的窗口内启动的 run 会在验签步骤 fail-fast；`ci secrets` 只管理仓库级 secrets（不支持 Environment/GHES host）；手动 `pack keygen` + `gh secret set` 流程仍有效。
+
+**English:** Run `rmtool ci init [MOD_DIR] [--relink-ref REF] [--dry-run] [--force] [--json]` inside the mod's git repository (or pass `--mod-path`/`--out` outside git). It writes `.github/workflows/rm-mod.yml`: Linux + Windows matrix, public `MHGUXX-Relink` clone (branch/tag/commit SHA), root-layout staging via `git archive` (fallback `git ls-files`, pruning repo/CI junk), `rmod_check`, `rmod_audit`, `rmod_pack pack+verify`, and `.rmod` artifact upload. No dependency on this tool repo or secrets; signing steps are commented examples using `RM_SIGNING_KEY` and `cryptography`. The generated workflow was verified on real GitHub Actions for root/subdir/Unicode/SHA/`workflow_dispatch`/`git ls-files` fallback (see evidence); this tutorial run only regenerated the YAML and did not rerun Actions. For signed workflows, `rmtool ci keys --out DIR` generates the Ed25519 pair + single-line base64 secret files (prints the public-key SHA-256 fingerprint, never private material), and `rmtool ci secrets --repo OWNER/REPO --key-dir DIR [--dry-run] [--no-verify] [--json]` validates the matching pair, sets both secrets through `gh` with base64 piped via stdin, and verifies them with `gh secret list`; `--status` lists configured secret names (never values) and `--revoke` deletes both (existing signatures stay valid; retire the old fingerprint). The manual `gh secret set` commands remain supported. Real-Actions validation with `ci keys`/`ci secrets` (set, rotate, revoke) is recorded in `docs/evidence/2026-12-30-ci-secrets-automation.md`; fork PR / Environment behavior remains documentation-derived.
 
 ---
 
