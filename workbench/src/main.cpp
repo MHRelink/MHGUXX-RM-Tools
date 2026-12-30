@@ -7594,11 +7594,18 @@ bool self_test_release_complete_pure() {
     }
     // Keygen dir resolution / Relink guard / overwrite refusal.
     {
-        RC_PURE(resolve_release_keygen_dir({}, "/ws", "/cwd") == "/ws/.work/keys/release", "default keygen dir from workspace mismatch");
-        RC_PURE(resolve_release_keygen_dir("", "", "/cwd") == "/cwd/.work/keys/release", "default keygen dir from cwd mismatch");
-        RC_PURE(resolve_release_keygen_dir("/keys/x", "/ws", "/cwd") == "/keys/x", "explicit absolute keygen dir mismatch");
-        RC_PURE(resolve_release_keygen_dir(" rel/keys ", "/ws", "/cwd") == "/cwd/rel/keys", "relative keygen dir must resolve against cwd");
-        RC_PURE(resolve_release_keygen_dir("", "relws", "/cwd") == "/cwd/relws/.work/keys/release", "relative workspace keygen dir mismatch");
+        // Compare generic (forward-slash) forms so the pure checks pass on
+        // Windows too (there `fs::path` renders native backslashes and a
+        // root-relative `/keys` is not absolute without a drive letter).
+        const auto generic_path = [](const std::string& value) {
+            return fs::u8path(value).lexically_normal().generic_u8string();
+        };
+        const std::string abs_keys = (fs::current_path() / "release-keygen-abs").u8string();
+        RC_PURE(generic_path(resolve_release_keygen_dir({}, "/ws", "/cwd")) == "/ws/.work/keys/release", "default keygen dir from workspace mismatch");
+        RC_PURE(generic_path(resolve_release_keygen_dir("", "", "/cwd")) == "/cwd/.work/keys/release", "default keygen dir from cwd mismatch");
+        RC_PURE(generic_path(resolve_release_keygen_dir(abs_keys, "/ws", "/cwd")) == generic_path(abs_keys), "explicit absolute keygen dir mismatch");
+        RC_PURE(generic_path(resolve_release_keygen_dir(" rel/keys ", "/ws", "/cwd")) == "/cwd/rel/keys", "relative keygen dir must resolve against cwd");
+        RC_PURE(generic_path(resolve_release_keygen_dir("", "relws", "/cwd")) == "/cwd/relws/.work/keys/release", "relative workspace keygen dir mismatch");
         RC_PURE(path_is_within("/relink/sdk/x", "/relink") && path_is_within("/relink", "/relink"), "path_is_within prefix/equal mismatch");
         RC_PURE(!path_is_within("/relink2/x", "/relink") && !path_is_within("/other", "/relink"), "path_is_within sibling must not match");
         RC_PURE(!path_is_within("", "/relink") && !path_is_within("/x", ""), "path_is_within empty must be false");
