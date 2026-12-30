@@ -109,3 +109,11 @@
 - **Manifest 编辑器外观变化**：ASCII `mod.ini` 编辑态改为等宽字体（此前为正文体）；`高亮预览` 为新增按钮；`已修改` 胶囊按已保存基线显示。
 - **QA 注入仅覆盖编辑器键位/工具栏路径**：`-DRM_WB_QA` 仅用于本批离屏回归，不随默认构建发布；未做真实桌面窗口/Windows/macOS 交互验证（仅 Linux offscreen + 系统 SDL3 3.4.22）；`--ports` 因本机无 Monster-Ports 检出未运行（Ports 代码未改）；未改 Relink，也未做真实 Windows CI 复跑（新增 C++ 仅标准 C++17/ImGui/SDL 与 vendored 头文件；`ImGui::GetInputTextState` 为 vendored 1.92.8 内部 API，升级 ImGui 时需复验 `ReloadUserBufAndMoveToEnd` 行为）。
 - 未做：编辑区高亮 overlay/实时着色、多光标/查找替换、自动缩进/括号匹配、差异视图、撤销历史持久化、预览内复制、行号点击跳转、LSP/补全；这些均在本批范围之外。
+
+## 合并后验证与跨平台 CI（提交 `8938211`，临时镜像 `MEKCCK/rm-tools-ci`，已删）
+
+- 合并到 `main`（同时含内容构建器 amulet/预设批 + 密钥轮换证据）后重建 `.work/build-final` 并复核：`--self-test --relink <abs Relink> --workspace <abs Relink>/sdk/runtime-mod/examples` → `... builder_fields=ok coexist=ok overview=ok editor=ok highlight=ok`；`--self-test --ports <abs Monster-Ports src>` 同 token 且 `ports=6 ports_check=ok ports_render=ok ports_cmd=ok`；`--self-test-authoring` `mods=19 ready=19 ... problems=0`；`--self-test-locale` `languages=2 preview=6 write=false`；`--self-test-install` 通过；`--tab files --select hello-f1 --file main.lua --file-preview` 离屏 rc0。
+- 注意：`--ports` 自检的 live `build --dry-run` 会以 Monster-Ports 检出为 cwd 并传 `--sdk <relink>/runtime`；若 `--relink`/`--workspace` 传相对路径会解析到 ports cwd 下而报 `--sdk directory not found`——使用绝对路径（CI/正常启动默认绝对路径）即通过；这不是本批引入的问题（既有一致行为），已在限制中记录。
+- `RM tools tests` run **`52742769824`**：**6/6 success**（ubuntu/windows × Python 3.10/3.12/3.13；**624 tests**）。
+- `RM Workbench build` run **`52742769900`**：**ubuntu-latest + windows-latest 均 success**（新 `undo_stack.h`/`syntax_highlight.h` + 编辑器/Manifest 改动在 MSVC/FetchContent SDL3 3.4.18 上构建 + `--self-test` 通过，含 `editor=ok highlight=ok`）。
+- 本地 `python3 -m unittest discover -s tests`：**624 tests OK（32 skipped）**；未在真实 Windows/macOS 桌面交互目视验证（仅 CI 构建/自检）；编辑区实时高亮 overlay/复制/查找/持久化历史未做；临时仓库已删。

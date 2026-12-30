@@ -177,3 +177,8 @@ English suggestion:
 
 - 新增 [`docs/evidence/2026-12-30-content-amulet-presets.md`](2026-12-30-content-amulet-presets.md)（支持/不支持矩阵、精确字段来源、真实 `rmod_check`/Lua 输出、限制、`monster`/`controller` 阻塞点、推荐 README/ROADMAP 文字）。
 - 前序证据 [`docs/evidence/2026-12-30-content-builders.md`](2026-12-30-content-builders.md) 中 `amulet`/预设“不提供”的条目由本轮更新；其余（`custom=true`、原生 quest/map/recipe、原生 monster 拒绝、controller）结论仍有效。
+
+## 合并后跨平台 CI（提交 `8938211`，临时镜像 `MEKCCK/rm-tools-ci`，已删）
+
+- 合并 `feat/content-amulet` + `feat/source-editor` 后：`RM tools tests` run **`52742769824`** **6/6 success**（ubuntu/windows × Python 3.10/3.12/3.13；**624 tests**）；`RM Workbench build` run **`52742769900`** **ubuntu-latest + windows-latest 均 success**。
+- 本地默认 624 tests OK（32 skipped）；设 `MHGUXX_RELINK` 624 OK（0 skipped）；真实 `rmod_check`/`mhgu.lua` mock-host 结果见上文；临时仓库已删。
