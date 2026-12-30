@@ -679,7 +679,7 @@ python3 -B -m rmtool explain --check .work/tutorial/broken/lua-demo --json --rel
 
 ### 5.2 Workbench：图形界面里的同一套流程
 
-`workbench/` 提供 C++17 + Dear ImGui + SDL3 的 **RM Workbench**（14 个标签页，视觉顺序：清单、检查、加载计划、审计、体检、源码、本地化、构建、打包、API 目录、移植工具、运行、诊断、发布）。它通过 `python -m rmtool ... --json` 调本仓库 CLI，不复制 SDK 规则；构建与运行方式见 [workbench/README.md](../workbench/README.md)：
+`workbench/` 提供 C++17 + Dear ImGui + SDL3 的 **RM Workbench**（15 个标签页，视觉顺序：清单、检查、加载计划、审计、体检、源码、本地化、构建、打包、API 目录、移植工具、运行、诊断、发布、共存；`--tab 14`/`coexist` 为 2026-12-30 新增只读共存页，诊断新增工作区总览子页，构建单条表单支持本地化/多级/style）。它通过 `python -m rmtool ... --json` 调本仓库 CLI，不复制 SDK 规则；构建与运行方式见 [workbench/README.md](../workbench/README.md)：
 
 ```sh
 cmake -S workbench -B build-workbench -G Ninja -DCMAKE_BUILD_TYPE=Release -DRM_USE_SYSTEM_SDL3=ON
@@ -700,7 +700,7 @@ cmake --build build-workbench -j 8
 | 第 9 步 Ports | **移植工具**页：registry 表格、Check/Render、Build/Menu/Map-port 三个表单与 `Fill`/`Validate`（`--dry-run` 预检）/`Run`；**Validate** 只预检、不执行构建 |
 
 - Workbench 的发布页**只读评审**不写 `dist/`、`.rmod`、`release.json`、`RELEASE.md` 或 `index.json`；真正的打包/索引/安装/CI 写入由对应页的显式按钮或 CLI 完成。源码页编辑、本地化写入、构建生成等也都有显式操作/确认。
-- 启动参数：`--relink`/`--workspace`/`--ports`/`--rmtool-root`/`--tab NAME|N`/`--select MOD`；`--self-test` 无窗口自检覆盖 catalog/inspect/check/audit/explain/locale/deps/release/keygen+signed pack/verify/install/launch/builder 以及（有 `--ports` 时）ports 检查；`--self-test-authoring`、`--self-test-locale`、`--self-test-install` 分别覆盖模板/依赖、本地化、安装回滚。Workbench 的构建、启动参数、自检（当前源码/README 含 `ci=ok`、Ports 表单 `Validate` 干跑等）与截图见 [workbench/README.md](../workbench/README.md) 与 M4 evidence（[2026-12-30-m4-distribution-ci.md](evidence/2026-12-30-m4-distribution-ci.md)）；**本次教程验证没有重新构建/交互运行 Workbench**，界面细节以更新后的 `workbench/README.md` 为准。
+- 启动参数：`--relink`/`--workspace`/`--ports`/`--rmtool-root`/`--tab NAME|N`（数字视觉顺序 0..14）/`--select MOD`/`--overview`（诊断总览自动批量运行）/`--builder-demo item|armor|weapon|style`（构建表单演示预填，不写文件）；`--self-test` 无窗口自检覆盖 catalog/inspect/check/audit/explain/locale/deps/release/keygen+signed pack/verify/install/launch/builder（含本地化/多级/style 与错误路径）/coexist/overview 以及（有 `--ports` 时）ports 检查；`--self-test-authoring`、`--self-test-locale`、`--self-test-install` 分别覆盖模板/依赖、本地化、安装回滚。Workbench 的构建、启动参数、自检（当前源码/README 含 `ci=ok`、Ports 表单 `Validate` 干跑等）与截图见 [workbench/README.md](../workbench/README.md) 与 M4 evidence（[2026-12-30-m4-distribution-ci.md](evidence/2026-12-30-m4-distribution-ci.md)）；**本次教程验证没有重新构建/交互运行 Workbench**，界面细节以更新后的 `workbench/README.md` 为准。
 - **验证边界**：本教程的命令行步骤都在终端实测；Workbench 的界面/自检/截图由仓库既有证据与 `workbench/README.md` 记录，本次教程验证没有重新构建或交互点击 Workbench（详见[已知限制](#12-已知限制与文档差异--known-limits-and-doc-differences)）。以 `workbench/README.md` 的当前说明为准。
 
 **English:** `check --json` groups matching advice into `hints` (topic IDs); `explain --check MOD` prints each message with matched topics and `cause/fix/see`, `explain --list` lists all 19 topics, `explain <raw text>` and `explain --json` work standalone; exit code follows `rmod_check`. Workbench exposes the same flow in 14 tabs: Builder (single entry / templates / JSON batch), Check/Audit/Inspect, Load plan, Locales, Diagnostics (Explain/Locale/Deps), Release (read-only review plus explicit Index / Install-from-index / Author-CI sections), Pack, API Catalog (Copy/Insert snippet), Ports (forms + Validate dry-runs), Files and Run (install/launch/log). See `workbench/README.md` for flags, self-tests and limits; this tutorial's CLI steps were tested, the GUI was not rebuilt/re-clicked here.
