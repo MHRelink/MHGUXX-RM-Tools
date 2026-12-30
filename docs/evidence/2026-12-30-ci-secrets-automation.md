@@ -18,7 +18,7 @@
 - `tests/test_ci_keys.py`（新增，32 tests）：PATH 上 fake `gh`（POSIX shim / Windows `gh.cmd`，记录 argv/stdin/`GH_PROMPT_DISABLED`，维护 JSON secret 状态）覆盖 keys/secrets 全部路径；有 Relink 检出时用 `ci keys` 产物实跑上游 `rmod_pack.py pack --ed25519-key`/`verify --ed25519-pub`。
 - `docs/AUTHORING.md`：`ci init` 中英文段补充 `ci keys`/`ci secrets`；签名章节新增「自动配置密钥与 secrets」小节（命令/JSON/退出码/脱敏/限制）；轮换/吊销步骤加入自动化命令并保留手工路径；验证与边界补充 `test_ci_keys` 与真实验证；英文摘要同步。
 - `docs/TUTORIAL.md`：依赖表补 `cryptography`（`ci keys`/`ci secrets`）与 `gh` 行；7.4 更新真实 Actions 三态/轮换/自动化验证状态；新增 7.5「自动配置 CI 签名密钥与 secrets」命令块 + 真实输出摘要 + 真实 run 结果；英文摘要同步。
-- `docs/evidence/2026-12-30-ci-secrets-automation.md`：本文件。
+- `2026-12-30-ci-secrets-automation.md`：本文件。
 
 ## 2. 本地验证
 
@@ -121,7 +121,7 @@ revoke #2: ok=true action=revoke deleted=[] already_absent=[both] verified=true 
 
 **README.md（测试/模块/证据行）**：
 
-> `tests/test_ci_keys.py` 32 tests（`ci keys`/`ci secrets`：fake `gh` on PATH 记录 argv/stdin、set/status/revoke/dry-run/JSON schema/缺 gh/401/403/404/部分失败/不配套密钥/脱敏/旧版 gh 回退；`ci keys` 产物接真实上游 `pack`/`verify`）；全量 **680 tests**（基线 648 + 32；默认 41 skipped，`MHGUXX_RELINK` 环境 680 全通过）；`rmtool/ci.py` 说明补 `ci keys`/`ci secrets`；证据 [`evidence/2026-12-30-ci-secrets-automation.md`](docs/evidence/2026-12-30-ci-secrets-automation.md)。
+> `tests/test_ci_keys.py` 32 tests（`ci keys`/`ci secrets`：fake `gh` on PATH 记录 argv/stdin、set/status/revoke/dry-run/JSON schema/缺 gh/401/403/404/部分失败/不配套密钥/脱敏/旧版 gh 回退；`ci keys` 产物接真实上游 `pack`/`verify`）；全量 **680 tests**（基线 648 + 32；默认 41 skipped，`MHGUXX_RELINK` 环境 680 全通过）；`rmtool/ci.py` 说明补 `ci keys`/`ci secrets`；证据 [`evidence/2026-12-30-ci-secrets-automation.md`](2026-12-30-ci-secrets-automation.md)。
 
 **docs/ROADMAP.md（「仍待做」中的密钥泄露吊销自动化项）**：
 
