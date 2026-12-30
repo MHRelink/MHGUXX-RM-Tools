@@ -1,8 +1,10 @@
 """Build one Lua mod from a JSON list of content declarations, publishing only on SDK success.
 
 Supports item/armor/weapon, static/custom style, metadata-only
-quest/map/monster/recipe and native quest/map/recipe rows (batch-only for
-native recipes: they need a native weapon in the same batch).
+quest/map/monster/recipe, native quest/map/recipe rows (batch-only for
+native recipes: they need a native weapon in the same batch), native ``amulet``
+bundles and RM content presets (``effect_preset``/``trait_preset``); armor
+entries may bind presets/templates through ``effects``/``traits``.
 """
 
 from __future__ import annotations
@@ -40,9 +42,13 @@ _LEVEL_FIELDS = {
 }
 _FIELDS = {
     "item": {"icon_type", "rarity", "sell_price", "max_carry"},
-    "armor": {"part", "model_id", "price", "defense", "shop"},
+    "armor": {"part", "model_id", "price", "defense", "shop", "effects", "traits"},
     "weapon": {"weapon_kind", "model_id", "price", "rarity"} | set(_LEVEL_FIELDS),
 }
+
+#: Native bundle/preset entry types: no native integer ID, no catalog metadata.
+_AMULET_FIELDS = {"type", "content_key", "key", "native"}
+_PRESET_FIELDS = {"type", "content_key", "key", "template", "preset", "params"}
 
 # New metadata/native declaration types (no legacy native integer ID; map/quest/recipe
 # accept a native row under ``native``).
@@ -94,7 +100,15 @@ def add_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentParse
             "{kind, target, materials, level?, to?} (recipe native needs a native weapon entry in the same batch). "
             "Monster native rows are not supported (metadata-only). Metadata fields: content_id (0x100..0xffff), "
             "category/slot/size/kind, base_id/rarity/price/slots/level/defense/attack/duration/count/grade/rank/stack; "
-            "metadata recipe requires kind (shop|forge|upgrade|derive) plus optional target/item/price/materials."
+            "metadata recipe requires kind (shop|forge|upgrade|derive) plus optional target/item/price/materials. "
+            "Native bundle type: amulet with native {tiers, skill_pools, slot_pools} (tier id 11..255, tier name/details/"
+            "price/rarity; skill pool 0..7 with pool/skill_type/min_value/max_value; slot pool 0..3 with exactly 4 probs "
+            "summing <= 100; multiple amulet entries merge into one amulets object). Content preset types: effect_preset, "
+            "trait_preset: content_key/key (or default <mod>:<type>/<n>) is the preset name; template xor preset "
+            "(builtin mhgu:* templates or provider mod names); optional non-empty params object; multiple entries merge "
+            "into one effect_presets/trait_presets map. Armor entries accept optional effects/traits arrays of "
+            "preset/template name strings or {template, preset, params} objects (effect strings are presets; trait "
+            "strings are trait presets first, then templates)."
         ),
     )
     parser.add_argument(
@@ -144,6 +158,33 @@ def _validate_fields(obj: dict[str, Any], allowed: set[str], required: set[str])
         elif key == "shop":
             if not isinstance(value, bool):
                 raise ContentError("shop must be a boolean")
+        elif key in {"effects", "traits"}:
+            if value is None:
+                continue
+            if not isinstance(value, list):
+                raise ContentError(f"{key} must be an array of binding names/objects or null: {value!r}")
+            for index, item in enumerate(value, 1):
+                item_label = f"{key}[{index}]"
+                if isinstance(item, str):
+                    if "\x00" in item:
+                        raise ContentError(f"{item_label} must not contain NUL")
+                    continue
+                if not isinstance(item, dict):
+                    raise ContentError(
+                        f"{item_label} must be a preset/template name string or a {{template|preset, params?}} "
+                        f"object: {item!r}"
+                    )
+                unknown = sorted(set(item) - set(content.BINDING_FIELDS))
+                if unknown:
+                    raise ContentError(
+                        f"{item_label}: unknown field(s): {', '.join(unknown)} "
+                        f"(allowed: {', '.join(sorted(content.BINDING_FIELDS))})"
+                    )
+                for field in ("template", "preset"):
+                    if field in item and item[field] is not None and not isinstance(item[field], str):
+                        raise ContentError(f"{item_label}.{field} must be a string or null: {item[field]!r}")
+                if "params" in item and item["params"] is not None and not isinstance(item["params"], dict):
+                    raise ContentError(f"{item_label}.params must be an object or null: {item['params']!r}")
         elif key != "entries" and type(value) is not int:
             raise ContentError(f"{key} must be an integer")
 
@@ -388,6 +429,105 @@ def _new_entry(mod_id: str, row: dict[str, Any], index: int) -> Declaration:
     )
 
 
+def _bundle_key(mod_id: str, row: dict[str, Any], kind: str, index: int) -> str:
+    """Resolve the logical content key for an amulet/preset entry (default ``<mod>:<type>/<n>``)."""
+    if "id" in row:
+        detail = (
+            "tier IDs live inside native.tiers[].id"
+            if kind == content.AMULET_TYPE
+            else "the content key IS the preset name"
+        )
+        raise ContentError(
+            f"{kind} entries have no native integer id field ({detail}); use content_key/key or omit it for the "
+            f"default <mod>:{kind}/<n> key"
+        )
+    if "key" in row:
+        if "content_key" in row:
+            raise ContentError(f"{kind} entries accept only one of content_key or key")
+        row["content_key"] = row.pop("key")
+    if "content_key" in row:
+        raw_key = row["content_key"]
+        if not isinstance(raw_key, str) or "\x00" in raw_key:
+            raise ContentError(f"{kind} content_key must be a string without NUL: {raw_key!r}")
+    if "content_key" not in row:
+        row["content_key"] = content.default_content_key(mod_id, f"{kind}/{index}")
+    return row["content_key"]
+
+
+def _amulet_entry(mod_id: str, row: dict[str, Any], index: int) -> Declaration:
+    """Build one native ``amulets`` bundle declaration (``native = {tiers, skill_pools, slot_pools}``)."""
+    kind = content.AMULET_TYPE
+    row = row.copy()
+    for field in ("name", "description", "name_locales", "description_locales"):
+        if field in row and row[field] not in (None, ""):
+            raise ContentError(
+                "amulet entries have no top-level display name/description; tier name/details live in "
+                "native.tiers[].name and native.tiers[].details"
+            )
+    if "metadata" in row or "content_id" in row:
+        raise ContentError(
+            "amulets have no catalog metadata (content_id etc.); tier metadata lives in native.tiers[] and the bundle "
+            "is submitted through mhgu.native_rows"
+        )
+    native = row.pop("native", None)
+    if native is None:
+        raise ContentError(
+            "amulet entries require a native object: native = {tiers?, skill_pools?, slot_pools?} "
+            "(at least one non-empty section; tier ids 11..255)"
+        )
+    if not isinstance(native, dict):
+        raise ContentError(f"amulet native must be an object with tiers/skill_pools/slot_pools: {native!r}")
+    content_key = _bundle_key(mod_id, row, kind, index)
+    unknown = sorted(set(row) - _AMULET_FIELDS)
+    if unknown:
+        raise ContentError(
+            f"amulet entry: unknown field(s): {', '.join(unknown)} (allowed: {', '.join(sorted(_AMULET_FIELDS))})"
+        )
+    return content.declaration(mod_id, ctype=kind, native_id=None, content_key=content_key, native=native)
+
+
+def _preset_entry(mod_id: str, row: dict[str, Any], index: int) -> Declaration:
+    """Build one RM content preset declaration (``effect_preset``/``trait_preset``)."""
+    kind = row["type"]
+    row = row.copy()
+    for field in ("name", "description", "name_locales", "description_locales"):
+        if field in row and row[field] not in (None, ""):
+            raise ContentError(
+                f"{kind} entries have no display name/description; the preset name is content_key/key "
+                "(default <mod>:<type>/<n>)"
+            )
+    if "metadata" in row or "content_id" in row:
+        raise ContentError(
+            f"{kind} has no catalog metadata (content_id etc.); presets are only named {{template|preset, params?}} "
+            "references registered through effect_presets/trait_presets"
+        )
+    if "native" in row:
+        raise ContentError(
+            f"{kind} takes template/preset/params fields, not a native object (the native preset row is generated "
+            "automatically; for amulet bundles use type amulet)"
+        )
+    content_key = _bundle_key(mod_id, row, kind, index)
+    unknown = sorted(set(row) - _PRESET_FIELDS)
+    if unknown:
+        raise ContentError(
+            f"{kind} entry: unknown field(s): {', '.join(unknown)} (allowed: {', '.join(sorted(_PRESET_FIELDS))})"
+        )
+    for field in ("template", "preset"):
+        if field in row and row[field] is not None and not isinstance(row[field], str):
+            raise ContentError(f"{kind} {field} must be a string or null: {row[field]!r}")
+    if "params" in row and row["params"] is not None and not isinstance(row["params"], dict):
+        raise ContentError(f"{kind} params must be a JSON object or null: {row['params']!r}")
+    return content.declaration(
+        mod_id,
+        ctype=kind,
+        native_id=None,
+        content_key=content_key,
+        template=row.get("template"),
+        preset=row.get("preset"),
+        params=row.get("params"),
+    )
+
+
 def _entry(mod_id: str, raw: Any, style_index: int = 1, new_index: int = 1) -> Declaration:
     if not isinstance(raw, dict):
         raise ContentError("expected an object")
@@ -395,6 +535,10 @@ def _entry(mod_id: str, raw: Any, style_index: int = 1, new_index: int = 1) -> D
     kind = row.get("type")
     if kind in content.METADATA_TYPES:
         return _new_entry(mod_id, row, new_index)
+    if kind == content.AMULET_TYPE:
+        return _amulet_entry(mod_id, row, new_index)
+    if kind in content.PRESET_TYPES:
+        return _preset_entry(mod_id, row, new_index)
     if kind not in content.CONTENT_TYPES:
         raise ContentError("type must be one of: " + ", ".join(content.BUILDER_TYPES))
     if kind == content.STYLE_TYPE:
@@ -425,7 +569,7 @@ def read_spec(path: Path) -> tuple[dict[str, str], list[Declaration]]:
     slots: dict[tuple[str, int, int | None], int] = {}
     armor: dict[int, int] = {}
     styles = 0
-    new_counts = {kind: 0 for kind in content.METADATA_TYPES}
+    new_counts = {kind: 0 for kind in content.METADATA_TYPES + content.NATIVE_BUNDLE_TYPES}
     for i, raw in enumerate(rows):
         try:
             raw_type = raw.get("type") if isinstance(raw, dict) else None
@@ -489,6 +633,9 @@ def read_spec(path: Path) -> tuple[dict[str, str], list[Declaration]]:
             content.validate_recipe_refs(entry, by_key)
         except ContentError as exc:
             raise ContentError(f"entries[{i}]: {exc}") from exc
+    # Merge/validate amulet bundles, preset chains and armor effects/traits
+    # references across entries (one native_rows object per key per batch).
+    content.validate_native_bundle(entries)
     return spec, entries
 
 

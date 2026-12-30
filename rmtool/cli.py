@@ -531,6 +531,16 @@ def _parse_required_species(raw: str) -> int | list[int]:
     return values[0] if len(values) == 1 else values
 
 
+def _parse_name_list(flag: str, raw: str | None) -> list[str] | None:
+    """Parse a comma-separated binding-name list (``--effects``/``--traits``)."""
+    if raw is None or not raw.strip():
+        return None
+    tokens = [part.strip() for part in raw.split(",")]
+    if any(not token for token in tokens):
+        raise content_mod.ContentError(f"{flag} has an empty value in comma-separated list: {raw!r}")
+    return tokens
+
+
 def _parse_unlock(raw: str) -> dict[str, object]:
     token = raw.strip()
     if token in ("always", "locked"):
@@ -573,6 +583,58 @@ def cmd_content_new(args: argparse.Namespace) -> int:
             metadata["content_id"] = args.content_id
         native_arg = None
         native_id_arg: int | None = args.native_id
+        effects_arg = None
+        traits_arg = None
+        template_arg = None
+        preset_arg = None
+        params_arg = None
+        if ctype == content_mod.AMULET_TYPE:
+            native_id_arg = None
+            if args.native_id is not None:
+                raise content_mod.ContentError(
+                    "--id is not a native row ID for amulet: tiers carry their own native tier IDs 11..255 inside "
+                    "native.tiers[].id; the content key is only a local label"
+                )
+            if args.native:
+                raise content_mod.ContentError(
+                    "--native is not used for amulet: pass --amulet-file FILE with the amulets bundle "
+                    "{tiers, skill_pools, slot_pools} (tier IDs live in native.tiers[].id)"
+                )
+            if args.amulet_file is None:
+                raise content_mod.ContentError(
+                    "--amulet-file FILE is required for --type amulet (JSON object with tiers/skill_pools/slot_pools)"
+                )
+            native_arg = _read_json_file("--amulet-file", args.amulet_file)
+        elif ctype in content_mod.PRESET_TYPES:
+            native_id_arg = None
+            if args.native_id is not None:
+                raise content_mod.ContentError(
+                    f"--id is not used for {ctype}: the preset name is the content key (--content-key/key); "
+                    "the native preset row is generated automatically"
+                )
+            if args.native:
+                raise content_mod.ContentError(
+                    f"--native is not used for {ctype}: pass --template NAME or --preset NAME (plus optional --params JSON); "
+                    "the native preset row is generated automatically"
+                )
+            template_arg = args.template
+            preset_arg = args.preset
+            if args.params is not None:
+                params_arg = _parse_json_arg("--params", args.params)
+                if not isinstance(params_arg, dict):
+                    raise content_mod.ContentError("--params must be a JSON object of template parameters")
+        else:
+            if args.amulet_file is not None:
+                raise content_mod.ContentError("--amulet-file is only valid with --type amulet")
+            if args.template is not None or args.preset is not None or args.params is not None:
+                raise content_mod.ContentError(
+                    "--template/--preset/--params are only valid with --type effect_preset or --type trait_preset"
+                )
+        if ctype == "armor":
+            effects_arg = _parse_name_list("--effects", args.effects)
+            traits_arg = _parse_name_list("--traits", args.traits)
+        elif args.effects is not None or args.traits is not None:
+            raise content_mod.ContentError("--effects/--traits are only valid with --type armor")
         if ctype in content_mod.METADATA_TYPES:
             native_id_arg = None
             if args.native:
@@ -686,6 +748,11 @@ def cmd_content_new(args: argparse.Namespace) -> int:
             sync=args.sync,
             metadata=metadata or None,
             native=native_arg,
+            effects=effects_arg,
+            traits=traits_arg,
+            template=template_arg,
+            preset=preset_arg,
+            params=params_arg,
         )
     except content_mod.ContentError as exc:
         _print_error(str(exc))
@@ -1396,13 +1463,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = csub.add_parser(
         "new",
-        help="create a Lua content mod for item/armor/weapon/style/custom style/quest/map/monster/recipe and run rmod_check",
+        help="create a Lua content mod for item/armor/weapon/style/custom style/quest/map/monster/recipe/amulet/effect_preset/trait_preset and run rmod_check",
     )
     _add_common_relink(p)
     p.add_argument("mod_id", metavar="MOD_ID", help="mod id (directory name / [mod] id)")
     p.add_argument(
         "--type", choices=content_mod.BUILDER_TYPES, required=True,
-        help="content type (item/armor/weapon/style; quest/map/monster/recipe; style --custom for custom=true)",
+        help="content type (item/armor/weapon/style; quest/map/monster/recipe; amulet native bundle; effect_preset/trait_preset RM content presets; style --custom for custom=true)",
     )
     p.add_argument("--id", dest="native_id", type=int, default=None, metavar="NATIVE_ID",
                    help="native game ID (required for item/armor/weapon: item 2991..65534, armor 1287..65535, weapon data_id 256..65535; "
@@ -1462,6 +1529,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--native", action="store_true",
                    help="quest/map: emit a native row instead of metadata-only (map: --id + --areas; quest: --quest-id, --category, --star, --group); "
                         "recipe native rows require `content batch` with a native weapon")
+    p.add_argument("--amulet-file", metavar="FILE",
+                   help="amulet: JSON file with the native amulets bundle {tiers?, skill_pools?, slot_pools?} "
+                        "(required for --type amulet; tier id 11..255 + name, optional details/price/rarity; "
+                        "skill pools need pool 0..7 + skill_type/min_value/max_value; slot pools need pool 0..3 + 4 probs summing <= 100)")
+    p.add_argument("--template", metavar="NAME",
+                   help="effect_preset/trait_preset: provider template name (XOR --preset); mhgu:* names must be a known builtin template "
+                        "(effects: draw_group/material_anim/bone_gimmick/sound_bank/particle; traits: bladescale/evade_reload/chaotic_affinity/deviant_gauge/enhanced_close_coating); "
+                        "other names must be provided by another mod")
+    p.add_argument("--preset", metavar="NAME",
+                   help="effect_preset/trait_preset: base RM content preset name in the same store (XOR --template; not the `rmtool preset` snippet library)")
+    p.add_argument("--params", metavar="JSON",
+                   help="effect_preset/trait_preset: optional JSON object of template parameters (no null/empty objects; numbers within +/-4294967295)")
+    p.add_argument("--effects", metavar="NAME[,NAME...]",
+                   help="armor: comma-separated effect binding names emitted in the native row's effects[] (bare names are effect preset refs; "
+                        "use `content batch` JSON for detailed {template, preset, params} bindings)")
+    p.add_argument("--traits", metavar="NAME[,NAME...]",
+                   help="armor: comma-separated trait binding names emitted in the native row's traits[] (Auto: trait preset first, then template, e.g. mhgu:bladescale)")
     p.add_argument("--content-id", dest="content_id", type=_auto_int, default=None, metavar="ID",
                    help="metadata/native quest/map/monster/recipe: catalog content_id 0x100..0xffff (auto-allocated 0x7000..0xffff when omitted)")
     p.add_argument("--meta", action="append", default=[], metavar="KEY=VALUE",
