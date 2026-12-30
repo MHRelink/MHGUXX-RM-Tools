@@ -40,3 +40,9 @@
 - `--sign` 工作流不改默认无 secret 工作流；`pull_request_target` 未使用；未实现自动密钥轮换/密钥托管；指纹锚定为文档流程，CLI 不强制校验外部指纹。
 - 文档：`README.md` / `docs/ROADMAP.md`（ci 说明、仍待做移除「CI 签名示例可执行化」等）按 lead 安排**未改**，合并后统一补；`docs/TUTORIAL.md` 未改。
 - worktree `.work/ci-signing` 分支 `feat/ci-signing` 保留供 cherry-pick；合并时只需 `rmtool/ci.py`、`rmtool/cli.py`、`tests/test_ci.py`、`docs/AUTHORING.md`、本 evidence 文件（无图片）；与 UI 分支改动文件无重叠（除 README/ROADMAP 未触碰）。
+
+## 跨平台 CI（提交 `512375b`，临时镜像 `MEKCCK/rm-tools-ci`，已删）
+
+- `RM tools tests` run **`52713261618`**：**6/6 success**（ubuntu/windows × Python 3.10/3.12/3.13；**550 tests**，含 `test_ci` 23）。
+- `RM Workbench build` run **`52713261551`**：**ubuntu-latest + windows-latest 均 success**（含 UI 重做后构建 + `--self-test`）。
+- 临时仓库已删除；本地全量 550 tests 通过；真实 GitHub Actions 带 secrets 的三态（无 secret/单 secret/双 secret）仍未在作者仓库实跑，见上文限制。
