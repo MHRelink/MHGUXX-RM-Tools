@@ -232,6 +232,45 @@ class ExplainHintTests(unittest.TestCase):
                 self.assertEqual([h["id"] for h in hints], [topic["id"]])
                 self.assertEqual(hints[0]["fix_en"], explain._FIX_EN[topic["id"]])
 
+    def test_tier_provides_and_alias_topics(self) -> None:
+        cases = {
+            "mod.ini: [mod] provides is empty": "bad-provides",
+            "mod.ini: [mod] provides has bad alias 'bad!alias' (use [A-Za-z0-9._-], up to 48 chars)": "bad-provides",
+            "mod.ini: [mod] provides alias 'x' duplicates mod id": "bad-provides",
+            "too many [mod] provides aliases (17; max 16)": "bad-provides",
+            "mod.ini: required dependency alias 'shared-lib' has no loadable provider: bad: invalid version 'nope'": "deps-alias",
+            "mod.ini: conflicts with alias 'shared-bad' (provider bad 1.0.0, range >=1.0.0)": "deps-alias",
+            "mod.ini: [load_order] after references this mod itself via alias 'loop' (ignored)": "deps-alias",
+            "mod.ini: [dependencies] 'x' refers to this mod itself (alias)": "deps-alias",
+            "mod.ini: [recommends] 'rec-bad' needs >=2.0.0, sibling is 1.0.0 (advisory only)": "deps-advisory",
+            "mod.ini: [soft_conflicts] conflicts with sibling 'rival' version 2.0.0 (range >=1.0.0); advisory only, runtime warns and continues": "deps-advisory",
+            "mod.ini: [suggests] 'hint-lib' * is not in a sibling mod folder or provided as an alias (hint; advisory only)": "deps-advisory",
+            "mod.ini: [soft_conflicts] target alias 'old-hud' has no loadable provider: old: invalid manifest; no soft conflict (advisory only)": "deps-advisory",
+            "mod.ini: [dependencies] 'x' refers to this mod itself": "deps",
+            "mod.ini: dependency cycle: a -> b -> a (a requires b; b requires a)": "deps",
+            "dependency/load-order cycle among: a, b (a requires b; b requires a)": "deps",
+            "mod.ini: duplicate dependency entry 'lib'": "deps",
+            "mod.ini: unknown section [recommends]": "bad-section",
+        }
+        for message, expected in cases.items():
+            with self.subTest(message=message):
+                matches = explain.explain(message)
+                self.assertTrue(matches, message)
+                self.assertEqual(matches[0]["id"], expected, [(m["id"], m["score"]) for m in matches])
+                hints = explain.check_hints([message])
+                self.assertEqual([h["id"] for h in hints], [expected])
+                self.assertTrue(hints[0]["fix_en"].strip())
+        # Bad provides/tier messages map to the specific topic first (never bad-manifest first).
+        for message, expected in (
+            ("mod.ini: [mod] provides has bad alias 'bad!alias'", "bad-provides"),
+            ("mod.ini: [mod] provides alias 'x' duplicates mod id", "bad-provides"),
+            ("too many [mod] provides aliases (17; max 16)", "bad-provides"),
+            ("mod.ini: unknown section [recommends]", "bad-section"),
+            ("mod.ini: [recommends] 'x' >=1.0.0 is not in a sibling mod folder or provided as an alias (advisory only)", "deps-advisory"),
+        ):
+            with self.subTest(message=message):
+                self.assertEqual(explain.explain(message)[0]["id"], expected)
+
     def test_explain_check_reports_new_topics(self) -> None:
         with tempfile.TemporaryDirectory(prefix="rmtool-explain-", dir=str(TMP_ROOT)) as tmp:
             root = Path(tmp) / "Relink"

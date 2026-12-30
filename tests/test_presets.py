@@ -144,6 +144,7 @@ KNOWN_RMTOOL_COMMANDS = {
     "content",
     "ports",
     "deps",
+    "load-plan",
     "preset",
 }
 
@@ -862,7 +863,10 @@ class PresetContentTests(unittest.TestCase):
         self.assertIn("rmtool explain \"unknown event 'game.foo'\"", body)
         self.assertIn("rmtool explain --list", body)
         notes = "\n".join(presets.get_preset("workflow-explain")["notes"])
-        for topic in ("bad-game", "bad-api", "bad-version", "bad-id", "bad-kind", "bad-section", "bad-manifest", "bad-entry", "locale", "deps", "not-found"):
+        for topic in (
+            "bad-game", "bad-api", "bad-version", "bad-id", "bad-kind", "bad-section", "bad-provides",
+            "bad-manifest", "bad-entry", "locale", "deps", "deps-alias", "deps-advisory", "not-found",
+        ):
             self.assertIn(topic, notes)
 
     def test_workflow_deps_preset(self) -> None:
@@ -876,7 +880,16 @@ class PresetContentTests(unittest.TestCase):
             "[dependencies]",
             "[optional_dependencies]",
             "[conflicts]",
+            "[recommends]",
+            "[suggests]",
+            "[soft_conflicts]",
             "[load_order]",
+            "provides",
+            "aliases",
+            "advisories",
+            "soft-conflict",
+            "alias-resolved",
+            "load-plan",
             "--siblings",
             "Exit codes: 0",
             "1 = errors",
@@ -885,6 +898,33 @@ class PresetContentTests(unittest.TestCase):
             "cycles",
             "rmod_list.py --check",
         ):
+            self.assertIn(needle, notes)
+        self.assertIn("rmtool load-plan {{mods_dir}}", body)
+
+    def test_manifest_tiers_provides_preset(self) -> None:
+        preset = presets.get_preset("manifest-tiers-provides")
+        self.assertEqual(preset["category"], "workflow")
+        self.assertEqual(preset["placeholders"], ["mod_id"])
+        body = preset["body"]
+        for needle in (
+            "[mod]",
+            "id = {{mod_id}}",
+            "provides = shared-ui, combat-core",
+            "[dependencies]",
+            "[optional_dependencies]",
+            "[conflicts]",
+            "[recommends]",
+            "[suggests]",
+            "[soft_conflicts]",
+            "[load_order]",
+            "base-lib = >=1.0.0, <2.0.0",
+        ):
+            self.assertIn(needle, body)
+        rendered = body_of("manifest-tiers-provides", {"mod_id": "demo-mod"})
+        self.assertIn("id = demo-mod", rendered)
+        self.assertNotIn("{{mod_id}}", rendered)
+        notes = "\n".join(preset["notes"])
+        for needle in ("hard required", "advisory only", "Exact mod id wins", "16", "advisories", "rmtool deps", "rmtool load-plan", "rmtool release"):
             self.assertIn(needle, notes)
 
     def test_workflow_run_in_game_preset(self) -> None:

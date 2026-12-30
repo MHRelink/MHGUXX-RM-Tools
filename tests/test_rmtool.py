@@ -855,6 +855,60 @@ class RMtoolTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn("no mods found", proc.stderr)
 
+    def test_deps_cli_tiers_provides_and_advisories(self) -> None:
+        root = self.tmp / "tier-mods"
+        self._mod_ini(root, "lib-a", version="1.0.0", extra="provides = shared-lib\n")
+        self._mod_ini(root, "nice", version="1.5.0", extra="provides = nice-lib\n")
+        self._mod_ini(root, "rival", version="2.0.0")
+        self._mod_ini(
+            root,
+            "user",
+            extra=(
+                "[dependencies]\nshared-lib = >=1.0.0\n"
+                "[recommends]\nnice-lib = >=1.0.0\n"
+                "[suggests]\nhint-lib = *\n"
+                "[soft_conflicts]\nrival = >=1.0.0\n"
+            ),
+        )
+        proc = self.run_tool("deps", str(root / "user"), "--json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        report = json.loads(proc.stdout)
+        self.assertIs(report["ok"], True)
+        self.assertEqual(report["aliases"], {"nice-lib": ["nice"], "shared-lib": ["lib-a"]})
+        self.assertEqual(report["mods"][0]["provides"], ["shared-lib"])
+        req = report["edges"][0]
+        self.assertEqual((req["to"], req["alias"], req["satisfied"], req["issue"]), ("shared-lib", True, True, None))
+        self.assertEqual(req["providers"], [{"id": "lib-a", "version": "1.0.0"}])
+        self.assertEqual([a["issue"] for a in report["advisories"]], [None, "suggests-missing"])
+        self.assertEqual([s["conflict"] for s in report["soft_conflicts"]], [True])
+        self.assertEqual([i["code"] for i in report["issues"]], ["soft-conflict", "suggests-missing"])
+        self.assertEqual(report["errors"], [])
+        self.assertEqual([w.split("[", 1)[1].split("]", 1)[0] for w in report["warnings"]], ["soft_conflicts", "suggests"])
+
+        proc = self.run_tool("deps", str(root / "user"))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for needle in (
+            "provides=shared-lib",
+            "aliases: 2",
+            "shared-lib -> lib-a",
+            "(alias, installed 1.0.0, providers: lib-a 1.0.0)",
+            "soft_conflicts: 1 (1 active)",
+            "[SOFT-CONFLICT] user -> rival",
+            "advisories: 2 (1 advisory)",
+            "[OK  ] recommends user -> nice-lib",
+            "[WARN] suggests user -> hint-lib",
+            "result: ok (0 errors, 2 warnings)",
+        ):
+            self.assertIn(needle, proc.stdout, needle)
+
+        # Unknown/old-only section list from the old tool: [recommends] is valid now.
+        self._mod_ini(root, "dup", extra="[dependencies]\nlib-a = *\n[recommends]\nlib-a = *\n")
+        proc = self.run_tool("deps", str(root), "--json")
+        self.assertEqual(proc.returncode, 1)
+        report = json.loads(proc.stdout)
+        self.assertIn("duplicate dependency entry 'lib-a'", "\n".join(report["errors"]))
+        self.assertFalse(any("unknown section" in e for e in report["errors"]))
+
     # ------------------------------------------------------------------ tests: M3 error explanations
 
     def test_check_hints_are_strong_bilingual_and_deduplicated(self) -> None:
@@ -877,6 +931,18 @@ class RMtoolTest(unittest.TestCase):
             "mod.ini: game '1.3.0' is not 1.4.0": "bad-game",
             "missing Lua entry 'main.lua'": "bad-entry",
             "mod.ini: dependency cycle: a -> b -> a": "deps",
+            "mod.ini: dependency cycle: a -> b -> a (a requires b; b requires a)": "deps",
+            "dependency/load-order cycle among: a, b (a requires b; b requires a)": "deps",
+            "mod.ini: [mod] provides is empty": "bad-provides",
+            "mod.ini: [mod] provides has bad alias 'bad!alias' (use [A-Za-z0-9._-], up to 48 chars)": "bad-provides",
+            "mod.ini: required dependency alias 'shared-lib' has no loadable provider: bad: invalid version 'nope'": "deps-alias",
+            "mod.ini: conflicts with alias 'shared-bad' (provider bad 1.0.0, range >=1.0.0)": "deps-alias",
+            "mod.ini: [recommends] 'rec-bad' needs >=2.0.0, sibling is 1.0.0 (advisory only)": "deps-advisory",
+            "mod.ini: [soft_conflicts] conflicts with sibling 'rival' version 2.0.0 (range >=1.0.0); advisory only, runtime warns and continues": "deps-advisory",
+            "mod.ini: [suggests] 'hint-lib' * is not in a sibling mod folder or provided as an alias (hint; advisory only)": "deps-advisory",
+            "mod.ini: unknown section [recommends]": "bad-section",
+            "mod.ini: [dependencies] 'x' refers to this mod itself": "deps",
+            "mod.ini: [dependencies] 'x' refers to this mod itself (alias)": "deps-alias",
             "locales/zh.ini: duplicate key 'x'": "locale",
             "archive is signed with ed25519; verify with --ed25519-pub, not --key": "pack",
             "kind=wasm needs wasm = <module>.wasm and/or aot/ aot_x86_64 = <module>.aot": "bad-wasm",
@@ -892,7 +958,10 @@ class RMtoolTest(unittest.TestCase):
         topics = json.loads(proc.stdout)["topics"]
         self.assertGreaterEqual(len(topics), 15)
         ids = {t["id"] for t in topics}
-        for required in ("bad-game", "bad-api", "bad-version", "bad-id", "bad-lua", "bad-wasm", "deps", "locale", "content", "runtime-init", "pack", "audit-risk"):
+        for required in (
+            "bad-game", "bad-api", "bad-version", "bad-id", "bad-lua", "bad-wasm", "deps", "locale",
+            "content", "runtime-init", "pack", "audit-risk", "bad-provides", "deps-alias", "deps-advisory",
+        ):
             self.assertIn(required, ids)
 
         proc = self.run_tool("explain")
@@ -933,7 +1002,7 @@ class RMtoolTest(unittest.TestCase):
         self.assertGreaterEqual(data["count"], 12)
         ids = [p["id"] for p in data["presets"]]
         self.assertEqual(len(ids), len(set(ids)))
-        for expected in ("hook-around", "event-host-frame", "f1-setting-bool", "content-item-lua", "workflow-locale", "workflow-pack-sign", "workflow-explain", "workflow-deps"):
+        for expected in ("hook-around", "event-host-frame", "f1-setting-bool", "content-item-lua", "workflow-locale", "workflow-pack-sign", "workflow-explain", "workflow-deps", "manifest-tiers-provides"):
             self.assertIn(expected, ids)
 
         proc = self.run_tool("preset")

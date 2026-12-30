@@ -43,13 +43,39 @@ Copy the [example](../examples/workshop-kit.json). A batch creates a single Lua 
 
 ## 依赖与检查 · Dependencies and diagnostics
 
-`deps TARGET [--siblings DIR]` 用于单个模组或同级目录分析。`load-plan` 读取启停配置并预估整组加载顺序，两者都无需 SDK。可传根目录或多个模组目录。根目录只取直接子目录，单独传模组时不自动加入兄弟目录。工作台传入本次扫描出的列表。检查按各自目录的 `enabled.txt` 处理优先顺序和 `# off: id`。可选依赖缺失时放行，启用但不满足版本时报告问题。循环会显示一条代表路径，剩余无法排序的节点标为 `blocked`。
+`rmtool deps` 与 `rmtool load-plan` 解析同一套 `mod.ini` 依赖契约（对齐上游 `rmod_check.py` / `rmod_list.py` 与加载器，2026-12-30 起支持六段 + `provides` 别名）：
 
-Use `deps TARGET [--siblings DIR]` for a single mod and its siblings. Use `load-plan` to model enabled mods and predict the load order. Neither command requires an SDK. Pass a root to include its direct children, or pass individual mod directories to model a selection. Workbench checks all scanned mods. The graph honors `enabled.txt` priority and disabled entries. Absent optional dependencies are allowed. Enabled optional dependencies must match. A cycle report shows one representative path and marks all unresolved nodes as blocked.
+| 段 / 键 | 语义 / Semantics |
+| --- | --- |
+| `[dependencies]` | 硬依赖：缺失/无效/版本不满足/加载失败 → 该模组不加载（`deps` error；`load-plan` failed） |
+| `[optional_dependencies]` | 可选：缺席 OK（warning/absent）；存在且已加载但版本不满足 → 失败（`deps` 按本工具约定给 warning；`load-plan` failed） |
+| `[conflicts]` | 硬冲突：已安装且可加载、版本匹配 → 失败 |
+| `[recommends]` | advisory：缺失/无效/版本不满足 → warning，不失败 |
+| `[suggests]` | advisory（提示级）：同上，只 warning |
+| `[soft_conflicts]` | advisory：匹配的已加载 provider → warning，不失败 |
+| `[mod] provides = a, b` | 别名（逗号/空格/制表符；`[A-Za-z0-9._-]{1,48}`，≤16，唯一，不能等于自身 id）；用于六段与 `[load_order] after/before` |
+| `[load_order]` | `after`/`before`；支持别名；缺失/禁用/无效目标只 warning/ignored；环为 error |
+
+- **别名解析**：精确 mod id 优先（命中精确 id 时别名 provider 被忽略）；无精确 id 时解析为所有声明该别名的同级模组；只有结构合法（可加载）的 provider 满足依赖。`required`/`optional` 任一匹配 provider 即满足；`conflicts`/`soft_conflicts` 任一匹配即触发；`recommends`/`suggests` 任一匹配即满足；`after`/`before` 等待全部目标。别名参与依赖/冲突/advisory/环；自引用（精确或别名）硬档 error、advisory 档 warning。
+- **重复目标**：同一目标名在六段中只能出现一次；跨段重复 → `duplicate-dependency` error（保留第一处声明）。
+- **advisory 不失败**：`recommends`/`suggests`/`soft_conflicts` 只产生 warning（`deps` 的 `issues` 中 severity=warning；`load-plan` 的 `advisories` 列表），不影响 `ok`、退出码与顺序；`release --report-only` 仍 `ok=true`（advisory 进 warnings）。
+- **环**：使用 loader 等待模型（`after`/`before` 等全部目标；`required`/`optional` 等任一匹配 provider，避免多 provider 假环）。`deps` 输出基本环 `cycles: [[a,b,a]]` 与带参与者+边的 error（`mod.ini: dependency cycle: a -> b -> a (a requires b; b requires a)`；`load-order cycle` 同理），环成员与被阻塞者按发现顺序追加到 `order`；`load-plan` 输出 `dependency/load-order cycle among: <全部 pending 参与者> (<边列表>)`，pending 标 `blocked`、`order` 只含已就绪者。
+- **`deps TARGET [--siblings DIR] [--json]`**：单模组或 siblings 根目录（`--siblings` 覆盖兄弟根）。`--json` 顶层键：`tool, command, target, siblings, ok, mods, aliases, edges, conflicts, soft_conflicts, advisories, load_order, order, cycles, issues, errors, warnings`。`mods[]` 含 `provides`；`aliases: {alias: [provider ids]}`；`edges[]` 旧形状 `{from,to,range,optional,installed,installed_version,satisfied,issue}`，别名解析的边加 `alias: true` 与 `providers: [{id, version}]`；`conflicts[]` 同上；`soft_conflicts[]` 同 `conflicts[]`（`conflict: true` 仅 warning）；`advisories[]` 为 `{from,to,range,tier,installed,installed_version,satisfied,issue}`（`tier` = `recommends`/`suggests`；别名加 `alias`/`providers`）。旧字段/旧边形状不变（向后兼容）。
+- **issue codes**：manifest（error，模组排除出 `order`）：`bad-manifest`、`bad-id`、`bad-version`、`bad-range`、`bad-provides`、`id-mismatch`、`duplicate-dependency`、`duplicate-id`；`self-dependency`（硬档 error / advisory 档 warning）、`self-conflict`（`[conflicts]` error / `[soft_conflicts]` warning）。硬检查：`missing-dependency`、`version-mismatch`（required error / optional warning）、`peer-invalid`（required error；optional/conflict/advisory warning）、`conflict`、`load-order-missing`/`load-order-invalid`/`load-order-self`（warning）、`dependency-cycle`/`load-order-cycle`（error）。advisory（永不失败）：`recommends-missing`/`recommends-mismatch`/`recommends-invalid`、`suggests-missing`/`suggests-mismatch`/`suggests-invalid`、`soft-conflict`、`peer-invalid`（warning）。
+- **`load-plan PATH... [--json | --dot]`**：读取所选目录与各自 `enabled.txt`（`# off: id` 禁用、首次出现定优先级）；根目录只取直接子目录，单独传模组时不自动加入兄弟目录。`--json` 键：`format, ok, mods, aliases, edges, order, advisories, problems`；`edges[]` 含 `recommends`/`suggests`/`soft_conflicts`（advisory 边，状态 `ok`/`missing`/`version-mismatch`/`disabled`/`invalid`/`soft-conflict` 等）、`after`/`before`；别名边附 `alias: true`/`providers: ["id version"]`；`advisories` 为 `"<mod>: <kind> <target> <range>: <status>..."` 字符串列表，不进 `problems`、不影响退出码。退出 0/1/2 = 无硬问题/有 `problems`/参数或 IO 错误。
+- 两者只看声明，不执行模组、不加载 SDK、不验证 Hook/资源/实际内容 ID；最终以真实游戏日志/F1 与 `rmod_check`/`rmod_list --check` 为准（`rmtool check`/`list` 委托上游，已原生支持新段/provides/advisory）。
+- 示例：`examples/tiers-demo/`（`lib-a` provides `shared-lib`、`lib-b` provides `shared-extra`、`nice` provides `nice-lib`、`rival`、`user` 使用 required/recommends/suggests/soft_conflicts + `after = shared-extra`）。`python3 -m rmtool deps examples/tiers-demo`、`python3 -m rmtool load-plan examples/tiers-demo --json`；真实对照见 [evidence](evidence/2026-12-30-rmtools-manifest-tiers.md)。
+- 错误解释：`rmtool explain` 新增 `bad-provides`、`deps-alias`、`deps-advisory` 主题，`deps` 覆盖带边环/重复目标/自引用；`rmtool preset show manifest-tiers-provides` 提供可复制的 `mod.ini` 骨架。
+
+`deps TARGET [--siblings DIR]` analyzes one mod or a sibling root; `load-plan` reads `enabled.txt` and plans the selected set. Neither requires an SDK or executes mods. Both share the six dependency/conflict/advisory sections (`dependencies`, `optional_dependencies`, `conflicts`, `recommends`, `suggests`, `soft_conflicts`), `[mod] provides` aliases (exact id wins; otherwise every provider of the alias; only loadable providers satisfy a dependency), and the loader wait model: `after`/`before` wait for all resolved targets while `required`/`optional` wait until at least one matching provider is ready. Advisory tiers (`recommends`/`suggests`/`soft_conflicts`) only produce warnings (`deps.issues` with warning severity, `load-plan.advisories`) and never fail `ok`/exit codes or `release --report-only`. A target name may appear in only one of the six sections (duplicate => `duplicate-dependency`). Cycles report participants and resolved edges (`dependency cycle: a -> b -> a (a requires b; b requires a)`; `load-plan`: `dependency/load-order cycle among: a, b, tail (...)` with pending mods marked `blocked`).
+
+`deps --json` remains backward compatible for old fields/edges and adds `mods[].provides`, `aliases`, `soft_conflicts`, `advisories`; alias-resolved edges/entries add `alias: true` and `providers: [{id, version}]`; new issue codes are listed above. `load-plan --json` adds `aliases`/`advisories`, advisory edge kinds, and `alias`/`providers` on alias edges (old edge shape otherwise unchanged).
 
 ```sh
 python -m rmtool load-plan rmtool-out --dot > deps.dot
 python -m rmtool load-plan rmtool-out --json
+python -m rmtool deps examples/tiers-demo --json
+python -m rmtool load-plan examples/tiers-demo --json
 ```
 
 `edges` 从声明方指向目标，`order` 给出预计加载顺序。退出 0 表示未发现声明问题，1 表示存在问题，2 表示参数、目录或 SDK 错误。依赖检查不会运行模组或验证 Hook、资源、实际内容占号和入口文件。另用 `check --json` 检查单个模组，`results[].hints` 按主题合并修复建议，保留原始诊断和退出码。

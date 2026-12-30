@@ -434,7 +434,7 @@ python3 -B -m rmtool locale fill .work/tutorial/locale-replace-empty/demo-settin
 
 ### 4.1 声明语法 / Manifest sections
 
-`mod.ini` 允许的 section 只有 `[mod]`、`[dependencies]`、`[optional_dependencies]`、`[conflicts]`、`[load_order]`（`before`/`after`）。上游示例 `$RELINK/sdk/runtime-mod/examples/dep-user/mod.ini` 是一个真实可用的声明：
+`mod.ini` 允许的 section 为 `[mod]`、`[dependencies]`、`[optional_dependencies]`、`[conflicts]`、`[recommends]`、`[suggests]`、`[soft_conflicts]`、`[load_order]`（`before`/`after`）；`[mod]` 可写 `provides = alias1, alias2`。上游示例 `$RELINK/sdk/runtime-mod/examples/dep-user/mod.ini` 是一个真实可用的声明：
 
 ```ini
 [dependencies]
@@ -448,7 +448,9 @@ after = dep-lib
 - **必需依赖**（`[dependencies]`）：缺失、被 `# off:` 禁用、版本不满足、自身依赖自身、或依赖链上游失败 → 该模组 `failed`，退出码 1。
 - **可选依赖**（`[optional_dependencies]`）：缺失时放行（`absent`）；存在但不满足版本时报告 `version-mismatch` 并使该模组失败（实测：`opt-bad -> lib (optional >=3.0.0): version-mismatch`；只放 `opt-ok` 时 `opt-ok -> lib (optional >=2.0.0): absent`，通过）。
 - **冲突**（`[conflicts]`）：同级安装且版本范围匹配 → `conflict`；`[load_order]` 的 `before`/`after` 只影响排序，引用缺失的兄弟只给 warning（`deps` 实测）或 `absent` 边（`load-plan`）。
-- 依赖目标必须是同一 `runtime_mods` 根目录下的**兄弟目录**（目录名 = 模组 ID）；单个模组最多 32 个依赖，`before`/`after` 各最多 16 个；循环依赖会报告代表路径，剩余无法排序的节点标为 `blocked`。
+- **advisory 三档**（2026-12-30）：`[recommends]`（缺失/无效/版本不满足 → warning）、`[suggests]`（提示级 warning）、`[soft_conflicts]`（匹配的已加载兄弟 → warning）；**只警告、不失败**，`deps` 进 `advisories`/`soft_conflicts`，`load-plan` 进 `advisories`，`release --report-only` 仍 `ok=true`。
+- **`provides` 别名**（2026-12-30）：`[mod] provides = shared-lib, shared-ui`（逗号/空格分隔；`[A-Za-z0-9._-]{1,48}`、≤16、唯一、不能等于自身 id）。精确 mod ID 优先；无精确 id 时才解析为所有提供该别名的兄弟（仅可加载 provider 满足依赖；required/optional 任一匹配即可、conflicts/soft_conflicts 任一匹配触发、after/before 等待全部目标；别名参与环检测）。同一目标跨六段只能出现一次（重复 → `duplicate-dependency`）。
+- 依赖目标必须是同一 `runtime_mods` 根目录下的**兄弟目录**（目录名 = 模组 ID）或 `provides` 别名；单个模组最多 32 个依赖/冲突/建议声明，`before`/`after` 各最多 16 个；环报错明确列出参与者与边（如 `dependency cycle: a -> b -> a (a requires b; b requires a)`）：`deps` 把环成员/被阻塞者按发现顺序追加到 `order`，`load-plan` 把未就绪者标 `blocked`（`dependency/load-order cycle among: a, b, tail (...)`）。
 - 只看声明，不执行模组，也不检查 Hook、资源、真实内容 ID 或入口文件；最终仍以游戏运行时为准。
 
 ### 4.2 `deps`：单个模组或同级目录分析
@@ -482,7 +484,7 @@ issues: none
 result: ok (0 errors, 0 warnings)
 ```
 
-`deps MOD_DIR` 默认把 `MOD_DIR` 的父目录当作 `siblings` 一起分析（`--siblings DIR` 可改）；传一个根目录则分析其直接子目录。`--json` 输出 `mods`、`edges`（`from`/`to`/`range`/`optional`/`installed`/`satisfied`/`issue`）、`conflicts`、`load_order`、`order`、`cycles`、`issues`、`ok`。退出码 0/1/2 = 无问题/有问题/参数或 IO 错误。
+`deps MOD_DIR` 默认把 `MOD_DIR` 的父目录当作 `siblings` 一起分析（`--siblings DIR` 可改）；传一个根目录则分析其直接子目录。`--json` 输出 `mods`（含 `provides`）、`aliases`、`edges`（`from`/`to`/`range`/`optional`/`installed`/`satisfied`/`issue`；别名边附 `alias`/`providers`）、`conflicts`、`soft_conflicts`、`advisories`、`load_order`、`order`、`cycles`、`issues`、`errors`、`warnings`、`ok`。退出码 0/1/2 = 无问题/有问题/参数或 IO 错误。advisory 只进 `issues`(warning)/`advisories`/`warnings`，不会让退出码非零；新 issue codes 见 [AUTHORING](AUTHORING.md)。
 
 **缺依赖长什么样**（拿 `dep-user` 单独复制一份，不带 `dep-lib`）：
 
@@ -503,7 +505,7 @@ result: FAIL (1 error, 1 warning)        # 退出码 1
 
 ### 4.3 `load-plan`：启停与预计加载顺序
 
-`load-plan` 只读 `mod.ini` 与 `enabled.txt`，不需要 Relink 检出。它比 `deps` 更进一步：把选中的模组按 `enabled.txt` 启停后做拓扑排序，给出 `order`、`edges`、`problems`；`--json` 机器可读，`--dot` 输出 Graphviz DOT。
+`load-plan` 只读 `mod.ini` 与 `enabled.txt`，不需要 Relink 检出。它比 `deps` 更进一步：把选中的模组按 `enabled.txt` 启停后按 loader 等待模型排序（`after`/`before` 等全部目标，required/optional 等任一匹配 provider），给出 `order`、`edges`、`problems` 与 `advisories`（advisory 不进 `problems`、不影响退出码）；`--json` 机器可读（含 `aliases`/`advisories`；别名边附 `alias`/`providers`），`--dot` 输出 Graphviz DOT。
 
 ```sh
 # 先放一份启停配置（见下）
@@ -551,6 +553,56 @@ python3 -B -m rmtool load-plan .work/tutorial/runtime-mods-demo --json
 > `install`、Workbench 的 Run 页安装以及 `release` 都**不会**修改 `enabled.txt`；是否启用/顺序由你（或玩家）决定。`load-plan` 只做预演，不写入任何文件。
 
 **English:** Declare `[dependencies]`, `[optional_dependencies]`, `[conflicts]` and `[load_order]` (`after`/`before`) in `mod.ini` (siblings in the same `runtime_mods` root). `deps MOD_DIR [--siblings DIR]` reports edges/conflicts/order/issues. `load-plan PATH… [--json|--dot]` reads `mod.ini` + `enabled.txt` only and predicts the enabled load order. In `enabled.txt`: first mention sets priority, `# off: id` disables, unlisted mods stay enabled after the listed ones; absent optional dependencies are allowed, present-but-mismatched ones are reported, and cycles mark unresolved nodes `blocked`. Exit codes: 0 clean, 1 problems, 2 invalid input/IO. None of these commands execute mods or modify `enabled.txt`.
+
+### 4.4 分级依赖、`provides` 别名与 advisory（2026-12-30 新增）
+
+`examples/tiers-demo/` 是可直接校验的 5 模组示例：`lib-a`（`provides = shared-lib`）、`lib-b`（`provides = shared-extra`）、`nice`（`provides = nice-lib`）、`rival`，以及 `user`：
+
+```ini
+[mod]
+id = user
+version = 1.0.0
+kind = lua
+api = 1
+game = 1.4.0
+lua = main.lua
+
+[dependencies]
+shared-lib = >=1.0.0        # 别名 → lib-a（精确 id 优先）
+
+[recommends]
+nice-lib = >=1.0.0          # 别名 → nice；满足
+
+[suggests]
+hint-lib = *                # 无 provider → advisory 警告
+
+[soft_conflicts]
+rival = >=1.0.0             # rival 2.0.0 命中 → advisory 警告，仍加载
+
+[load_order]
+after = shared-extra        # 别名 → lib-b
+```
+
+```sh
+# 工具（不需要 Relink）：deps/load-plan 都不再把合法新 manifest 误判为 unknown section/missing
+python3 -B -m rmtool deps examples/tiers-demo
+python3 -B -m rmtool load-plan examples/tiers-demo --json
+
+# 上游对照（需要 Relink 检出）：advisory 只 warning；list --check 仅在硬 problem 时退出 1
+(cd examples/tiers-demo && python3 "$RELINK/sdk/runtime-mod/rmod_check.py" user)
+(cd examples/tiers-demo && python3 "$RELINK/sdk/runtime-mod/rmod_list.py" --check .)
+python3 -B -m rmtool check examples/tiers-demo/user --relink "$RELINK"
+python3 -B -m rmtool list --check examples/tiers-demo --relink "$RELINK"
+python3 -B -m rmtool release examples/tiers-demo/user --report-only --relink "$RELINK" --json
+
+# 错误解释：provides 校验 / 别名依赖 / advisory 提示
+python3 -B -m rmtool explain bad-provides
+python3 -B -m rmtool explain deps-alias
+python3 -B -m rmtool explain deps-advisory
+python3 -B -m rmtool preset show manifest-tiers-provides --var mod_id=demo-mod
+```
+
+实测结果（`docs/evidence/2026-12-30-rmtools-manifest-tiers.md`）：`rmod_check user` 为 **0 error / 2 warning**（`suggests` 缺失、`soft_conflicts` 命中），`rmod_list --check` **exit 0**，上游 `Load order: lib-a -> lib-b -> nice -> rival -> user`；`rmtool deps`/`load-plan` 同为 `ok=true`、同顺序、`advisories` 仅 2 条警告；`release --report-only` `ok=true`（advisory 只进 warnings）。硬依赖缺失/版本不满足、硬冲突、重复目标或环仍会失败（`deps` exit 1；`load-plan` exit 1 且 `problems` 带参与者+边；`rmod_check`/`rmod_list --check` 退出 1）。限制：`deps`/`load-plan` 是静态预检，不验证运行期 hook/UI 冲突；运行期仍看 `log.txt` 与 F1 冲突页。
 
 ---
 
@@ -621,7 +673,7 @@ python3 -B -m rmtool explain pack
 python3 -B -m rmtool explain --check .work/tutorial/broken/lua-demo --json --relink "$RELINK"
 ```
 
-`explain --list` 列出全部 19 个主题（`bad-game`、`bad-api`、`bad-version`、`bad-id`、`bad-kind`、`bad-section`、`bad-manifest`、`bad-entry`、`bad-wasm`、`bad-native`、`bad-lua`、`lua-unknown-api`、`locale`、`deps`、`content`、`runtime-init`、`pack`、`audit-risk`、`not-found`）。`check --json` 的 `hints[].id` 就是这些主题 ID；`explain --check` 在文本模式下会展开 `cause/fix/see`；`--json` 的 `topics` 也包含 `id/title/score/cause/fix/see`。完整排查映射见[第 10 步](#10-故障排查--troubleshooting)。
+`explain --list` 列出全部 22 个主题（`bad-game`、`bad-api`、`bad-version`、`bad-id`、`bad-kind`、`bad-section`、`bad-provides`、`bad-manifest`、`bad-entry`、`bad-wasm`、`bad-native`、`bad-lua`、`lua-unknown-api`、`locale`、`deps`、`deps-alias`、`deps-advisory`、`content`、`runtime-init`、`pack`、`audit-risk`、`not-found`）。`check --json` 的 `hints[].id` 就是这些主题 ID；`explain --check` 在文本模式下会展开 `cause/fix/see`；`--json` 的 `topics` 也包含 `id/title/score/cause/fix/see`。完整排查映射见[第 10 步](#10-故障排查--troubleshooting)。
 
 > `explain --check` 的退出码来自 `rmod_check`：有 error → 1；只有 warning（例如缺 locale 键、缺依赖的 warning）→ 0，但主题仍会列出。`explain` 本身不执行模组、不修改文件。
 
@@ -1083,7 +1135,7 @@ validation: FAILED (2 error(s))
 | `ports build/menu/map-port --dry-run` 报错 | 缺 `--root`/`--sdk`/`--cc`/`--ndk`/`--out`、`--out` 已存在、`--zip`/`--notes` 未成对、source/template 不存在、范围越界、相对路径相对 Monster-Ports 根解析 | 按输出 `errors:` 修；`--out` 用新绝对路径；`map-port` 的 `--source` 必须是已构建 `runtime_mods/<name>`、`--template` 是本地 `qNNNNNNN.arc`；用绝对路径最稳 |
 | 游戏内没出现内容/崩溃/退出码 25 | 原生注册限制、ID 冲突、脚本错误、平台/ABI、未安装或未启用 | 看 `log.txt` 的 `[rm]` 行、F1 冲突页；`explain runtime-init`/`content`；核对 ID 与原生上限；备份存档并回滚；Native 崩溃记退出码 25 |
 | 真实 Actions 与本地不一致 | 真实 GitHub 环境/网络/大文件/submodule 等未覆盖场景 | 看 Actions 日志；先 `workflow_dispatch` 手动跑；参考 [evidence](evidence/2026-12-30-m4-distribution-ci.md) 的已验证/未验证清单 |
-| 想找“为什么这个错误会这样” | — | `rmtool explain --list` 看 19 个主题；`rmtool explain "<原文>"` 或 `<主题 id>`；`rmtool explain --check MOD`；仍无匹配再查 `docs/RUNTIME-MODS-*.md`（在 Relink 检出里） |
+| 想找“为什么这个错误会这样” | — | `rmtool explain --list` 看 22 个主题；`rmtool explain "<原文>"` 或 `<主题 id>`；`rmtool explain --check MOD`；仍无匹配再查 `docs/RUNTIME-MODS-*.md`（在 Relink 检出里） |
 
 **退出码速查 / Exit codes**
 

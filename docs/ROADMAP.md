@@ -14,7 +14,7 @@
   - `api`：跨 `docs/RUNTIME-MODS-*.md`、`sdk/runtime-mod/` 头文件/Lua 库/示例的只读检索。
   - `ports`：复用 Monster-Ports 现成工具（`info`、`list`、`check`、`render`、`reserve`、`build`、`menu`、`map-port`、`run TOOL`）；运行 cwd 为 Monster-Ports 根；不搬代码、不改 Monster-Ports。
 - **Linux + Windows 跨平台**：`rmtool` 纯 Python 标准库、无 POSIX shell 依赖；路径/编码兼容 Windows（含空格路径、UTF-8 子进程输出）；CI 矩阵 `ubuntu-latest` + `windows-latest`（Python 3.10/3.12/3.13）；`Makefile` 仅作为 Linux/macOS/MSYS2 便利入口，Windows 用 `py -3 -m ...`/`python -m ...`。
-- `make test` / `python -m unittest discover -s tests -v`：假 Relink + 假 Monster-Ports 单元测试（**518 tests**：`test_rmtool` 61 + `test_batch` 10 + `test_batch_style` 25 + `test_load_plan` 9 + `test_locale_fill` 9 + `test_release` 36 + `test_distribution` 37 + `test_ci` 18 + `test_fixes` 26 + `test_ports_extra` 89 + `test_content_extra` 26 + `test_content_style` 33 + `test_coexist` 34 + `test_deps` 31 + `test_presets` 74；设置 `MHGUXX_RELINK` 时另跑 15 个真实 SDK/Lua/真实检出可选测试；tests CI 安装 `cryptography`），不依赖游戏数据/网络；临时目录 `.work/tmp`（或 `RMTOOL_TEST_TMP`），不写系统 `/tmp`。
+- `make test` / `python -m unittest discover -s tests -v`：假 Relink + 假 Monster-Ports 单元测试（**545 tests**：`test_rmtool` 62 + `test_batch` 10 + `test_batch_style` 25 + `test_load_plan` 17 + `test_locale_fill` 9 + `test_release` 36 + `test_distribution` 37 + `test_ci` 18 + `test_fixes` 27 + `test_ports_extra` 89 + `test_content_extra` 26 + `test_content_style` 33 + `test_coexist` 34 + `test_deps` 47 + `test_presets` 75；设置 `MHGUXX_RELINK` 时另跑 17 个真实 SDK/Lua/真实检出可选测试；tests CI 安装 `cryptography`），不依赖游戏数据/网络；临时目录 `.work/tmp`（或 `RMTOOL_TEST_TMP`），不写系统 `/tmp`。
 - 真仓库联调：当前 Relink + Monster-Ports `doctor/info/api/ports list/check/render/new/check/audit/pack/verify` 通过；见 `docs/evidence/2026-12-29-m0.md`。
 
 ## M1 — RM API 目录、模板与诊断增强（首版已完成，2026-12-29）
@@ -22,12 +22,12 @@
 目标：让作者在开始写代码前/写代码时就能查清「有哪些 API、怎么写、哪里错了」。
 
 **首版已落地**：
-- `rmtool catalog [--json] [SECTION...]`：从 Relink 权威源只读提取 hooks（`rm_host_point_register`，21）、events（host.* + 命名点，23）、exports（`tools/check_host_symbols.py` AST 字面量，59）、wasm_imports（`rmod_wasm.h` 的 `RM_IMPORT`，181）、lua_api（文档 `rm.*`，182）、manifest（`mod.ini.example` 注释/可选键，20）、content_fields（API 文档根字段，15）；不执行上游 Python。
+- `rmtool catalog [--json] [SECTION...]`：从 Relink 权威源只读提取 hooks（`rm_host_point_register`，21）、events（host.* + 命名点，23）、exports（`tools/check_host_symbols.py` AST 字面量，60）、wasm_imports（`rmod_wasm.h` 的 `RM_IMPORT`，184）、lua_api（文档 `rm.*`，183）、manifest（`mod.ini.example` 注释/可选键，21；含 `provides`）、content_fields（API 文档根字段，15）；不执行上游 Python。
 - `rmtool new --template`：`lua`/`lua-hello`、`native`/`native-c`、`wasm`/`wasm-c` 委托 `rmod_new.py`；`wasm-rust` 从上游示例生成并改写 `Cargo.toml`/`mod.ini`/预构建 wasm，附带跨平台 `build.py`（Linux/Windows 均可 `python build.py`）并自动跑 `rmod_check`；另有上游 Lua 示例模板 `lua-f1`、`lua-f1-page`、`lua-ui`、`lua-events`、`lua-hit-logger`、`lua-content`（regdemo）、`lua-weapon`（mod-weapon），复制后改写 `mod.ini`/README 并自动 `rmod_check`。
-- `rmtool inspect [--json]`：静态体检（不执行 mod）：`mod.ini`/Lua 入口；WASM 二进制 imports/exports 解析、要求导出 `rmod_init`、与 catalog 的 181 个已知导入交叉核对（未知导入 warning）；Native PE/ELF/Mach-O 识别 + 可选 `llvm-nm`/`nm` 检查 `rmod_init`；AOT 文件缺失 warning。
+- `rmtool inspect [--json]`：静态体检（不执行 mod）：`mod.ini`/Lua 入口；WASM 二进制 imports/exports 解析、要求导出 `rmod_init`、与 catalog 动态提取的已知导入（当前 184 个）交叉核对（未知导入 warning）；Native PE/ELF/Mach-O 识别 + 可选 `llvm-nm`/`nm` 检查 `rmod_init`；AOT 文件缺失 warning。
 - `rmtool check --json`：包装 `rmod_check.py` 文本输出为按目标分组的 `results[].errors/warnings` + `stdout/stderr`，保留退出码；有效/无效 mod 均已实测。
 - `rmtool ports list --json`：包装 Monster-Ports `registry.py list` 为结构化 modules（module/state/maintainer/species/quest_id/era/map/rem）。
-- 测试：**518 tests**（含 8 个模板、inspect WASM/Lua/Native、check JSON、ports list/doctor/check-json/build+menu+map-port preflight、content 扩展 + style、batch + batch style、load-plan、deps、presets、locale、explain、release + --with-index + 索引签名、index/install + 索引验签、ci、coexist、PR 评审修复）。
+- 测试：**545 tests**（含 8 个模板、inspect WASM/Lua/Native、check JSON、ports list/doctor/check-json/build+menu+map-port preflight、content 扩展 + style、batch + batch style、load-plan + tiers/provides/advisory、deps + tiers/provides/advisory、presets、locale、explain、release + --with-index + 索引签名、index/install + 索引验签、ci、coexist、PR 评审修复）。
 
 **M1 后续（未完成）**：
 
@@ -35,7 +35,7 @@
 - **模板库**：已完成 rmod_new 类 + 7 个 Lua 示例 + wasm-rust；**剩余**：Lua 怪物控制器最小模板、内容批次（weapon/armor/item/quest/map/monster/style）与 `content.json`/`mhgu.lua` 独立模板、native-hello/wasm-hello 带跨平台 build 的模板。
 - **诊断增强**：`check --json` 与 `inspect` 已完成；**剩余**：`audit` JSON 汇总、WASM/Native 更深静态检查（依赖声明、ABI 版本、Native 导出表纯 Python 解析）。
 - **Monster-Ports 工具桥接增强**：`ports list --json`、`ports doctor`（checkout 必备文件/工具链/NDK/Relink `mod_native.h` 检查）、`ports check --json`、`ports build --dry-run` 预检已完成（M4 批次；见 `docs/evidence/2026-12-30-m4-release-ci.md`）；**剩余**：`ports menu` 预检、真实构建端到端验证（需本机 assets/MinGW/NDK）。
-- **兼容性**：记录/校验目标 Relink 版本与 ABI v17 / 导出 59；不满足时给出明确提示（不静默降级）。
+- **兼容性**：记录/校验目标 Relink 版本与 ABI v17 / 导出 60；不满足时给出明确提示（不静默降级）。
 - **非目标**：不生成 Forge NRO；不复制上游 SDK 实现；不做游戏资产。
 
 ## M2 — RM Workbench 桌面工作台（首版已完成，2026-12-29；后续迭代中）
@@ -86,10 +86,10 @@
 - **依赖与模板**：`load-plan` 支持依赖图、版本、冲突、停用和顺序预检，导出 JSON / DOT。`templates` 和工作台模板页显示 SDK 可用性。
 - **批量创作**：`content batch` 和工作台 JSON 页面支持物品、防具与武器混合生成。检查页已显示修复建议。见[指南](AUTHORING.md)及[验证记录](evidence/2026-12-29-authoring.md)。
 - **依赖分析（首版已完成，2026-12-29）**：
-  - `rmtool deps TARGET [--siblings DIR] [--json]`（`rmtool/deps.py`）：单 mod 或 siblings 根目录；解析 `[mod]/[dependencies]/[optional_dependencies]/[conflicts]/[load_order]`；semver + 范围（`*`、`[x]`、`[lo,hi)` 等，按文档/runtime 语法，修正上游 Python range 的已知兼容差异）；缺失/版本不匹配/可选/冲突/自依赖/环/重复 id/坏清单/load_order 校验；输出 `mods/edges/conflicts/load_order/order/cycles/issues/errors/warnings`；exit 0/1/2；真实 `examples/` 19 mods 扫描通过（dep-user→dep-lib OK，顺序正确）。
-  - 说明：`rmod_check`/运行时仍是可加载性权威；deps 对 required missing / optional 等严重度按任务约定（required missing=error，optional=warning），与上游个别 warning/error 判定可能不同；详见 `docs/evidence/2026-12-29-m3-batch.md`。
+  - `rmtool deps TARGET [--siblings DIR] [--json]`（`rmtool/deps.py`）：单 mod 或 siblings 根目录；解析 `[mod]`（含 `provides`）、`[dependencies]`/`[optional_dependencies]`/`[conflicts]`/`[recommends]`/`[suggests]`/`[soft_conflicts]` 六段与 `[load_order]`；semver + 范围（`*`、`[x]`、`[lo,hi)` 等，按文档/runtime 语法，修正上游 Python range 的已知兼容差异）；精确 id 优先/多 provider/别名参与依赖/冲突/advisory/after/before/环；advisory 仅 warning、不失败；跨段重复目标报错；环带参与者+边；输出 `mods`（含 `provides`）/`aliases`/`edges`（别名边 `alias`/`providers`）/`conflicts`/`soft_conflicts`/`advisories`/`load_order`/`order`/`cycles`/`issues`/`errors`/`warnings`；exit 0/1/2；真实 `examples/` 19 mods 扫描通过（dep-user→dep-lib OK，顺序正确）；`examples/tiers-demo/` 真实对照 `rmod_check`/`rmod_list` 通过（见第六批）。
+  - 说明：`rmod_check`/运行时仍是可加载性权威；deps 对 required missing / optional 等严重度按任务约定（required missing=error，optional=warning），与上游个别 warning/error 判定可能不同；**2026-12-30 第六批**已对齐六段/provides/advisory/环语义，新增 issue codes（`bad-provides`、`recommends-*`、`suggests-*`、`soft-conflict`、`peer-invalid` 等）与 `aliases`/`soft_conflicts`/`advisories` 字段，旧 JSON 向后兼容；详见 `docs/evidence/2026-12-30-rmtools-manifest-tiers.md`。
 - **预设/示例库与模板画廊（首版已完成，2026-12-29）**：
-  - `rmtool preset list|show ID [--var k=v ...]|templates [--json]`（`rmtool/presets.py`）：27 个预设（hooks 3 / events 3 / settings 4 / ui 3 / content 5 / workflow 7 / diagnostics 2）+ 14 模板画廊（覆盖 `templates.TEMPLATES`，含别名与注意事项）；`{{placeholder}}` 替换；纯只读；错误退出 2。
+  - `rmtool preset list|show ID [--var k=v ...]|templates [--json]`（`rmtool/presets.py`）：28 个预设（hooks 3 / events 3 / settings 4 / ui 3 / content 5 / workflow 8 / diagnostics 2）+ 14 模板画廊（覆盖 `templates.TEMPLATES`，含别名与注意事项）；`{{placeholder}}` 替换；纯只读；错误退出 2。
   - 校验：18 个 Lua 预设经真实 `rmod_check 0/0`；5 个 content 预设经真实 `mhgu.lua` `finalize()`；模板/工作流命令经真实 CLI 校验；发现上游 `lua-f1-page`/`p2-panel` 使用位置参数 `rm.setting_action` 与当前运行时 table 形式不符（已写入预设/gallery 注意事项，未改上游）。
 - **Workbench 诊断/片段/Ports 表单（2026-12-29 批次）**：
   - 新 **诊断** 标签页（第 11 个）：Explain check（`explain --check --json`，逐条展示 error/warning + 主题 cause/fix/see）、Locale report（逐语言缺失/多余/空值/重复/解析错误 + `Fill dry-run`/`Fill missing keys (write)`）、Deps（顺序/依赖边/冲突/issues）；切换 mod 自动刷新；`--tab NAME|N`/`--select MOD|N` 便于直达/截图。
@@ -97,7 +97,7 @@
   - `--self-test` 扩展为 `explain=ok locale=ok deps=ok`（含坏 mod 非零 JSON/cause+fix、locale dry-run/--write/复检、deps 干净路径）；保留原有检查；截图 `docs/evidence/2026-12-29-m3-diagnostics.png`。
   - 限制：诊断一次只针对当前 mod；Locale fill 不建缺失语言文件（用 CLI `--create`）、不自动翻译/备份；Copy snippet 不进文件；Ports 表单只覆盖 build；Builder 表单尚未暴露 content 新参数。
 - **调试（首版已完成，2026-12-29）**：
-  - `rmtool explain [QUERY...]` / `--list` / `--json`：19 个主题的知识库（bad-game、bad-api、bad-version、bad-id、bad-kind、bad-section、bad-manifest、bad-entry、bad-wasm、bad-native、bad-lua、lua-unknown-api、locale、deps、content、runtime-init、pack、audit-risk、not-found）；输出原因、修复、参考文档/命令；未知查询退出 2。
+  - `rmtool explain [QUERY...]` / `--list` / `--json`：22 个主题的知识库（bad-game、bad-api、bad-version、bad-id、bad-kind、bad-section、bad-provides、bad-manifest、bad-entry、bad-wasm、bad-native、bad-lua、lua-unknown-api、locale、deps、deps-alias、deps-advisory、content、runtime-init、pack、audit-risk、not-found）；输出原因、修复、参考文档/命令；未知查询退出 2。
   - `rmtool explain --check MOD_DIR... [--json]`：运行 `rmod_check` 并把每条 error/warning 映射到主题（优先强匹配）；退出码沿用 check；未命中条目提示 `--list`。
   - 真实 bad mod 实测：unknown section/bad id/bad api/bad game/missing Lua entry/bad version range 均命中对应主题；`--check` 输出清洁。
   - 后续：冲突与审计摘要；与 Monster-Ports registry check 联动；更多运行时错误模式。
@@ -127,6 +127,16 @@
   - MIT 署名核对：`runtime/gu/LICENSE-MIT` 与 `super-wzk/mhgu-mods` 当前 `LICENSE` 逐字节相同（MIT + Copyright (c) 2026 super-wzk and mhgu-mods contributors）；`THIRD_PARTY_NOTICES`/`runtime/gu/README.md` 链接改规范上游并注明 PR #41/#42 经 fork `a3905579045-alt/mhgu-mods`、适配基准 `2a3a72b1`→`0f76432b`、之后未适配；`README.md` §许可补 mhgu-mods 段落（含 accel-axe knivesphere）；PC `build/licenses/` 与现有 Android APK `assets/licenses/` 原已含 `LICENSE.txt`/`THIRD_PARTY_NOTICES.txt`；**鸿蒙 HAP 原先不带许可文本** → 打包 `rawfile/licenses/{LICENSE,THIRD_PARTY_NOTICES}` + `make test-license-bundle`（纳入 `make ci`）+ `docs/PORT-OHOS-MIGRATION.md` 说明。
   - SDK 更新评估：`super-wzk/mhgu-mods` `11c32cc2` 相对参考 `0f76432` +52 commits/300 files，主要为 `plugins/equipment-newtype`、`crates/equipment-newtype-core`、`docs/design`、`crates/mhgu-sdk`、`mhgu-ui` 等 Newtype 装备系统/技能/UI 插件与 SDK 内部扩展；Relink 无 newtype 适配，RM API/`mod.ini`/`mhgu.*` 契约未变 → **工具不追补 API**（API 由其他开发者补齐）；只保持署名/参考提交准确；旧 `mhgu-sdk.nro` 即该旧 SDK 内容插件，已由 `coexist` 专门提示。
   - 上游再同步（第四批）：`MHGUXX-Relink` 合并 `2b59a10b`（Menu mouse：装备箱每格保持指针、道具箱网格，#610）→ `827ed104`，无冲突；`make -j`/`make ci`（`test-runtime-mod` 2244/0）通过；已 push。
+- **依赖分级 / provides 别名 / advisory 工具对齐（2026-12-30 第六批，已完成）**：
+  - 背景：Relink loader/`rmod_check`/`rmod_list` 落地六段依赖（新增 `[recommends]`/`[suggests]`/`[soft_conflicts]`）、`[mod] provides` 别名、精确 id 优先/多 provider、环参与者+边、启动/F1 诊断；旧 `deps`/`load-plan` 会把合法新模组误判为 `unknown section`/`missing dependency`。
+  - `deps`：六段解析 + provides 校验（`bad-provides`：空/超 16/坏别名/重复/与 id 相同）+ 别名解析 + advisory（`advisories`/`soft_conflicts`；`recommends-*`/`suggests-*`/`soft-conflict`/`peer-invalid`）+ 跨段重复 `duplicate-dependency` + loader 等待模型（required/optional 任一匹配 provider；after/before 全部目标；多 provider 不产生假环）+ 环回显参与者与边（`dependency cycle: a -> b -> a (a requires b; b requires a)`；`load-order cycle` 同理）；`mods[].provides`/`aliases`/`soft_conflicts`/`advisories` 新字段；旧字段/旧边形状不变。
+  - `load-plan`：同套六段/provides/别名/advisory 语法；`recommends`/`suggests`/`soft_conflicts` 作为 advisory 边（`advisories` 列表，不影响 `ok`/exit）；required 任一 provider 成功/全部失败才失败传播；`after`/`before` 支持别名；环报错 `dependency/load-order cycle among: <全部 pending 参与者> (<边列表>)`，被环阻塞依赖者标 `blocked`；新增 `aliases`/`advisories`，别名边附 `alias`/`providers`（否则保持旧边形状）。
+  - `explain`：新增 `bad-provides`、`deps-alias`、`deps-advisory` 主题（共 22 个）；`deps` 覆盖带边环/别名/重复目标/自引用；`bad-section` 更新为六段+provides；`bad-provides`/别名/advisory 消息不再误落 `bad-manifest`。
+  - `presets`：新增 `manifest-tiers-provides`（28 预设）；`workflow-deps`/`workflow-explain` 更新六段/provides/advisory/新主题/`load-plan` 示例。
+  - 示例/文档：新增 `examples/tiers-demo/`（`lib-a`/`lib-b`/`nice`/`rival`/`user`，覆盖 provides、required/recommends/suggests/soft_conflicts、after 别名）；README/ROADMAP/AUTHORING/TUTORIAL/ARCHITECTURE/Workbench README 更新；`catalog` 真实计数更新为 21/23/60/184/183/21/15。
+  - 真实对照（`examples/tiers-demo` + 临时 fixture）：`rmod_check user` **0 error / 2 warning**（suggests 缺失、soft_conflicts 命中）；`rmod_list --check` **exit 0**、`Problems: none`、`Load order: lib-a -> lib-b -> nice -> rival -> user`（与本工具 `load-plan` 一致）；`rmtool deps`/`load-plan`/`release --report-only` `ok=true`、无 false `unknown section`/`missing` 错误、advisory 仅 warning；`rmtool check`/`list --check` 仍委托上游 → 天然支持新契约。
+  - 测试：`test_deps` 47（+16）、`test_load_plan` 17（+8；含 2 个可选真实对照）、`test_rmtool` 62（+1）、`test_presets` 75（+1）、`test_fixes` 27（+1）；默认 **545 tests OK（17 skipped）**、设 `MHGUXX_RELINK` **545 OK（0 skipped）**；`git diff --check` 干净；见 [`docs/evidence/2026-12-30-rmtools-manifest-tiers.md`](evidence/2026-12-30-rmtools-manifest-tiers.md)。
+  - 限制：`deps`/`load-plan` 仍是静态预检（不加载模组/不验证运行期 hook 冲突）；advisory 目标的 `*-invalid`/`peer-invalid` 细分码是本工具对上游“视为缺失”的增强；Workbench 面板沿用既有 `edges`/`conflicts`/`issues`/`cycles`/`order` 展示，`aliases`/`advisories`/`soft_conflicts`/`provides` 与环边明细暂只在 CLI/`--json`（Workbench 重建 + 自检通过，无 C++ 改动）。
 - **仍待做**：审核归档/发布策略完善（签名验证信任锚/密钥轮换/CI 签名示例可执行化）；示例站/教程站点化；与 Relink docs 单源同步；真实游戏/Android 验证发布产物；`ports` 真实构建端到端（需 assets/NDK/MinGW）；Workbench Builder 单条表单暴露本地化/多级/style；coexist 的 Windows/真实 `.nro`/真实旧 `mhgu-sdk.nro` 验证与 Workbench 只读页面；HAP 真机/新工具链验证 license rawfile 打包；#75 文档后续（`RUNTIME-MODS-NATIVE-ABI-POLICY.md` 补 `rm_native_net_ldn_status_v1` 小节等）。
 
 ## 跨里程碑原则

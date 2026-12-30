@@ -1048,7 +1048,7 @@ _PRESET_DEFS: tuple[dict[str, Any], ...] = (
         ),
         "notes": [
             "rmtool explain --check MOD_DIR [MOD_DIR ...] runs upstream rmod_check.py, maps each error/warning to matching topics (strong matches first, up to a few per message) and prints the cause, fix and references; the exit code follows rmod_check (0 clean, 1 errors, 2 usage/fatal).",
-            "Built-in topics cover the common failure classes: bad-game, bad-api, bad-version, bad-id, bad-kind, bad-section, bad-manifest, bad-entry, bad-wasm, bad-native, bad-lua, lua-unknown-api, locale, deps, content, runtime-init, pack, audit-risk and not-found.",
+            "Built-in topics cover the common failure classes: bad-game, bad-api, bad-version, bad-id, bad-kind, bad-section, bad-provides, bad-manifest, bad-entry, bad-wasm, bad-native, bad-lua, lua-unknown-api, locale, deps, deps-alias, deps-advisory, content, runtime-init, pack, audit-risk and not-found.",
             "Without --check, pass a raw error string (or a topic id) to get matching topics; `rmtool explain --list` prints all topic ids/titles; `--json` returns structured matches. An unknown query exits 2.",
             "explain itself is offline except for --check, which needs a MHGUXX-Relink checkout (auto-discovered, MHGUXX_RELINK, or --relink PATH). It never executes mod code.",
             "Typical loop: run `rmtool explain --check <mod-dir>`, fix the reported manifest/entry/locale/dependency issues, then re-run `rmtool check <mod-dir>`. For dependency graphs use `rmtool deps` and for runtime behavior see diagnostics-runtime.",
@@ -1063,8 +1063,8 @@ _PRESET_DEFS: tuple[dict[str, Any], ...] = (
         "id": "workflow-deps",
         "title": "Preflight dependencies, conflicts and load order with rmtool deps",
         "category": "workflow",
-        "summary": "rmtool deps MOD_DIR or runtime_mods root: checks [dependencies], [optional_dependencies], [conflicts], [load_order] and computes load order.",
-        "tags": ["workflow", "deps", "dependencies", "semver", "conflicts", "load_order", "rmtool deps"],
+        "summary": "rmtool deps MOD_DIR or runtime_mods root: checks the six dependency/conflict/advisory sections, provides aliases, cycles and load order.",
+        "tags": ["workflow", "deps", "dependencies", "semver", "conflicts", "advisories", "provides", "load_order", "rmtool deps"],
         "body": _d(
             r"""
             # Analyze one mod directory (siblings default to its parent directory).
@@ -1076,20 +1076,89 @@ _PRESET_DEFS: tuple[dict[str, Any], ...] = (
             # Machine-readable report, or explicit siblings for a standalone mod directory.
             rmtool deps {{mods_dir}} --json
             rmtool deps {{mod_dir}} --siblings {{mods_dir}} --json
+
+            # Preflight only the enabled selection (enabled.txt order/disable respected).
+            rmtool load-plan {{mods_dir}}
+            rmtool load-plan {{mods_dir}} --json
             """.rstrip()
         ),
         "notes": [
-            "Reads [mod], [dependencies], [optional_dependencies], [conflicts] and [load_order] (after/before) from each sibling's mod.ini. TARGET may be a single mod folder (siblings default to its parent) or a directory of sibling mods; --siblings DIR overrides the sibling scan root. The analyzer is purely local (no Relink checkout or game needed).",
+            "Reads [mod] (including provides = a, b aliases), [dependencies], [optional_dependencies], [conflicts], [recommends], [suggests], [soft_conflicts] and [load_order] (after/before) from each sibling's mod.ini. TARGET may be a single mod folder (siblings default to its parent) or a directory of sibling mods; --siblings DIR overrides the sibling scan root. The analyzer is purely local (no Relink checkout or game needed).",
+            "Tiers follow the loader: [dependencies] hard required; [optional_dependencies] absent is fine, present must match; [conflicts] hard conflict; [recommends] / [suggests] / [soft_conflicts] are advisory only (recommends/suggests missing or mismatched and active soft conflicts are warnings; they never fail a load and never make deps/load-plan/release fail).",
+            "provides aliases: exact mod id wins; only when no exact id exists does a name resolve to every sibling providing that alias. Required/optional is satisfied by any loadable matching provider; conflicts/soft_conflicts trigger on any matching provider; recommends/suggests are satisfied by any matching provider; after/before wait for all resolved targets. A same-target duplicate across the six sections is an error; alias self-references are errors for hard tiers and warnings for advisory tiers.",
             "Version ranges accept the documented/runtime grammar: bare exact versions (1.2.3), wildcards (1.2.x, 1.*), comparisons (>= > <= < = ==), ^ and ~, Maven intervals ([1.0.0,2.0.0), (1.0.0,2.0.0], [1.0.0]), comma/space = AND, || = OR, * = any, and -pre prereleases. It follows the docs/runtime loader (so bare exact versions and intervals are accepted even where upstream rmod_check.py is stricter).",
-            "Checks and severities: missing/unsatisfied required dependency, conflicting peer, self-dependency and dependency/load-order cycles are errors; optional dependencies that are missing/unsatisfied, load_order refs that are missing/invalid/self, and present-but-invalid optional peers are warnings; duplicate ids, bad ids/versions/ranges, malformed manifests are reported as issues rather than crashing.",
-            "Exit codes: 0 = ok (no error-severity issue), 1 = errors (a valid --json report is still printed), 2 = fatal (missing target/siblings, no mods found, bad usage). JSON report keys: tool, command, target, siblings, ok, mods, edges, conflicts, load_order, order, cycles, issues, errors, warnings; edges carry {from,to,range,optional,installed,installed_version,satisfied,issue}.",
-            "Declare deps in mod.ini before testing in game: the loader fails a mod whose required dependency is missing/unsatisfied and F1 -> Runtime Mods -> Last error shows `requires ...`. `rmtool list --check <runtime_mods>` runs upstream rmod_list.py --check on the same manifests; dependencies are never auto-installed.",
+            "Checks and severities: missing/unsatisfied required dependency, conflicting peer, self-dependency, duplicate target and dependency/load-order/alias cycles are errors; optional dependencies that are missing/unsatisfied, load_order refs that are missing/invalid/self, present-but-invalid optional peers and advisory-tier findings are warnings. Cycles list participants and resolved edges, e.g. `dependency cycle: a -> b -> a (a requires b; b requires a)`; ordering mirrors the loader wait model so multi-provider aliases do not create false cycles.",
+            "Exit codes: 0 = ok (no error-severity issue; advisories do not fail), 1 = errors (a valid --json report is still printed), 2 = fatal (missing target/siblings, no mods found, bad usage). JSON report keys: tool, command, target, siblings, ok, mods (with provides), aliases, edges, conflicts, soft_conflicts, advisories, load_order, order, cycles, issues, errors, warnings; alias-resolved entries add alias/providers; advisory issue codes are recommends-*/suggests-*/soft-conflict/peer-invalid. `rmtool load-plan --json` adds aliases/advisories and per-edge statuses (recommends/suggests/soft_conflicts included; advisories never fail the plan).",
+            "Declare deps in mod.ini before testing in game: the loader fails a mod whose required dependency is missing/unsatisfied and F1 -> Runtime Mods -> Last error shows `requires ...`. `rmtool list --check <runtime_mods>` runs upstream rmod_list.py --check on the same manifests (advisories go to warnings; only hard problems fail); dependencies are never auto-installed.",
         ],
         "see": [
-            "MHGUXX-Relink docs/RUNTIME-MODS-GUIDE.md section 8 (dependencies, load order, conflicts)",
-            "MHGUXX-Relink docs/RUNTIME-MODS-API.md section 1 (manifest example with dependencies)",
-            "MHGUXX-Relink sdk/runtime-mod/rmod_check.py + rmod_list.py (dependency/range rules)",
-            "rmtool deps --help",
+            "MHGUXX-Relink docs/RUNTIME-MODS-GUIDE.md section 8 (dependencies, load order, conflicts, tiers)",
+            "MHGUXX-Relink docs/RUNTIME-MODS-API.md section 1 (manifest example with tiers/provides) + docs/evidence/2026-12-30-loader-deps-diagnostics.md",
+            "MHGUXX-Relink sdk/runtime-mod/rmod_check.py + rmod_list.py (tier/alias/cycle rules)",
+            "rmtool deps --help / rmtool load-plan --help",
+        ],
+    },
+    {
+        "id": "manifest-tiers-provides",
+        "title": "mod.ini with dependency tiers, provides aliases and advisory declarations",
+        "category": "workflow",
+        "summary": "Copy-paste mod.ini skeleton for hard/optional/soft conflicts, recommends/suggests and [mod] provides aliases resolved by the loader and rmtool deps/load-plan.",
+        "tags": ["workflow", "manifest", "mod.ini", "provides", "recommends", "suggests", "soft_conflicts", "dependencies", "load_order"],
+        "body": _d(
+            r"""
+            # mod.ini skeleton: six dependency/conflict/advisory sections + provides aliases.
+            # Exact mod ids always win; aliases resolve only when no exact id exists.
+            [mod]
+            id = {{mod_id}}
+            name = {{mod_id}}
+            version = 1.0.0
+            kind = lua
+            api = 1
+            game = 1.4.0
+            lua = main.lua
+            provides = shared-ui, combat-core
+
+            # Hard required: missing/invalid/mismatch => this mod does not load.
+            [dependencies]
+            base-lib = >=1.0.0, <2.0.0
+
+            # Optional: absent is fine; if present it must match (and loads first).
+            [optional_dependencies]
+            extra-ui = >=1.0.0
+
+            # Hard conflict: installed + matching range => this mod does not load.
+            [conflicts]
+            legacy-overhaul = >=1.0.0
+
+            # Advisory only (warning; load continues): install/enable a provider or relax the range.
+            [recommends]
+            shared-ui = >=1.0.0
+
+            # Hint-level advisory only; never fails a load.
+            [suggests]
+            damage-meter = *
+
+            # Soft conflict: installed + matching range => warning only; load continues.
+            [soft_conflicts]
+            old-hud = >=1.0.0
+
+            # Ordering against enabled mods/aliases (missing targets are ignored).
+            [load_order]
+            after = base-lib
+            """.rstrip()
+        ),
+        "notes": [
+            "Tiers (loader/runtime/rmod_check/rmtool deps contract): [dependencies] hard required; [optional_dependencies] absent OK, present must match; [conflicts] hard conflict; [recommends]/[suggests]/[soft_conflicts] advisory only. A target name may appear in only one of the six sections (duplicate => error).",
+            "provides = a, b: comma/space-separated aliases ([A-Za-z0-9._-]{1,48}, max 16, unique, not the mod's own id). Aliases work in all six sections and [load_order] after/before. Exact mod id wins; otherwise every sibling providing the alias is a candidate. required/optional needs any matching loadable provider; conflicts/soft_conflicts trigger on any matching provider; after/before wait for all resolved targets. Aliases resolve against loadable providers only; invalid/disabled providers do not satisfy a dependency.",
+            "Cycles: pending participants + resolved edges are reported (e.g. `dependency cycle: a -> b -> a (a requires b; b requires a)`); a second provider depending back on the dependent does not create a false cycle while another matching provider can load first. Startup/F1 diagnostics list failed mods with fix hints and advisory rows (`runtime_mods summary: ... advisory`).",
+            "Verify offline with `rmtool check MOD_DIR` (upstream rmod_check.py), `rmtool list --check MODS_DIR` (rmod_list.py; advisories are warnings, exit 1 only on hard problems), `rmtool deps MOD_DIR` / `rmtool load-plan MODS_DIR`. `rmtool release MOD_DIR --report-only` records deps issues/advisories.",
+            "Aliases are a dependency-resolution feature, not a package manager: nothing is auto-installed; ship or document the provider mods (or use distinct content IDs to avoid runtime content conflicts).",
+        ],
+        "see": [
+            "MHGUXX-Relink sdk/runtime-mod/mod.ini.example",
+            "MHGUXX-Relink docs/RUNTIME-MODS-GUIDE.md section 8 (依赖、加载顺序与冲突管理)",
+            "MHGUXX-Relink docs/evidence/2026-12-30-loader-deps-diagnostics.md",
+            "rmtool preset show workflow-deps",
         ],
     },
     {

@@ -41,13 +41,13 @@ rmtool/
   coexist.py    只读 Forge/RM 共存扫描（mod.ini/.nro/mods/plugins/forge*/recomplauncher.json；有界 BFS、不跟随符号链接、不写不执行、不验证 Forge）；
                 校验原生 ID/字段、元数据安全（拒绝控制字符/内联注释导致的 INI 截断）、默认 content key；复制 SDK lib/，生成 mod.ini/main.lua/README，并调 upstream rmod_check
   batch.py      JSON 规格一次生成混合内容模组（item/armor/weapon/style；style 键 `content_key`/`key`/slug `id`/默认 `<mod>:style/<n>`；暂存→rmod_check→发布；拒绝覆盖/重复字段/越界原生值；JSON 报告路径改写为最终输出）
-  load_plan.py  enabled.txt + deps/load_order 预测加载顺序（text/JSON/DOT；与 runtime 语义对齐）
-  deps.py       analyze()/format_text()：M3 依赖/版本/冲突/load_order 分析（siblings、范围语法、拓扑顺序、cycles、issues）
+  load_plan.py  enabled.txt + 六段依赖/provides 别名/advisory + loader 等待模型预测加载顺序与环（text/JSON/DOT；参与者+边；与 runtime/rmod_list 对齐）
+  deps.py       analyze()/format_text()：M3 依赖/版本/冲突/advisory/load_order 分析（六段、provides 别名/多 provider、环参与者+边、advisories/soft_conflicts、issues）
   release.py    release 流水线：check/audit/inspect/locale/deps + 可选 pack/verify + --with-index + release.json/RELEASE.md（确定性、拒绝覆盖、失败不产生输出）
   distribution.py index/install 包装：index 格式/覆盖/key-pub 互斥校验 + Ed25519 索引签名/验签（`ed25519:<b64>` 对原始字节）；install 安全 id/路径/sha256 校验、`--index-sig` 前置验签、dry-run、覆盖守卫、rmod_check 复检、JSON 报告
   ci.py         作者 GitHub Actions 工作流生成（Linux+Windows；克隆公开 Relink；check/audit/pack/verify/upload；根目录 .rm-ci 暂存并 prune 仓库杂项，tar 失败回退 git ls-files；runner.temp 仅 step env；真实 Actions 验证）
-  presets.py    list/get/render_preset() + list/get_template()：M3 27 预设 + 14 模板画廊（纯只读数据/占位符）
-  explain.py    TOPICS/explain()/explain_messages()：M3 错误解释知识库（正则+关键词评分；--check 用强匹配优先）；
+  presets.py    list/get/render_preset() + list/get_template()：M3 28 预设 + 14 模板画廊（纯只读数据/占位符；含 manifest-tiers-provides）
+  explain.py    TOPICS/explain()/explain_messages()：M3 错误解释知识库（22 主题：正则+关键词评分；含 bad-provides/deps-alias/deps-advisory；--check 用强匹配优先）；
   locale.py     report()/fill()：M3 本地化；按上游 rmod_check 规则解析 locales/*.ini（LANGS=8 语言、默认/mod 段、
                 #/; 注释、行内注释），报告缺失/多余/空/重复/解析错误，dry-run/--write/--create 追加缺失键
 ```
@@ -80,9 +80,9 @@ Relink 与 Monster-Ports 采用同一优先级：
 - **`coexist`**（M4 可选，只读）：`coexist.py` 按文件名/目录名启发式识别 RM mod 与 Forge 产物（`.nro`、`mods/` 布局、`plugins/`、`forge*` 证据目录、`recomplauncher.json`）；旧 `mhgu-sdk.nro`/`mhgu_sdk_runtime.nro` 精确匹配并额外警告（共享 GU 表/同表 ID 冲突/先备份存档；JSON 不变）；不读 `.nro` 内容、不执行、不验证 Forge；输出计数/`both_present`/警告（`rm.hook`/`rm.REPLACE`/`rm.AROUND`/`rm.patch_*` vs Forge detours、`rm.OVERRIDE`、人工复核）；exit 0 完成扫描 / 2 路径非法；不依赖 Relink。
 - **`index`/`install`**（M4）：`distribution.py` 读索引 JSON、校验格式/条目/路径/sha256；`index` 调上游 `pack index`（覆盖守卫/互斥 key|pub/格式校验/坏归档 rc1）+ 可选 Ed25519 索引签名（`--sign-key/--sig-out`；仅 rc0 有效索引签名；`--force` 清理旧签名）；`install` 调上游 `verify`（dry-run）或 `install` + `rmod_check.py` 复检，`--index-sig + --pub` 在解析/调用/写入前验签；`release --with-index` 在发布后对 `out` 跑 `pack index` 并把摘要写入 payload/RELEASE.md（`--key` 时自动签 `index.json.sig`；仅 flag 时出现 `index` 键；不改变默认输出）。
 - **`ports doctor/check --json/build/menu/map-port --dry-run`**（M1/M4）：`ports.py` 追加只读 doctor（必备脚本/ports/port.json + 可选工具链/NDK/Relink header；exit 0/1/2）、`check_json` 包装、`preflight_build`/`preflight_menu`/`preflight_map_port` 与对应 `format_*_plan`；`--dry-run` 不执行脚本、不建输出；`--ports`/`--relink` 可在 action 前后（子解析器均挂 common 选项）；menu/map-port 规则镜像真实 `build_menu.py`/`map_port.py`（notes 文件、qNNNNNNN.arc、source 结构、数值范围、out 约束）。
-- **`explain`**（M3）：`explain.py` 内置主题（id/title/patterns/cause/fix/see）；`explain(query)` 按精确 id、id/title 包含、正则 pattern、关键词评分（阈值 8）；`explain --check` 复用 `check` 的 `_parse_check_json`，每个消息优先 score≥30 的主题（最多 3 个）；JSON 输出 `results[].errors/warnings[].topics`；不依赖 Relink（`--check` 除外）。
-- **`deps`**（M3）：`deps.py` 解析 mod.ini 各段 + semver/range（文档/runtime 语法）；`analyze()` 输出报告，`format_text()` 人读；CLI `deps TARGET [--siblings] [--json]`，exit 0/1/2；不依赖 Relink。
-- **`preset`**（M3）：`presets.py` 27 个只读预设 + 模板画廊（覆盖 `templates.TEMPLATES`）；CLI `preset list|show|templates`，`--var KEY=VALUE` 替换 `{{key}}`；错误退出 2。
+- **`explain`**（M3）：`explain.py` 内置 22 个主题（id/title/patterns/cause/fix/see；新增 `bad-provides`/`deps-alias`/`deps-advisory`，`deps` 覆盖带边环/重复目标/自引用）；`explain(query)` 按精确 id、id/title 包含、正则 pattern、关键词评分（阈值 8）；`explain --check` 复用 `check` 的 `_parse_check_json`，每个消息优先 score≥30 的主题（最多 3 个）；JSON 输出 `results[].errors/warnings[].topics`；不依赖 Relink（`--check` 除外）。
+- **`deps`**（M3，2026-12-30 第六批扩展）：`deps.py` 解析 `[mod]`/六段依赖/`[load_order]` + semver/range（文档/runtime 语法）；精确 id 优先/多 provider 的 `provides` 别名解析；advisory 不失败；环带参与者+边；`analyze()` 输出 `mods`(provides)/`aliases`/`edges`(alias/providers)/`conflicts`/`soft_conflicts`/`advisories`/`load_order`/`order`/`cycles`/`issues`；`format_text()` 人读；CLI `deps TARGET [--siblings] [--json]`，exit 0/1/2；不依赖 Relink。
+- **`preset`**（M3）：`presets.py` 28 个只读预设 + 模板画廊（覆盖 `templates.TEMPLATES`；含 `manifest-tiers-provides` 与更新后的 `workflow-deps`/`workflow-explain`）；CLI `preset list|show|templates`，`--var KEY=VALUE` 替换 `{{key}}`；错误退出 2。
 - **`locale report/fill`**（M3）：`locale.py` 解析 `locales/<lang>.ini`（与 `rmod_check` 一致：默认 `[mod]` 段、`#`/`;` 注释、空白后行内注释）；`report` 对照 `--ref`（默认 en）输出 JSON/文本，问题退出 1；`fill` 只追加缺失键（不改已有键/空值；`--write` 才写、`--create` 才建文件，追加块带 `# TODO translate`）；不依赖 Relink 检出。
 - **`content new`**（M3）：生成完整 Lua 内容模组到 `<dest>/<mod-id>/`；`main.lua` 通过 `rm.asset_read('lib/mhgu.lua')` 加载上游 helper，声明内容后 `mhgu.finalize()`；原生 ID 校验（item 2991..65534、armor 1287..65535/part 0..4、weapon data_id 256..65535/kind 列表）；Workbench Builder 标签页通过 CLI 调用并显示输出；`--self-test` 生成 item 模组到 `.work/` 校验后清理。
 - **`inspect [--json]`**（M1）：只读静态体检；WASM 解析 import/export section（LEB128/名称/kind；未知 section 跳过），检查 `rmod_init` 导出并按 catalog 已知导入报告未知项；Native 识别 PE/ELF/Mach-O，可选符号工具检查 `rmod_init`；`ok=false` 返回 1。
@@ -101,7 +101,7 @@ Relink 与 Monster-Ports 采用同一优先级：
 ### 创作与预检
 
 - `templates.gallery` 与 `new` 共用模板名和来源清单。枚举只检查输入文件。`batch.read_spec` 严格解析字段，单条与批量共用 `content.declaration` 和 `write_mod`。批量先在同一文件系统暂存，SDK 校验成功才改名到最终目录。
-- `load-plan` 复用 `deps` 的清单和版本范围解析，额外支持选择多个目录。按 `enabled.txt` 和声明构图，传播必需依赖失败，用拓扑排序计算顺序。输出仅描述静态约束。
+- `load-plan` 复用 `deps` 的清单/版本范围/六段/provides 语义，额外支持选择多个目录。按 `enabled.txt` 和声明构造 loader 等待模型（after/before 等全部目标；required/optional 等任一匹配 provider），传播必需依赖失败，贪心发现顺序就绪；环列出全部 pending 参与者+边并标 `blocked`；advisory 只进 `advisories`。输出仅描述静态约束。
 - `locale.fill` 先解析所有目标，再暂存改动和原文。写入前检查文件是否变化，失败时逆序恢复。工作台对比两次预览的键、动作和参考值。
 - `check --json` 保留原始消息，为每个目标添加 `hints` 数组。知识库匹配只提供建议，不改变 SDK 退出码。
 
@@ -128,7 +128,7 @@ Relink 与 Monster-Ports 采用同一优先级：
 
 ## 6. 测试与临时文件
 
-- `make test` 导出 `TMPDIR=$(CURDIR)/.work/tmp`，使用 `unittest` + 临时假 Relink/假 Monster-Ports 目录；不依赖网络/游戏数据/上游仓库。**518 tests** 覆盖 doctor（含 strict/optional ports）、info、new/list/check/audit/pack 透传与退出码、api 搜索/标题/JSON、ports info/list/check/render/reserve/build/menu/map-port/run 与未知工具错误、catalog 各 section/过滤/未知 section、模板（lua 别名、wasm-rust 跨平台生成、Lua 示例模板、冲突与缺失参数）、`check --json` 解析与退出码、`inspect`（WASM 正常/未知导入/缺 rmod_init/坏 magic/缺文件、Lua、Native 格式）、`ports list --json` 解析、content builder（item/armor/weapon + 本地化/多级/校验，26；style 33）、batch 10、batch style 25、load-plan 9、locale fill 9、release 36（含索引签名）、distribution 37（含索引签名/验签）、ci 18、PR 评审修复 26、ports 扩展 89、deps 31、presets 74、coexist 34、CLI（含 index/install/release --with-index/--sign-key/--index-sig、style、coexist、ports dry-run）、含空格路径。
+- `make test` 导出 `TMPDIR=$(CURDIR)/.work/tmp`，使用 `unittest` + 临时假 Relink/假 Monster-Ports 目录；不依赖网络/游戏数据/上游仓库。**545 tests** 覆盖 doctor（含 strict/optional ports）、info、new/list/check/audit/pack 透传与退出码、api 搜索/标题/JSON、ports info/list/check/render/reserve/build/menu/map-port/run 与未知工具错误、catalog 各 section/过滤/未知 section、模板（lua 别名、wasm-rust 跨平台生成、Lua 示例模板、冲突与缺失参数）、`check --json` 解析与退出码、`inspect`（WASM 正常/未知导入/缺 rmod_init/坏 magic/缺文件、Lua、Native 格式）、`ports list --json` 解析、content builder（item/armor/weapon + 本地化/多级/校验，26；style 33）、batch 10、batch style 25、load-plan 17（含 tiers/provides/advisory + 2 真实对照）、locale fill 9、release 36（含索引签名）、distribution 37（含索引签名/验签）、ci 18、PR 评审修复 27、ports 扩展 89、deps 47（含 tiers/provides/advisory）、presets 75、coexist 34、CLI（含 index/install/release --with-index/--sign-key/--index-sig、style、coexist、ports dry-run）、含空格路径。
 - 仓库 `.work/` 为 gitignore 的本地工作目录（临时文件/日志），不提交。
 - 不用 `/tmp` 存构建/测试大文件；本地开发请把 `TMPDIR`/输出目录放在 `.work/` 下（`Makefile` 已设置）。
 

@@ -1,4 +1,4 @@
-"""Dependency, version, conflict and load-order analyzer for RM API mods (M3).
+"""Dependency, version, conflict, advisory and load-order analyzer for RM API mods (M3).
 
 Pure Python, read-only: parses ``mod.ini`` manifests in a sibling mod root
 (``runtime_mods/``-style: each mod is a sub-folder containing ``mod.ini``) and
@@ -7,48 +7,79 @@ reports how a target mod (or a whole installed set) resolves.
 Semantics
 ---------
 Manifest parsing, semver parsing, range matching, dependency/conflict/load
-order checks and cycle reporting follow upstream ``rmod_check.py`` and the
-runtime loader (``runtime/runtime_mod.c``):
+order checks and cycle reporting follow upstream ``rmod_check.py`` /
+``rmod_list.py`` and the runtime loader (``runtime/runtime_mod.c`` and
+``docs/evidence/2026-12-30-loader-deps-diagnostics.md`` in MHGUXX-Relink):
 
 * Sections: ``[mod]``, ``[dependencies]``, ``[optional_dependencies]``,
-  ``[conflicts]``, ``[load_order]`` (``after``/``before``).  Unknown sections,
-  bad section headers / lines, bad ids, invalid versions and invalid ranges
-  are reported as manifest issues instead of crashing.
-* Required dependency: must be installed, loadable, and its version must
-  match the range.  Missing/unsatisfied/invalid required dependencies are
-  errors.
-* Optional dependency: absent is normal (warning, then skipped); when present
-  its version must match the range (warning when not) and the peer is ordered
-  before the dependent.  A present-but-invalid optional peer is a warning.
-* Conflict: when the target is installed, loadable and its version matches
-  the range, the declaring mod fails to load (error).
-* ``load_order`` ``after``/``before``: soft ordering constraints.  Missing,
-  invalid or self references are warnings (the runtime ignores them); a
-  dependency/load-order cycle is an error because the runtime refuses to load
-  all mods in the cycle.
-* A mod referencing itself in any dependency section is an error.
+  ``[conflicts]``, ``[recommends]``, ``[suggests]``, ``[soft_conflicts]``,
+  ``[load_order]`` (``after``/``before``).  Unknown sections, bad section
+  headers / lines, bad ids, invalid versions, invalid ranges and bad
+  ``[mod] provides`` aliases are reported as manifest issues (errors) instead
+  of crashing.
+* Hard tiers: ``[dependencies]`` (required: missing/invalid/mismatch is an
+  error), ``[optional_dependencies]`` (absent is a warning and skipped; a
+  present peer must match the range or it is an error/warning per this tool's
+  contract; present-but-invalid peers are warnings), ``[conflicts]`` (an
+  installed, loadable target whose version matches is an error).
+* Advisory tiers (never fail a mod and never affect ``ok`` / ``order``):
+  ``[recommends]`` (absent / invalid / mismatch -> warning advisory),
+  ``[suggests]`` (hint-level warning advisory), ``[soft_conflicts]`` (an
+  installed, loadable target whose version matches -> warning advisory with
+  code ``soft-conflict``; ``peer-invalid`` when the target cannot load).
+* ``[mod] provides = alias1, alias2``: comma / space / tab-separated aliases
+  (``[A-Za-z0-9._-]{1,48}``, max 16, unique, not the mod's own id; violations
+  are ``bad-provides`` errors).  A target name resolves by exact mod id first
+  (aliases are ignored when an exact sibling id exists); only when no exact
+  id exists does it resolve to every sibling mod providing that alias.
+  Multi-provider rules mirror the loader: required / optional is satisfied by
+  any loadable matching provider, conflicts / soft_conflicts trigger on any
+  matching provider, recommends / suggests are satisfied by any matching
+  provider, and ``after`` / ``before`` wait for all resolved targets.
+  Alias-resolved edges / entries (only when at least one provider exists) carry
+  ``alias: true`` and a ``providers`` list (``[{"id", "version"}]``); exact
+  entries and targets with no provider keep their old shape and messages.
+* ``load_order`` ``after``/``before``: soft ordering constraints; aliases are
+  resolved; missing / disabled / invalid targets are warnings (ignored by the
+  runtime); self references are warnings.
+* Duplicate target names across any of the six dependency / conflict /
+  advisory sections are errors (``duplicate-dependency``); the first
+  declaration is retained for report entries.
+* Self references: ``[dependencies]`` / ``[optional_dependencies]`` /
+  ``[conflicts]`` are errors (``self-dependency`` / ``self-conflict``);
+  advisory self references are warnings only.  Alias self references (a mod
+  depending on an alias it provides itself while no exact sibling id exists)
+  behave like exact self references and mention the alias.
+* Cycles: ordering uses the loader wait model (``after`` / ``before`` wait for
+  all targets; required / optional wait until at least one matching provider
+  is ready), so a second provider that depends back on the dependent does not
+  create a false cycle while another matching provider can load first.
+  Pending mods form cycles; each ``dependency-cycle`` / ``load-order-cycle``
+  issue lists the participants path and the resolved edges, e.g.
+  ``mod.ini: dependency cycle: a -> b -> a (a requires b; b requires a)``.
+  ``cycles`` lists elementary cycles as ``[[a, b, a], ...]``; cycle members
+  and blocked dependents are appended to ``order`` in discovery order after
+  the acyclic prefix.
 * Duplicate mod ids in the siblings root: the first mod in folder-name order
-  is canonical for resolution/ordering; later duplicates get a ``duplicate-id``
-  error and are excluded from the order graph.
-* Duplicate dependency entries (same id twice in one section or across
+  is canonical for resolution/ordering; later duplicates get a
+  ``duplicate-id`` error and are excluded from the order graph.
+* Duplicate dependency entries (same target in one section or across
   sections) are an error, mirroring ``parse_manifest`` in the runtime.
 
 Differences from upstream ``rmod_check.py`` (intentional)
 ---------------------------------------------------------
 * Severity follows this tool's deps contract: a missing or mismatched
-  *required* dependency is an error, while a missing/mismatched *optional*
-  dependency is a warning (upstream ``rmod_check.py`` warns for a missing
-  required sibling and errors for a present optional version mismatch; the
-  runtime does fail a mod whose present optional dependency mismatches, so
-  ``rmtool check`` remains authoritative for runtime loadability).
+  *optional* dependency is a warning; upstream's static ``rmod_check.py``
+  reports a missing required sibling as a warning while the runtime refuses
+  to load, and ``rmtool check`` remains authoritative for runtime loadability.
+* Advisory targets that are installed but invalid produce ``*-invalid`` /
+  ``peer-invalid`` warnings with the provider problem; upstream simply treats
+  them as absent advisory targets.
 * ``load_order`` targets that are missing/invalid are reported (warnings);
   upstream only validates target id syntax.
 * Duplicate sibling ids and duplicate dependency entries are reported.
 * Ranges use the documented/runtime grammar (see above), and every AND/OR
   alternative is validated instead of short-circuiting.
-* ``order`` and ``cycles`` cover the whole in-scope graph (dependency,
-  optional and ``load_order`` constraints), with reverse ``load_order``
-  constraints on the target included in a mod-folder scope.
 
 Version ranges
 --------------
@@ -71,24 +102,27 @@ Scope
 * Siblings root = explicit ``siblings`` argument, else the parent of the mod
   folder, else the target directory itself.
 * Mod-folder target: the report covers the target plus installed, structurally
-  valid mods reachable through dependency/optional/load-order references, plus
-  valid mods whose ``load_order`` constrains the target itself (so the order
-  around the target includes mods that must load before/after it).  Invalid
-  peers are not expanded into the scope; they are reported through
-  ``peer-invalid`` / ``load-order-invalid`` issues (whose message embeds the
-  peer's first manifest problem).
+  valid mods reachable through dependency/optional/load-order references
+  (including resolved alias providers; exact id wins), plus valid mods whose
+  ``load_order`` constrains the target itself.  Invalid peers are not expanded
+  into the scope; they are reported through ``peer-invalid`` /
+  ``load-order-invalid`` issues (whose message embeds the peer's first
+  manifest problem).
   Dependency/conflict/load-order declarations of mods outside the scope (for
   example another mod sharing the same dependency) are not reported.
 * Sibling-root target: every mod in the root is in scope (plus any mods from an
   explicit ``siblings`` root) and all declarations are evaluated.
-* ``order`` contains the structurally valid mods in scope, topologically sorted
-  (dependencies and optional deps before dependents, ``load_order`` respected,
-  ties broken by folder-name discovery order).  Mods with fatal manifest
-  errors are excluded.  When a cycle exists, the acyclic prefix comes first and
-  remaining cycle members are appended in discovery order (like upstream
-  ``rmod_list.py``); details are in ``cycles`` and ``issues``.
-  Graph errors (missing deps, active conflicts, cycles) do not remove a
-  structurally valid mod from ``order``.
+* ``order`` contains the structurally valid mods in scope, ordered by a greedy
+  discovery-order readiness pass over the loader wait model: after/before wait
+  for every resolved target; required/optional wait until at least one
+  matching provider is ready.  This keeps the previous Kahn ordering for
+  dependency-only graphs while not creating false cycles for multi-provider
+  aliases.  Mods with fatal manifest errors are excluded.  When cycles exist,
+  the acyclic prefix comes first and pending members (including blocked
+  dependents) are appended in discovery order (like upstream ``rmod_list.py``);
+  details are in ``cycles`` and ``issues``.
+  Graph errors (missing deps, active conflicts, advisory findings, cycles) do
+  not remove a structurally valid mod from ``order``.
 * ``mods`` lists every mod in scope in folder-name order; in the sibling-root
   mode that includes invalid mods and duplicate-id losers.
 * In a mod folder context, a mod's version range matching is skipped for
@@ -97,36 +131,59 @@ Scope
 
 Issue codes
 -----------
-Manifest-level (error; the mod is excluded from ``order`` and treated as
-not loadable by dependents): ``bad-manifest``, ``bad-id``, ``bad-version``,
-``bad-range``, ``id-mismatch``, ``duplicate-dependency``, ``duplicate-id``,
-``self-dependency``, ``self-conflict``.
+Manifest-level (error unless noted; the mod is excluded from ``order`` and
+treated as not loadable): ``bad-manifest``, ``bad-id``, ``bad-version``,
+``bad-range``, ``bad-provides``, ``id-mismatch``, ``duplicate-dependency``,
+``duplicate-id``; ``self-dependency`` is an error for hard tiers and a warning
+for advisory tiers, ``self-conflict`` is an error for ``[conflicts]`` and a
+warning for ``[soft_conflicts]``.
 
-Dependency/conflict/order checks: ``missing-dependency`` (error for required,
-warning for optional), ``version-mismatch`` (error for required, warning for
-optional), ``peer-invalid`` (error for required dependency, warning for
-optional dependency / conflict target / load_order targets), ``conflict``
-(error), ``load-order-missing`` / ``load-order-invalid`` / ``load-order-self``
+Hard dependency/conflict/order checks: ``missing-dependency`` (error for
+required, warning for optional), ``version-mismatch`` (error for required,
+warning for optional), ``peer-invalid`` (error for required; warning for
+optional / conflict / advisory targets), ``conflict`` (error),
+``load-order-missing`` / ``load-order-invalid`` / ``load-order-self``
 (warnings), ``dependency-cycle`` / ``load-order-cycle`` (errors).
+
+Advisory checks (always warnings): ``recommends-missing``,
+``recommends-mismatch``, ``recommends-invalid``, ``suggests-missing``,
+``suggests-mismatch``, ``suggests-invalid``, ``soft-conflict`` (active soft
+conflict), ``peer-invalid`` (soft-conflict / advisory target cannot load).
+Advisory issues never make ``ok`` false and never remove a mod from ``order``.
 
 Report schema (JSON-serialisable, deterministic order)
 ------------------------------------------------------
-``{tool, command, target, siblings, ok, mods, edges, conflicts, load_order,
-order, cycles, issues, errors, warnings}`` where
+``{tool, command, target, siblings, ok, mods, aliases, edges, conflicts,
+soft_conflicts, advisories, load_order, order, cycles, issues, errors,
+warnings}`` where
 
-* ``mods``: ``[{id, dir, version, kind}]`` (``version`` = raw manifest value or
-  ``""``, ``kind`` defaults to ``"lua"``).
+* ``mods``: ``[{id, dir, version, kind, provides}]`` (``provides`` = valid
+  aliases; ``version`` = raw manifest value or ``""``, ``kind`` defaults to
+  ``"lua"``).
+* ``aliases``: ``{alias: [provider mod ids]}`` for canonical mods in discovery
+  order (including invalid providers; resolution ignores invalid ones).
 * ``edges``: ``[{from, to, range, optional, installed, installed_version,
-  satisfied, issue}]``; ``issue`` is an issue code or ``None``; ``satisfied``
-  means installed + loadable peer + matching range.
-* ``conflicts``: ``[{from, to, range, installed, installed_version, conflict}]``.
+  satisfied, issue}]`` for ``[dependencies]`` / ``[optional_dependencies]``;
+  ``to`` is the declared target name (mod id or alias); ``issue`` is an issue
+  code or ``None``; ``satisfied`` means a loadable target matches the range.
+  Alias-resolved entries additionally carry ``alias: true`` and ``providers:
+  [{id, version}]`` (all candidate providers in discovery order).
+* ``conflicts``: ``[{from, to, range, installed, installed_version,
+  conflict}]`` (+ ``alias`` / ``providers`` for alias-resolved entries).
+* ``soft_conflicts``: same shape as ``conflicts``; ``conflict`` true means an
+  active soft conflict (warning only; never fails the mod).
+* ``advisories``: ``[{from, to, range, tier, installed, installed_version,
+  satisfied, issue}]`` for ``[recommends]`` / ``[suggests]`` entries
+  (``tier`` is ``"recommends"`` or ``"suggests"``; + alias fields when
+  resolved through a provider alias).
 * ``load_order``: ``[{mod, after, before}]`` for mods declaring well-formed
-  constraints (declaration order, duplicates removed).
+  constraints (declaration order, duplicates removed; declared names, not
+  alias-resolved).
 * ``order``: ``[mod id, ...]``; ``cycles``: ``[[a, b, a], ...]``.
 * ``issues``: ``[{severity, code, mod, peer, range, message}]`` in a stable
-  phase order (manifest issues, dependency checks, conflict checks, load-order
-  checks, cycles); ``errors`` / ``warnings`` are the corresponding
-  ``"<mod>: <message>"`` strings.
+  phase order (manifest issues, hard dependency edges, conflicts,
+  soft_conflicts, advisories, load-order checks, cycles); ``errors`` /
+  ``warnings`` are the corresponding ``"<mod>: <message>"`` strings.
 * ``ok`` is ``True`` when no error-severity issue exists.
 
 Suggested CLI wiring (Lead owns ``rmtool/cli.py``)::
@@ -156,9 +213,28 @@ __all__ = [
     "range_valid",
 ]
 
-KNOWN_SECTIONS = ("mod", "dependencies", "optional_dependencies", "conflicts", "load_order")
-DEP_SECTIONS = ("dependencies", "optional_dependencies", "conflicts")
+KNOWN_SECTIONS = (
+    "mod",
+    "dependencies",
+    "optional_dependencies",
+    "conflicts",
+    "recommends",
+    "suggests",
+    "soft_conflicts",
+    "load_order",
+)
+DEP_SECTIONS = (
+    "dependencies",
+    "optional_dependencies",
+    "conflicts",
+    "recommends",
+    "suggests",
+    "soft_conflicts",
+)
+HARD_DEP_SECTIONS = ("dependencies", "optional_dependencies", "conflicts")
+ADVISORY_SECTIONS = ("recommends", "suggests", "soft_conflicts")
 LOAD_ORDER_KEYS = ("after", "before")
+MAX_PROVIDES = 16
 
 MOD_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,48}")
 _INLINE_COMMENT_RE = re.compile(r"\s[#;]")
@@ -415,13 +491,29 @@ def range_valid(rng: str | None) -> tuple[bool, str]:
 
 @dataclass
 class _DepDecl:
-    """One well-formed dependency/conflict declaration from a manifest."""
+    """One well-formed dependency/conflict/advisory declaration from a manifest."""
 
     id: str
     range: str
     section: str
     optional: bool = False
     self_ref: bool = False
+    self_alias: bool = False
+
+    @property
+    def tier(self) -> str:
+        return {
+            "dependencies": "required",
+            "optional_dependencies": "optional",
+            "conflicts": "conflict",
+            "recommends": "recommends",
+            "suggests": "suggests",
+            "soft_conflicts": "soft_conflicts",
+        }[self.section]
+
+    @property
+    def advisory(self) -> bool:
+        return self.section in ADVISORY_SECTIONS
 
 
 @dataclass
@@ -437,8 +529,11 @@ class _Mod:
     valid: bool
     manifest_issues: list[dict] = field(default_factory=list)
     manifest_problem: str | None = None
+    provides: list[str] = field(default_factory=list)
     dep_decls: list[_DepDecl] = field(default_factory=list)
     conflict_decls: list[_DepDecl] = field(default_factory=list)
+    advisory_decls: list[_DepDecl] = field(default_factory=list)
+    soft_conflict_decls: list[_DepDecl] = field(default_factory=list)
     after: list[str] = field(default_factory=list)
     before: list[str] = field(default_factory=list)
 
@@ -510,9 +605,18 @@ def _load_mod(mod_dir: Path) -> _Mod:
     fatal = False
     first_problem: str | None = None
 
-    def add_issue(code: str, message: str, *, peer: str | None = None, range_: str | None = None) -> None:
+    def add_issue(
+        code: str,
+        message: str,
+        *,
+        peer: str | None = None,
+        range_: str | None = None,
+        severity: str = "error",
+    ) -> None:
         nonlocal fatal, first_problem
-        issues.append(_make_issue("error", code, None, message, peer=peer, range_=range_))
+        issues.append(_make_issue(severity, code, None, message, peer=peer, range_=range_))
+        if severity != "error":
+            return
         fatal = True
         if first_problem is None:
             first_problem = message[len("mod.ini: ") :] if message.startswith("mod.ini: ") else message
@@ -521,8 +625,11 @@ def _load_mod(mod_dir: Path) -> _Mod:
     version = ""
     version_parsed: SemVer | None = None
     kind = "lua"
+    provides: list[str] = []
     dep_decls: list[_DepDecl] = []
     conflict_decls: list[_DepDecl] = []
+    advisory_decls: list[_DepDecl] = []
+    soft_conflict_decls: list[_DepDecl] = []
     after: list[str] = []
     before: list[str] = []
 
@@ -562,8 +669,39 @@ def _load_mod(mod_dir: Path) -> _Mod:
                 add_issue("bad-version", f"mod.ini: invalid version '{raw_version}' (use MAJOR.MINOR.PATCH[-pre])")
         kind = meta.get("kind") or "lua"
 
-        # Dependency declarations in file order; duplicate ids are rejected the
-        # same way runtime parse_manifest does (across all three sections).
+        # [mod] provides = alias1, alias2 (comma/space/tab separated; upstream
+        # runtime/rmod_check rules: valid id syntax, max 16, unique, not self).
+        if "provides" in meta:
+            raw_provides = meta.get("provides", "")
+            tokens = [tok for tok in re.split(r"[,\s]+", raw_provides.strip()) if tok]
+            if not tokens:
+                add_issue("bad-provides", "mod.ini: [mod] provides is empty")
+            else:
+                if len(tokens) > MAX_PROVIDES:
+                    add_issue(
+                        "bad-provides",
+                        f"mod.ini: too many [mod] provides aliases ({len(tokens)}; max {MAX_PROVIDES})",
+                    )
+                seen_provides: set[str] = set()
+                for tok in tokens:
+                    if not MOD_ID_RE.fullmatch(tok):
+                        add_issue(
+                            "bad-provides",
+                            f"mod.ini: [mod] provides has bad alias '{tok}' (use [A-Za-z0-9._-], up to 48 chars)",
+                        )
+                        continue
+                    if tok in seen_provides:
+                        add_issue("bad-provides", f"mod.ini: [mod] provides has duplicate alias '{tok}'")
+                        continue
+                    seen_provides.add(tok)
+                    if tok == mod_id:
+                        add_issue("bad-provides", f"mod.ini: [mod] provides alias '{tok}' duplicates mod id")
+                        continue
+                    provides.append(tok)
+
+        # Dependency declarations in file order; duplicate target names are
+        # rejected across all six dependency/conflict/advisory sections (the
+        # runtime shares one RM_MAX_DEPS table across them).
         seen_dep: set[str] = set()
         for section, dep_id, raw_range in dep_lines:
             dep_range = raw_range or "*"
@@ -573,6 +711,7 @@ def _load_mod(mod_dir: Path) -> _Mod:
             if dep_id in seen_dep:
                 add_issue("duplicate-dependency", f"mod.ini: duplicate dependency entry '{dep_id}'", peer=dep_id, range_=dep_range)
                 continue
+            seen_dep.add(dep_id)
             ok, why = range_valid(dep_range)
             if not ok:
                 add_issue(
@@ -582,16 +721,45 @@ def _load_mod(mod_dir: Path) -> _Mod:
                     range_=dep_range,
                 )
                 continue
-            seen_dep.add(dep_id)
-            self_ref = dep_id == mod_id
-            if self_ref:
-                code = "self-conflict" if section == "conflicts" else "self-dependency"
-                add_issue(code, f"mod.ini: [{section}] '{dep_id}' refers to this mod itself", peer=dep_id, range_=dep_range)
-            decl = _DepDecl(id=dep_id, range=dep_range, section=section, optional=section == "optional_dependencies", self_ref=self_ref)
-            if section == "conflicts":
-                conflict_decls.append(decl)
-            else:
+            hard = section in HARD_DEP_SECTIONS
+            self_ref = False
+            if dep_id == mod_id:
+                self_ref = True
+                if section == "conflicts":
+                    add_issue("self-conflict", f"mod.ini: [{section}] '{dep_id}' refers to this mod itself", peer=dep_id, range_=dep_range)
+                elif hard:
+                    add_issue("self-dependency", f"mod.ini: [{section}] '{dep_id}' refers to this mod itself", peer=dep_id, range_=dep_range)
+                elif section == "soft_conflicts":
+                    add_issue(
+                        "self-conflict",
+                        f"mod.ini: [{section}] '{dep_id}' refers to this mod itself (advisory only)",
+                        peer=dep_id,
+                        range_=dep_range,
+                        severity="warning",
+                    )
+                else:
+                    add_issue(
+                        "self-dependency",
+                        f"mod.ini: [{section}] '{dep_id}' refers to this mod itself (advisory only)",
+                        peer=dep_id,
+                        range_=dep_range,
+                        severity="warning",
+                    )
+            decl = _DepDecl(
+                id=dep_id,
+                range=dep_range,
+                section=section,
+                optional=section == "optional_dependencies",
+                self_ref=self_ref,
+            )
+            if section in ("dependencies", "optional_dependencies"):
                 dep_decls.append(decl)
+            elif section == "conflicts":
+                conflict_decls.append(decl)
+            elif section in ("recommends", "suggests"):
+                advisory_decls.append(decl)
+            else:  # soft_conflicts
+                soft_conflict_decls.append(decl)
 
         # [load_order]: only after/before keys; bad target ids are manifest errors.
         order_sec = sections.get("load_order", {})
@@ -617,8 +785,11 @@ def _load_mod(mod_dir: Path) -> _Mod:
         valid=not fatal,
         manifest_issues=issues,
         manifest_problem=first_problem,
+        provides=provides,
         dep_decls=dep_decls,
         conflict_decls=conflict_decls,
+        advisory_decls=advisory_decls,
+        soft_conflict_decls=soft_conflict_decls,
         after=after,
         before=before,
     )
@@ -676,9 +847,104 @@ def _resolve_siblings(siblings: str | Path) -> Path:
 # --------------------------------------------------------------------------- checks
 
 
-def _eval_dep(mod: _Mod, decl: _DepDecl, by_id: dict[str, _Mod]) -> tuple[dict, dict | None]:
-    """Evaluate one dependency/optional declaration; returns ``(edge, issue|None)``."""
-    if decl.self_ref:
+def _alias_maps(mods: list[_Mod], by_id: dict[str, _Mod]) -> tuple[dict[str, list[_Mod]], dict[str, list[_Mod]]]:
+    """Return ``(valid_providers, all_providers)`` mapping alias -> canonical mods."""
+    valid: dict[str, list[_Mod]] = {}
+    all_providers: dict[str, list[_Mod]] = {}
+    for mod in mods:
+        if by_id.get(mod.id) is not mod:
+            continue  # duplicate-id losers are never providers
+        for alias in mod.provides:
+            all_providers.setdefault(alias, []).append(mod)
+            if mod.valid:
+                valid.setdefault(alias, []).append(mod)
+    return valid, all_providers
+
+
+def _mark_self_aliases(mods: list[_Mod], by_id: dict[str, _Mod]) -> None:
+    """Flag declarations that refer to an alias the declaring mod provides itself.
+
+    Mirrors the loader: an exact sibling id wins; a self alias only counts when
+    no exact sibling id matches.  Hard tiers are errors (the mod fails manifest
+    validation); advisory tiers are warnings.
+    """
+    for mod in mods:
+        decls = mod.dep_decls + mod.conflict_decls + mod.advisory_decls + mod.soft_conflict_decls
+        for decl in decls:
+            if decl.self_ref or decl.self_alias:
+                continue
+            if decl.id not in mod.provides or decl.id in by_id:
+                continue
+            decl.self_alias = True
+            hard = decl.section in HARD_DEP_SECTIONS
+            code = "self-conflict" if decl.section in ("conflicts", "soft_conflicts") else "self-dependency"
+            suffix = " (alias)" if hard else " (alias; advisory only)"
+            message = f"mod.ini: [{decl.section}] '{decl.id}' refers to this mod itself{suffix}"
+            severity = "error" if hard else "warning"
+            mod.manifest_issues.append(_make_issue(severity, code, mod.id, message, peer=decl.id, range_=decl.range))
+            if hard:
+                mod.valid = False
+                if mod.manifest_problem is None:
+                    mod.manifest_problem = message[len("mod.ini: ") :]
+
+
+def _resolve_targets(
+    mod: _Mod,
+    name: str,
+    by_id: dict[str, _Mod],
+    all_providers: dict[str, list[_Mod]],
+) -> tuple[bool, list[_Mod], list[_Mod]]:
+    """Resolve a declared target name to ``(alias, candidates, valid)``.
+
+    Exact mod ids win over aliases (even when the exact target is invalid);
+    only when no exact id exists does the name resolve to every sibling mod
+    whose ``[mod] provides`` lists it.  ``candidates`` includes invalid
+    providers for diagnostics; ``valid`` only loadable ones.
+    """
+    exact = by_id.get(name)
+    if exact is not None:
+        return False, [exact], ([exact] if exact.valid else [])
+    candidates = [provider for provider in all_providers.get(name, []) if provider is not mod]
+    if not candidates:
+        # No exact id and no provider: a plain missing target (keeps the
+        # historical missing-dependency messages and edge shape).
+        return False, [], []
+    valid = [provider for provider in candidates if provider.valid]
+    return True, candidates, valid
+
+
+def _matching(providers: list[_Mod], rng: str) -> list[_Mod]:
+    """Loadable providers whose version matches *rng* (invalid ranges match none)."""
+    out: list[_Mod] = []
+    for provider in providers:
+        try:
+            if range_matches(provider.version, rng):
+                out.append(provider)
+        except ValueError:
+            continue
+    return out
+
+
+def _fmt_providers(providers: list[_Mod]) -> str:
+    return ", ".join(f"{provider.id} {provider.version or '?'}" for provider in providers)
+
+
+def _provider_list(providers: list[_Mod]) -> list[dict[str, str | None]]:
+    return [{"id": provider.id, "version": provider.version or None} for provider in providers]
+
+
+def _invalid_detail(candidates: list[_Mod]) -> str:
+    return "; ".join(f"{p.id}: {p.manifest_problem or 'invalid manifest'}" for p in candidates)
+
+
+def _eval_dep(
+    mod: _Mod,
+    decl: _DepDecl,
+    by_id: dict[str, _Mod],
+    all_providers: dict[str, list[_Mod]],
+) -> tuple[dict, dict | None]:
+    """Evaluate one required/optional declaration; returns ``(edge, issue|None)``."""
+    if decl.self_ref or decl.self_alias:
         edge = {
             "from": mod.id,
             "to": decl.id,
@@ -689,79 +955,89 @@ def _eval_dep(mod: _Mod, decl: _DepDecl, by_id: dict[str, _Mod]) -> tuple[dict, 
             "satisfied": False,
             "issue": "self-dependency",
         }
+        if decl.self_alias:
+            edge["alias"] = True
+            edge["providers"] = _provider_list([mod])
         return edge, None  # manifest issue already emitted for the self reference
 
-    peer = by_id.get(decl.id)
-    if peer is None:
-        if decl.optional:
+    alias, candidates, valid = _resolve_targets(mod, decl.id, by_id, all_providers)
+
+    def edge_of(installed: bool, installed_version: str | None, satisfied: bool, issue: str | None) -> dict:
+        edge = {
+            "from": mod.id,
+            "to": decl.id,
+            "range": decl.range,
+            "optional": decl.optional,
+            "installed": installed,
+            "installed_version": installed_version,
+            "satisfied": satisfied,
+            "issue": issue,
+        }
+        if alias:
+            edge["alias"] = True
+            edge["providers"] = _provider_list(candidates)
+        return edge
+
+    if not candidates:
+        if alias:
+            if decl.optional:
+                message = f"mod.ini: optional dependency alias '{decl.id}' is not provided by any sibling mod (skipped)"
+            else:
+                message = (
+                    f"mod.ini: required dependency alias '{decl.id}' is not provided by any sibling mod "
+                    f"(add [mod] provides = {decl.id} to a mod, or depend on the mod id)"
+                )
+        elif decl.optional:
             rng_part = "" if decl.range == "*" else f" ({decl.range})"
             message = f"mod.ini: optional dependency '{decl.id}'{rng_part} is not installed (skipped)"
-            issue = _make_issue("warning", "missing-dependency", mod.id, message, peer=decl.id, range_=decl.range)
         else:
             message = (
                 f"mod.ini: required dependency '{decl.id}' is not in a sibling mod folder "
                 "(it must be installed; runtime refuses to load without it)"
             )
-            issue = _make_issue("error", "missing-dependency", mod.id, message, peer=decl.id, range_=decl.range)
-        edge = {
-            "from": mod.id,
-            "to": decl.id,
-            "range": decl.range,
-            "optional": decl.optional,
-            "installed": False,
-            "installed_version": None,
-            "satisfied": False,
-            "issue": "missing-dependency",
-        }
-        return edge, issue
+        severity = "warning" if decl.optional else "error"
+        issue = _make_issue(severity, "missing-dependency", mod.id, message, peer=decl.id, range_=decl.range)
+        return edge_of(False, None, False, "missing-dependency"), issue
 
-    installed_version = peer.version or None
-    if not peer.valid:
-        problem = peer.manifest_problem or "invalid manifest"
-        if decl.optional:
-            message = f"mod.ini: optional dependency '{decl.id}' is present but cannot load: {problem}; skipped"
-            issue = _make_issue("warning", "peer-invalid", mod.id, message, peer=decl.id, range_=decl.range)
+    installed_version = candidates[0].version or None
+    if not valid:
+        kind = "optional" if decl.optional else "required"
+        if alias:
+            message = f"mod.ini: {kind} dependency alias '{decl.id}' has no loadable provider: {_invalid_detail(candidates)}"
+            if decl.optional:
+                message += "; skipped"
         else:
-            message = f"mod.ini: required dependency '{decl.id}' is installed but cannot load: {problem}"
-            issue = _make_issue("error", "peer-invalid", mod.id, message, peer=decl.id, range_=decl.range)
-        edge = {
-            "from": mod.id,
-            "to": decl.id,
-            "range": decl.range,
-            "optional": decl.optional,
-            "installed": True,
-            "installed_version": installed_version,
-            "satisfied": False,
-            "issue": "peer-invalid",
-        }
-        return edge, issue
+            problem = candidates[0].manifest_problem or "invalid manifest"
+            if decl.optional:
+                message = f"mod.ini: optional dependency '{decl.id}' is present but cannot load: {problem}; skipped"
+            else:
+                message = f"mod.ini: required dependency '{decl.id}' is installed but cannot load: {problem}"
+        severity = "warning" if decl.optional else "error"
+        issue = _make_issue(severity, "peer-invalid", mod.id, message, peer=decl.id, range_=decl.range)
+        return edge_of(True, installed_version, False, "peer-invalid"), issue
 
-    try:
-        satisfied = range_matches(peer.version, decl.range)
-    except ValueError:
-        satisfied = False
-    edge = {
-        "from": mod.id,
-        "to": decl.id,
-        "range": decl.range,
-        "optional": decl.optional,
-        "installed": True,
-        "installed_version": installed_version,
-        "satisfied": satisfied,
-        "issue": None if satisfied else "version-mismatch",
-    }
-    if satisfied:
-        return edge, None
-    severity = "warning" if decl.optional else "error"
+    matching = _matching(valid, decl.range)
+    if matching:
+        return edge_of(True, matching[0].version or None, True, None), None
+
     kind = "optional" if decl.optional else "required"
-    message = f"mod.ini: {kind} dependency '{decl.id}' needs {decl.range}, sibling is {peer.version}"
+    if alias:
+        message = f"mod.ini: {kind} dependency alias '{decl.id}' needs {decl.range}, providers: {_fmt_providers(valid)}"
+    else:
+        message = f"mod.ini: {kind} dependency '{decl.id}' needs {decl.range}, sibling is {valid[0].version}"
+    severity = "warning" if decl.optional else "error"
     issue = _make_issue(severity, "version-mismatch", mod.id, message, peer=decl.id, range_=decl.range)
-    return edge, issue
+    return edge_of(True, valid[0].version or None, False, "version-mismatch"), issue
 
 
-def _eval_conflict(mod: _Mod, decl: _DepDecl, by_id: dict[str, _Mod]) -> tuple[dict, dict | None]:
-    """Evaluate one conflict declaration; returns ``(conflict_entry, issue|None)``."""
-    if decl.self_ref:
+def _eval_conflict(
+    mod: _Mod,
+    decl: _DepDecl,
+    by_id: dict[str, _Mod],
+    all_providers: dict[str, list[_Mod]],
+) -> tuple[dict, dict | None]:
+    """Evaluate one hard conflict declaration; returns ``(conflict_entry, issue|None)``."""
+    if decl.self_ref or decl.self_alias:
         entry = {
             "from": mod.id,
             "to": decl.id,
@@ -770,56 +1046,202 @@ def _eval_conflict(mod: _Mod, decl: _DepDecl, by_id: dict[str, _Mod]) -> tuple[d
             "installed_version": mod.version or None,
             "conflict": True,
         }
+        if decl.self_alias:
+            entry["alias"] = True
+            entry["providers"] = _provider_list([mod])
         return entry, None  # manifest issue already emitted for the self reference
 
-    peer = by_id.get(decl.id)
-    if peer is None:
+    alias, candidates, valid = _resolve_targets(mod, decl.id, by_id, all_providers)
+
+    def entry_of(installed: bool, installed_version: str | None, conflict: bool) -> dict:
         entry = {
             "from": mod.id,
             "to": decl.id,
             "range": decl.range,
-            "installed": False,
-            "installed_version": None,
-            "conflict": False,
+            "installed": installed,
+            "installed_version": installed_version,
+            "conflict": conflict,
         }
-        return entry, None
+        if alias:
+            entry["alias"] = True
+            entry["providers"] = _provider_list(candidates)
+        return entry
 
-    installed_version = peer.version or None
-    if not peer.valid:
-        problem = peer.manifest_problem or "invalid manifest"
-        message = f"mod.ini: conflict target '{decl.id}' is installed but cannot load: {problem}; no conflict"
+    if not candidates:
+        return entry_of(False, None, False), None
+
+    installed_version = candidates[0].version or None
+    if not valid:
+        if alias:
+            message = (
+                f"mod.ini: conflict target alias '{decl.id}' has no loadable provider: "
+                f"{_invalid_detail(candidates)}; no conflict"
+            )
+        else:
+            problem = candidates[0].manifest_problem or "invalid manifest"
+            message = f"mod.ini: conflict target '{decl.id}' is installed but cannot load: {problem}; no conflict"
         issue = _make_issue("warning", "peer-invalid", mod.id, message, peer=decl.id, range_=decl.range)
+        return entry_of(True, installed_version, False), issue
+
+    matching = _matching(valid, decl.range)
+    active = bool(matching)
+    if not active:
+        return entry_of(True, valid[0].version or None, False), None
+    if alias:
+        message = f"mod.ini: conflicts with alias '{decl.id}' (provider {_fmt_providers(matching)}, range {decl.range})"
+    else:
+        message = f"mod.ini: conflicts with sibling '{decl.id}' version {matching[0].version} (range {decl.range})"
+    issue = _make_issue("error", "conflict", mod.id, message, peer=decl.id, range_=decl.range)
+    return entry_of(True, matching[0].version or None, True), issue
+
+
+def _eval_advisory(
+    mod: _Mod,
+    decl: _DepDecl,
+    by_id: dict[str, _Mod],
+    all_providers: dict[str, list[_Mod]],
+) -> tuple[dict, dict | None]:
+    """Evaluate one recommends/suggests declaration; warnings only."""
+    tier = "recommends" if decl.section == "recommends" else "suggests"
+    suffix = "(hint; advisory only)" if tier == "suggests" else "(advisory only)"
+
+    def entry_of(
+        alias: bool,
+        installed: bool,
+        installed_version: str | None,
+        satisfied: bool,
+        issue: str | None,
+        candidates: list[_Mod],
+    ) -> dict:
+        entry = {
+            "from": mod.id,
+            "to": decl.id,
+            "range": decl.range,
+            "tier": tier,
+            "installed": installed,
+            "installed_version": installed_version,
+            "satisfied": satisfied,
+            "issue": issue,
+        }
+        if alias:
+            entry["alias"] = True
+            entry["providers"] = _provider_list(candidates)
+        return entry
+
+    if decl.self_ref or decl.self_alias:
+        return entry_of(decl.self_alias, True, mod.version or None, False, "self-dependency", [mod] if decl.self_alias else []), None
+
+    alias, candidates, valid = _resolve_targets(mod, decl.id, by_id, all_providers)
+    if not candidates:
+        message = (
+            f"mod.ini: [{decl.section}] '{decl.id}' {decl.range} is not in a sibling mod folder "
+            f"or provided as an alias {suffix}"
+        )
+        issue = _make_issue("warning", f"{tier}-missing", mod.id, message, peer=decl.id, range_=decl.range)
+        return entry_of(alias, False, None, False, f"{tier}-missing", candidates), issue
+
+    installed_version = candidates[0].version or None
+    if not valid:
+        message = (
+            f"mod.ini: [{decl.section}] '{decl.id}' target cannot load: {_invalid_detail(candidates)} "
+            f"(advisory only)"
+        )
+        issue = _make_issue("warning", f"{tier}-invalid", mod.id, message, peer=decl.id, range_=decl.range)
+        return entry_of(alias, True, installed_version, False, f"{tier}-invalid", candidates), issue
+
+    matching = _matching(valid, decl.range)
+    if matching:
+        return entry_of(alias, True, matching[0].version or None, True, None, candidates), None
+
+    if alias:
+        message = f"mod.ini: [{decl.section}] alias '{decl.id}' needs {decl.range}, providers: {_fmt_providers(valid)} {suffix}"
+    else:
+        message = f"mod.ini: [{decl.section}] '{decl.id}' needs {decl.range}, sibling is {valid[0].version} {suffix}"
+    issue = _make_issue("warning", f"{tier}-mismatch", mod.id, message, peer=decl.id, range_=decl.range)
+    return entry_of(alias, True, valid[0].version or None, False, f"{tier}-mismatch", candidates), issue
+
+
+def _eval_soft_conflict(
+    mod: _Mod,
+    decl: _DepDecl,
+    by_id: dict[str, _Mod],
+    all_providers: dict[str, list[_Mod]],
+) -> tuple[dict, dict | None]:
+    """Evaluate one [soft_conflicts] declaration; warnings only."""
+    if decl.self_ref or decl.self_alias:
         entry = {
             "from": mod.id,
             "to": decl.id,
             "range": decl.range,
             "installed": True,
-            "installed_version": installed_version,
+            "installed_version": mod.version or None,
             "conflict": False,
         }
-        return entry, issue
-
-    try:
-        active = range_matches(peer.version, decl.range)
-    except ValueError:
-        active = False
-    entry = {
-        "from": mod.id,
-        "to": decl.id,
-        "range": decl.range,
-        "installed": True,
-        "installed_version": installed_version,
-        "conflict": active,
-    }
-    if not active:
+        if decl.self_alias:
+            entry["alias"] = True
+            entry["providers"] = _provider_list([mod])
         return entry, None
-    message = f"mod.ini: conflicts with sibling '{decl.id}' version {peer.version} (range {decl.range})"
-    issue = _make_issue("error", "conflict", mod.id, message, peer=decl.id, range_=decl.range)
-    return entry, issue
+
+    alias, candidates, valid = _resolve_targets(mod, decl.id, by_id, all_providers)
+
+    def entry_of(installed: bool, installed_version: str | None, conflict: bool) -> dict:
+        entry = {
+            "from": mod.id,
+            "to": decl.id,
+            "range": decl.range,
+            "installed": installed,
+            "installed_version": installed_version,
+            "conflict": conflict,
+        }
+        if alias:
+            entry["alias"] = True
+            entry["providers"] = _provider_list(candidates)
+        return entry
+
+    if not candidates:
+        return entry_of(False, None, False), None
+
+    installed_version = candidates[0].version or None
+    if not valid:
+        if alias:
+            message = (
+                f"mod.ini: [soft_conflicts] target alias '{decl.id}' has no loadable provider: "
+                f"{_invalid_detail(candidates)}; no soft conflict (advisory only)"
+            )
+        else:
+            problem = candidates[0].manifest_problem or "invalid manifest"
+            message = (
+                f"mod.ini: [soft_conflicts] target '{decl.id}' is installed but cannot load: {problem}; "
+                "no soft conflict (advisory only)"
+            )
+        issue = _make_issue("warning", "peer-invalid", mod.id, message, peer=decl.id, range_=decl.range)
+        return entry_of(True, installed_version, False), issue
+
+    matching = _matching(valid, decl.range)
+    if not matching:
+        return entry_of(True, valid[0].version or None, False), None
+
+    if alias:
+        message = (
+            f"mod.ini: [soft_conflicts] conflicts with alias '{decl.id}' (provider {_fmt_providers(matching)}, "
+            f"range {decl.range}); advisory only, runtime warns and continues"
+        )
+    else:
+        message = (
+            f"mod.ini: [soft_conflicts] conflicts with sibling '{decl.id}' version {matching[0].version} "
+            f"(range {decl.range}); advisory only, runtime warns and continues"
+        )
+    issue = _make_issue("warning", "soft-conflict", mod.id, message, peer=decl.id, range_=decl.range)
+    return entry_of(True, matching[0].version or None, True), issue
 
 
-def _append_load_order_issues(mod: _Mod, by_id: dict[str, _Mod], issues: list[dict]) -> None:
-    """Emit warnings for load_order targets that are self/missing/invalid."""
+def _append_load_order_issues(
+    mod: _Mod,
+    by_id: dict[str, _Mod],
+    all_providers: dict[str, list[_Mod]],
+    issues: list[dict],
+) -> None:
+    """Emit warnings for load_order targets that are self/missing/invalid (alias-aware)."""
     for kind, tokens in (("after", mod.after), ("before", mod.before)):
         for tok in tokens:
             if tok == mod.id:
@@ -833,8 +1255,33 @@ def _append_load_order_issues(mod: _Mod, by_id: dict[str, _Mod], issues: list[di
                     )
                 )
                 continue
+            if tok in mod.provides and tok not in by_id:
+                issues.append(
+                    _make_issue(
+                        "warning",
+                        "load-order-self",
+                        mod.id,
+                        f"mod.ini: [load_order] {kind} references this mod itself via alias '{tok}' (ignored)",
+                        peer=tok,
+                    )
+                )
+                continue
             peer = by_id.get(tok)
-            if peer is None:
+            if peer is not None:
+                if not peer.valid:
+                    problem = peer.manifest_problem or "invalid manifest"
+                    issues.append(
+                        _make_issue(
+                            "warning",
+                            "load-order-invalid",
+                            mod.id,
+                            f"mod.ini: [load_order] {kind} references '{tok}', which cannot load: {problem}; ignored by the runtime",
+                            peer=tok,
+                        )
+                    )
+                continue
+            candidates = [provider for provider in all_providers.get(tok, []) if provider is not mod]
+            if not candidates:
                 issues.append(
                     _make_issue(
                         "warning",
@@ -844,14 +1291,16 @@ def _append_load_order_issues(mod: _Mod, by_id: dict[str, _Mod], issues: list[di
                         peer=tok,
                     )
                 )
-            elif not peer.valid:
-                problem = peer.manifest_problem or "invalid manifest"
+                continue
+            valid = [provider for provider in candidates if provider.valid]
+            if not valid:
+                problem = candidates[0].manifest_problem or "invalid manifest"
                 issues.append(
                     _make_issue(
                         "warning",
                         "load-order-invalid",
                         mod.id,
-                        f"mod.ini: [load_order] {kind} references '{tok}', which cannot load: {problem}; ignored by the runtime",
+                        f"mod.ini: [load_order] {kind} references alias '{tok}', whose providers cannot load: {problem}; ignored by the runtime",
                         peer=tok,
                     )
                 )
@@ -889,11 +1338,117 @@ def _find_cycles(adj: dict[str, list[str]], rank: dict[str, int]) -> list[list[s
     return cycles
 
 
+def _build_waits(
+    graph_mods: list[_Mod],
+    by_id: dict[str, _Mod],
+    valid_providers: dict[str, list[_Mod]],
+    all_providers: dict[str, list[_Mod]],
+) -> tuple[
+    dict[str, set[str]],
+    dict[str, list[set[str]]],
+    dict[str, list[tuple[str, str]]],
+    set[tuple[str, str]],
+    set[tuple[str, str]],
+]:
+    """Build the loader-style wait model over the valid mods in scope.
+
+    Returns ``(and_wait, or_groups, waits, dep_edges, order_edges)``:
+    ``and_wait[mid]`` = targets every one of which must be ready (after/before);
+    ``or_groups[mid]`` = one group per required/optional declaration (at least
+    one target in each group must be ready); ``waits[mid]`` = ``[(target,
+    edge_desc)]`` for cycle edge details; ``dep_edges`` / ``order_edges`` =
+    ``(waiter, prerequisite)`` pairs used to classify cycles.
+    """
+    graph_ids = {mod.id for mod in graph_mods}
+    and_wait: dict[str, set[str]] = {mod.id: set() for mod in graph_mods}
+    or_groups: dict[str, list[set[str]]] = {mod.id: [] for mod in graph_mods}
+    waits: dict[str, list[tuple[str, str]]] = {mod.id: [] for mod in graph_mods}
+    dep_edges: set[tuple[str, str]] = set()
+    order_edges: set[tuple[str, str]] = set()
+
+    for mod in graph_mods:
+        mid = mod.id
+        for decl in mod.dep_decls:
+            if decl.self_ref or decl.self_alias:
+                continue
+            alias, _candidates, valid = _resolve_targets(mod, decl.id, by_id, all_providers)
+            matching = [p for p in _matching(valid, decl.range) if p.id in graph_ids and p.id != mid]
+            if matching:
+                wait_targets = matching
+            else:
+                # A structurally valid target whose version does not match still
+                # keeps the historical ordering (dependent after target); the
+                # mismatch itself is reported as an error/warning above.
+                wait_targets = [p for p in valid if p.id in graph_ids and p.id != mid]
+            if not wait_targets:
+                continue
+            or_groups[mid].append({p.id for p in wait_targets})
+            verb = "optional" if decl.optional else "requires"
+            for provider in wait_targets:
+                desc = f"{mid} {verb} alias '{decl.id}' -> {provider.id}" if alias else f"{mid} {verb} {provider.id}"
+                waits[mid].append((provider.id, desc))
+                dep_edges.add((mid, provider.id))
+        for kind, tokens in (("after", mod.after), ("before", mod.before)):
+            for tok in tokens:
+                if tok == mid:
+                    continue
+                if tok in mod.provides and tok not in by_id:
+                    continue  # self alias: ignored (warning emitted elsewhere)
+                exact = by_id.get(tok)
+                if exact is not None:
+                    targets = [exact] if exact.valid and exact.id in graph_ids else []
+                    alias = False
+                else:
+                    targets = [p for p in valid_providers.get(tok, []) if p is not mod and p.id in graph_ids]
+                    alias = True
+                for target in targets:
+                    if target.id == mid:
+                        continue
+                    if kind == "after":
+                        and_wait[mid].add(target.id)
+                        desc = f"{mid} after alias '{tok}' -> {target.id}" if alias else f"{mid} after {target.id}"
+                        waits[mid].append((target.id, desc))
+                        order_edges.add((mid, target.id))
+                    else:
+                        and_wait[target.id].add(mid)
+                        desc = f"{mid} before alias '{tok}' -> {target.id}" if alias else f"{mid} before {target.id}"
+                        waits[target.id].append((mid, desc))
+                        order_edges.add((target.id, mid))
+    return and_wait, or_groups, waits, dep_edges, order_edges
+
+
+def _ready_order(
+    graph_mods: list[_Mod],
+    and_wait: dict[str, set[str]],
+    or_groups: dict[str, list[set[str]]],
+) -> tuple[set[str], list[str]]:
+    """Greedy discovery-order readiness pass matching the loader wait model."""
+    ready: set[str] = set()
+    order: list[str] = []
+    while True:
+        pick: str | None = None
+        for mod in graph_mods:
+            mid = mod.id
+            if mid in ready:
+                continue
+            if and_wait[mid] - ready:
+                continue
+            if any(not (group & ready) for group in or_groups[mid]):
+                continue
+            pick = mid
+            break
+        if pick is None:
+            break
+        ready.add(pick)
+        order.append(pick)
+    return ready, order
+
+
 # --------------------------------------------------------------------------- analyze
 
 
 def analyze(target: str | Path, *, siblings: str | Path | None = None) -> dict:
-    """Analyze dependencies/versions/conflicts/load order for a mod or mod root.
+    """Analyze dependencies/versions/conflicts/advisories/load order.
 
     ``target`` may be a mod directory (contains ``mod.ini``; a path to the
     ``mod.ini`` file itself is accepted) or a directory whose sub-folders are
@@ -939,26 +1494,48 @@ def analyze(target: str | Path, *, siblings: str | Path | None = None) -> dict:
         mod.valid = False
         if mod.manifest_problem is None:
             mod.manifest_problem = message
-    valid_ids = {mid for mid, mod in by_id.items() if mod.valid}
 
-    # Scope graph.  Forward: dependency/optional/load_order peers (only existing,
-    # valid mods are expanded).  Reverse load_order: valid mods whose ordering
-    # constraint touches the target itself, so constraints on the target are
-    # visible without pulling in every mod that merely shares a dependency.
-    # Reverse dependency/conflict links are deliberately not followed.
+    # Alias self-references need the sibling id index (an exact id wins).
+    _mark_self_aliases(mods, by_id)
+
+    valid_ids = {mid for mid, mod in by_id.items() if mod.valid}
+    valid_providers, all_providers = _alias_maps(mods, by_id)
+
+    # Scope graph.  Forward: dependency/optional and after/before peers
+    # (resolved through aliases; only valid targets are expanded).  Reverse
+    # load_order: valid mods whose ordering constraint resolves to the target
+    # itself, so constraints on the target stay visible without pulling in
+    # every mod that merely shares a dependency.
+
+    def _order_targets(owner: _Mod, name: str) -> list[str]:
+        if name == owner.id:
+            return []
+        if name in owner.provides and name not in by_id:
+            return []
+        exact = by_id.get(name)
+        if exact is not None:
+            return [exact.id] if exact.valid else []
+        return [provider.id for provider in valid_providers.get(name, []) if provider is not owner]
+
     fwd: dict[str, set[str]] = {mid: set() for mid in by_id}
     rev_order: dict[str, set[str]] = {mid: set() for mid in by_id}
     for mid, mod in by_id.items():
-        refs: set[str] = {decl.id for decl in mod.dep_decls}
-        refs.update(mod.after)
-        refs.update(mod.before)
+        refs: set[str] = set()
+        for decl in mod.dep_decls:
+            if decl.self_ref or decl.self_alias:
+                continue
+            _alias, _candidates, valid = _resolve_targets(mod, decl.id, by_id, all_providers)
+            refs.update(provider.id for provider in valid)
+        for name in mod.after + mod.before:
+            refs.update(_order_targets(mod, name))
         for ref in refs:
             if ref != mid and ref in valid_ids:
                 fwd[mid].add(ref)
         if mid in valid_ids:
-            for tok in mod.after + mod.before:
-                if tok in valid_ids and tok != mid:
-                    rev_order[tok].add(mid)
+            for name in mod.after + mod.before:
+                for ref in _order_targets(mod, name):
+                    if ref in valid_ids and ref != mid:
+                        rev_order[ref].add(mid)
 
     if mod_mode:
         seed_mod = next((mod for mod in mods if mod.dir == target_dir), None)
@@ -982,46 +1559,8 @@ def analyze(target: str | Path, *, siblings: str | Path | None = None) -> dict:
     analyzed_mods = [mod for mod in mods if mod.id in closure_ids]
     canonical_mods = sorted((by_id[mid] for mid in closure_ids), key=lambda mod: dir_index[mod.dir])
 
-    # Ordering graph over structurally valid canonical mods in scope.
-    graph_mods = [mod for mod in canonical_mods if mod.valid]
-    graph_index = {mod.id: index for index, mod in enumerate(graph_mods)}
-    prereq: dict[str, set[str]] = {mod.id: set() for mod in graph_mods}
-    dep_edges: set[tuple[str, str]] = set()
-    order_edges: set[tuple[str, str]] = set()
-    for mod in graph_mods:
-        for decl in mod.dep_decls:
-            if decl.id in graph_index and decl.id != mod.id:
-                prereq[mod.id].add(decl.id)
-                dep_edges.add((mod.id, decl.id))
-        for kind, tokens in (("after", mod.after), ("before", mod.before)):
-            for tok in tokens:
-                if tok == mod.id or tok not in graph_index:
-                    continue
-                if kind == "after":
-                    prereq[mod.id].add(tok)
-                    order_edges.add((mod.id, tok))
-                else:
-                    prereq[tok].add(mod.id)
-                    order_edges.add((tok, mod.id))
-
-    # Deterministic Kahn topological sort (ties by discovery order).  When a
-    # cycle remains, append its members in discovery order like rmod_list.py.
-    remaining = set(graph_index)
-    order: list[str] = []
-    while remaining:
-        ready = sorted((mid for mid in remaining if not (prereq[mid] & remaining)), key=lambda mid: graph_index[mid])
-        if not ready:
-            order.extend(sorted(remaining, key=lambda mid: graph_index[mid]))
-            break
-        pick = ready[0]
-        order.append(pick)
-        remaining.remove(pick)
-
-    adj = {mid: sorted(prereq[mid], key=lambda x: graph_index[x]) for mid in graph_index}
-    cycles = _find_cycles(adj, graph_index)
-
-    # Assemble report: issues in a stable phase order (manifest -> deps ->
-    # conflicts -> load order -> cycles).
+    # Assemble issues in a stable phase order: manifest -> hard deps ->
+    # conflicts -> soft conflicts -> advisories -> load order -> cycles.
     issues: list[dict] = []
     for mod in analyzed_mods:
         issues.extend(mod.manifest_issues)
@@ -1030,7 +1569,7 @@ def analyze(target: str | Path, *, siblings: str | Path | None = None) -> dict:
     for mod in canonical_mods:
         ordered_decls = [d for d in mod.dep_decls if not d.optional] + [d for d in mod.dep_decls if d.optional]
         for decl in ordered_decls:
-            edge, issue = _eval_dep(mod, decl, by_id)
+            edge, issue = _eval_dep(mod, decl, by_id, all_providers)
             edges.append(edge)
             if issue is not None:
                 issues.append(issue)
@@ -1038,8 +1577,24 @@ def analyze(target: str | Path, *, siblings: str | Path | None = None) -> dict:
     conflicts: list[dict] = []
     for mod in canonical_mods:
         for decl in mod.conflict_decls:
-            entry, issue = _eval_conflict(mod, decl, by_id)
+            entry, issue = _eval_conflict(mod, decl, by_id, all_providers)
             conflicts.append(entry)
+            if issue is not None:
+                issues.append(issue)
+
+    soft_conflicts: list[dict] = []
+    for mod in canonical_mods:
+        for decl in mod.soft_conflict_decls:
+            entry, issue = _eval_soft_conflict(mod, decl, by_id, all_providers)
+            soft_conflicts.append(entry)
+            if issue is not None:
+                issues.append(issue)
+
+    advisories: list[dict] = []
+    for mod in canonical_mods:
+        for decl in mod.advisory_decls:
+            entry, issue = _eval_advisory(mod, decl, by_id, all_providers)
+            advisories.append(entry)
             if issue is not None:
                 issues.append(issue)
 
@@ -1048,7 +1603,28 @@ def analyze(target: str | Path, *, siblings: str | Path | None = None) -> dict:
         if mod.after or mod.before:
             load_order.append({"mod": mod.id, "after": list(mod.after), "before": list(mod.before)})
     for mod in canonical_mods:
-        _append_load_order_issues(mod, by_id, issues)
+        _append_load_order_issues(mod, by_id, all_providers, issues)
+
+    # Ordering / cycle detection over the structurally valid mods in scope,
+    # using the loader wait model: after/before wait for every resolved target;
+    # required/optional wait until at least one matching provider is ready.
+    graph_mods = [mod for mod in canonical_mods if mod.valid]
+    graph_index = {mod.id: index for index, mod in enumerate(graph_mods)}
+    and_wait, or_groups, waits, dep_edges, _order_edges = _build_waits(
+        graph_mods, by_id, valid_providers, all_providers
+    )
+    ready, order = _ready_order(graph_mods, and_wait, or_groups)
+    pending_ids = [mod.id for mod in graph_mods if mod.id not in ready]
+    order.extend(pending_ids)
+    pending_set = set(pending_ids)
+    adj = {
+        mid: sorted(
+            {nxt for nxt, _desc in waits.get(mid, []) if nxt in pending_set and nxt != mid},
+            key=lambda x: graph_index[x],
+        )
+        for mid in pending_ids
+    }
+    cycles = _find_cycles(adj, graph_index)
 
     for cycle in cycles:
         path = " -> ".join(cycle)
@@ -1056,18 +1632,41 @@ def analyze(target: str | Path, *, siblings: str | Path | None = None) -> dict:
         is_dependency_cycle = any(pair in dep_edges for pair in pairs)
         code = "dependency-cycle" if is_dependency_cycle else "load-order-cycle"
         label = "dependency cycle" if is_dependency_cycle else "load-order cycle"
+        cset = set(cycle[:-1])
+        edge_descs: list[str] = []
+        for node in cycle[:-1]:
+            for target, desc in waits.get(node, []):
+                if target in cset and desc not in edge_descs:
+                    edge_descs.append(desc)
+        if not edge_descs:
+            # Defensive fallback: describe each participant with an incoming edge.
+            for node in cycle[:-1]:
+                for other in cycle[:-1]:
+                    for target, desc in waits.get(other, []):
+                        if target == node and desc not in edge_descs:
+                            edge_descs.append(desc)
+        detail = f" ({'; '.join(edge_descs)})" if edge_descs else ""
         issues.append(
             _make_issue(
                 "error",
                 code,
                 cycle[0],
-                f"mod.ini: {label}: {path}",
+                f"mod.ini: {label}: {path}{detail}",
                 peer=cycle[1] if len(cycle) > 1 else None,
             )
         )
 
-    errors = [f"{issue['mod']}: {issue['message']}" if issue["mod"] else str(issue["message"]) for issue in issues if issue["severity"] == "error"]
-    warnings = [f"{issue['mod']}: {issue['message']}" if issue["mod"] else str(issue["message"]) for issue in issues if issue["severity"] == "warning"]
+    errors = [
+        f"{issue['mod']}: {issue['message']}" if issue["mod"] else str(issue["message"])
+        for issue in issues
+        if issue["severity"] == "error"
+    ]
+    warnings = [
+        f"{issue['mod']}: {issue['message']}" if issue["mod"] else str(issue["message"])
+        for issue in issues
+        if issue["severity"] == "warning"
+    ]
+    aliases = {alias: [provider.id for provider in providers] for alias, providers in sorted(all_providers.items())}
 
     return {
         "tool": "rmtool",
@@ -1075,9 +1674,21 @@ def analyze(target: str | Path, *, siblings: str | Path | None = None) -> dict:
         "target": str(target_dir),
         "siblings": str(siblings_root),
         "ok": not errors,
-        "mods": [{"id": mod.id, "dir": str(mod.dir), "version": mod.version, "kind": mod.kind} for mod in analyzed_mods],
+        "mods": [
+            {
+                "id": mod.id,
+                "dir": str(mod.dir),
+                "version": mod.version,
+                "kind": mod.kind,
+                "provides": list(mod.provides),
+            }
+            for mod in analyzed_mods
+        ],
+        "aliases": aliases,
         "edges": edges,
         "conflicts": conflicts,
+        "soft_conflicts": soft_conflicts,
+        "advisories": advisories,
         "load_order": load_order,
         "order": order,
         "cycles": cycles,
@@ -1119,7 +1730,16 @@ def format_text(report: dict) -> str:
             marker = " [target]" if target and str(mod.get("dir") or "") == target else ""
             version = mod.get("version") or "?"
             kind = mod.get("kind") or "?"
-            lines.append(f"  {mod.get('id')} {version} ({kind})  {mod.get('dir') or ''}{marker}")
+            provides = [str(alias) for alias in (mod.get("provides") or [])]
+            provides_part = ("  provides=" + ", ".join(provides)) if provides else ""
+            lines.append(f"  {mod.get('id')} {version} ({kind}){provides_part}  {mod.get('dir') or ''}{marker}")
+
+    aliases = report.get("aliases") if isinstance(report.get("aliases"), dict) else {}
+    if aliases:
+        lines.append(f"aliases: {len(aliases)}")
+        for alias in sorted(aliases):
+            providers = [str(item) for item in (aliases.get(alias) or [])]
+            lines.append(f"  {alias} -> {', '.join(providers)}")
 
     edges = [edge for edge in (report.get("edges") or []) if isinstance(edge, dict)]
     if not edges:
@@ -1141,12 +1761,18 @@ def format_text(report: dict) -> str:
                 status = "UNSAT"
                 unsat_count += 1
             details: list[str] = []
+            if edge.get("alias"):
+                details.append("alias")
             if edge.get("optional"):
                 details.append("optional")
             if installed:
                 details.append(f"installed {edge.get('installed_version') or '?'}")
             else:
                 details.append("not installed")
+            providers = edge.get("providers")
+            if isinstance(providers, list) and providers:
+                rendered = ", ".join(f"{item.get('id')} {item.get('version') or '?'}" for item in providers if isinstance(item, dict))
+                details.append(f"providers: {rendered}")
             if issue:
                 details.append(str(issue))
             edge_lines.append(
@@ -1169,8 +1795,51 @@ def format_text(report: dict) -> str:
                 detail = f"installed {entry.get('installed_version') or '?'}"
             else:
                 detail = "not installed"
+            entry_alias = "alias, " if entry.get("alias") else ""
             lines.append(
-                f"  [{status:<8}] {entry.get('from')} -> {entry.get('to')} {entry.get('range') or '*'} ({detail})"
+                f"  [{status:<8}] {entry.get('from')} -> {entry.get('to')} {entry.get('range') or '*'} "
+                f"({entry_alias}{detail})"
+            )
+
+    soft_conflicts = [entry for entry in (report.get("soft_conflicts") or []) if isinstance(entry, dict)]
+    if soft_conflicts:
+        active_count = sum(1 for entry in soft_conflicts if entry.get("conflict"))
+        lines.append(f"soft_conflicts: {len(soft_conflicts)} ({active_count} active)")
+        for entry in soft_conflicts:
+            status = "SOFT-CONFLICT" if entry.get("conflict") else "clear"
+            if entry.get("installed"):
+                detail = f"installed {entry.get('installed_version') or '?'}"
+            else:
+                detail = "not installed"
+            entry_alias = "alias, " if entry.get("alias") else ""
+            lines.append(
+                f"  [{status:<13}] {entry.get('from')} -> {entry.get('to')} {entry.get('range') or '*'} "
+                f"({entry_alias}{detail})"
+            )
+
+    advisories = [entry for entry in (report.get("advisories") or []) if isinstance(entry, dict)]
+    if advisories:
+        warn_count = sum(1 for entry in advisories if entry.get("issue"))
+        lines.append(f"advisories: {len(advisories)} ({warn_count} advisory)")
+        for entry in advisories:
+            status = "WARN" if entry.get("issue") else "OK"
+            tier = str(entry.get("tier") or "recommends")
+            details: list[str] = []
+            if entry.get("alias"):
+                details.append("alias")
+            if entry.get("installed"):
+                details.append(f"installed {entry.get('installed_version') or '?'}")
+            else:
+                details.append("not installed")
+            providers = entry.get("providers")
+            if isinstance(providers, list) and providers:
+                rendered = ", ".join(f"{item.get('id')} {item.get('version') or '?'}" for item in providers if isinstance(item, dict))
+                details.append(f"providers: {rendered}")
+            if entry.get("issue"):
+                details.append(str(entry.get("issue")))
+            lines.append(
+                f"  [{status:<4}] {tier} {entry.get('from')} -> {entry.get('to')} {entry.get('range') or '*'} "
+                f"({', '.join(details)})"
             )
 
     load_order = [entry for entry in (report.get("load_order") or []) if isinstance(entry, dict)]

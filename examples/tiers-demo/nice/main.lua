@@ -1,0 +1,1 @@
+-- tiers/provides demo mod (no runtime effects; see examples/README.md)

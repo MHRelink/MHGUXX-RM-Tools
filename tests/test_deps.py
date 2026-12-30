@@ -30,8 +30,11 @@ TOP_LEVEL_KEYS = [
     "siblings",
     "ok",
     "mods",
+    "aliases",
     "edges",
     "conflicts",
+    "soft_conflicts",
+    "advisories",
     "load_order",
     "order",
     "cycles",
@@ -39,9 +42,14 @@ TOP_LEVEL_KEYS = [
     "errors",
     "warnings",
 ]
-MOD_KEYS = ["id", "dir", "version", "kind"]
+MOD_KEYS = ["id", "dir", "version", "kind", "provides"]
 EDGE_KEYS = ["from", "to", "range", "optional", "installed", "installed_version", "satisfied", "issue"]
+ALIAS_EDGE_KEYS = EDGE_KEYS + ["alias", "providers"]
 CONFLICT_KEYS = ["from", "to", "range", "installed", "installed_version", "conflict"]
+ALIAS_CONFLICT_KEYS = CONFLICT_KEYS + ["alias", "providers"]
+SOFT_CONFLICT_KEYS = ["from", "to", "range", "installed", "installed_version", "conflict"]
+ADVISORY_KEYS = ["from", "to", "range", "tier", "installed", "installed_version", "satisfied", "issue"]
+ALIAS_ADVISORY_KEYS = ADVISORY_KEYS + ["alias", "providers"]
 ISSUE_KEYS = ["severity", "code", "mod", "peer", "range", "message"]
 
 
@@ -67,22 +75,33 @@ class DepsTestCase(unittest.TestCase):
         deps: dict[str, str | None] | None = None,
         optional: dict[str, str | None] | None = None,
         conflicts: dict[str, str | None] | None = None,
+        recommends: dict[str, str | None] | None = None,
+        suggests: dict[str, str | None] | None = None,
+        soft_conflicts: dict[str, str | None] | None = None,
+        provides: list[str] | str | None = None,
         after: list[str] | str | None = None,
         before: list[str] | str | None = None,
         extra: str = "",
+        root: Path | None = None,
     ) -> Path:
         """Create a sibling mod folder with a minimally well-formed manifest."""
-        mod_dir = self.root / folder
+        mod_dir = (root or self.root) / folder
         mod_dir.mkdir(parents=True, exist_ok=True)
         lines = ["[mod]", f"id = {folder if mod_id is None else mod_id}"]
         if version is not None:
             lines.append(f"version = {version}")
         if kind is not None:
             lines.append(f"kind = {kind}")
+        if provides is not None:
+            joined = ", ".join(provides) if isinstance(provides, (list, tuple)) else str(provides)
+            lines.append(f"provides = {joined}")
         for section, entries in (
             ("dependencies", deps),
             ("optional_dependencies", optional),
             ("conflicts", conflicts),
+            ("recommends", recommends),
+            ("suggests", suggests),
+            ("soft_conflicts", soft_conflicts),
         ):
             if entries:
                 lines.append(f"[{section}]")
@@ -574,15 +593,24 @@ class SelfAndCycleTests(DepsTestCase):
         cycle_issue = two["issues"][0]
         self.assertEqual(cycle_issue["mod"], "a")
         self.assertEqual(cycle_issue["peer"], "b")
-        self.assertEqual(cycle_issue["message"], "mod.ini: dependency cycle: a -> b -> a")
-        self.assertEqual(two["errors"], ["a: mod.ini: dependency cycle: a -> b -> a"])
+        self.assertEqual(
+            cycle_issue["message"],
+            "mod.ini: dependency cycle: a -> b -> a (a requires b; b requires a)",
+        )
+        self.assertEqual(
+            two["errors"],
+            ["a: mod.ini: dependency cycle: a -> b -> a (a requires b; b requires a)"],
+        )
 
         three = self.analyze("c")
         self.assertIs(three["ok"], False)
         self.assertEqual(three["cycles"], [["c", "d", "e", "c"]])
         self.assertEqual(three["order"], ["c", "d", "e"])
         self.assertEqual([i["code"] for i in three["issues"]], ["dependency-cycle"])
-        self.assertEqual(three["issues"][0]["message"], "mod.ini: dependency cycle: c -> d -> e -> c")
+        self.assertEqual(
+            three["issues"][0]["message"],
+            "mod.ini: dependency cycle: c -> d -> e -> c (c requires d; d requires e; e requires c)",
+        )
 
         optional = self.analyze("opt1")
         self.assertIs(optional["ok"], False)
@@ -609,7 +637,7 @@ class SelfAndCycleTests(DepsTestCase):
         self.assertEqual([i["code"] for i in load_order_cycle["issues"]], ["load-order-cycle"])
         self.assertEqual(
             load_order_cycle["issues"][0]["message"],
-            "mod.ini: load-order cycle: x -> y -> x",
+            "mod.ini: load-order cycle: x -> y -> x (y before x; x before y)",
         )
         self.assertEqual(
             load_order_cycle["load_order"],
@@ -624,7 +652,10 @@ class SelfAndCycleTests(DepsTestCase):
         self.assertEqual(self.edge_tuples(mixed), [("p", "q", ">=1.0.0", False, True, "1.0.0", True, None)])
         self.assertEqual(mixed["cycles"], [["p", "q", "p"]])
         self.assertEqual([i["code"] for i in mixed["issues"]], ["dependency-cycle"])
-        self.assertEqual(mixed["issues"][0]["message"], "mod.ini: dependency cycle: p -> q -> p")
+        self.assertEqual(
+            mixed["issues"][0]["message"],
+            "mod.ini: dependency cycle: p -> q -> p (p requires q; q after p)",
+        )
 
     def test_multiple_cycles_in_root(self) -> None:
         self.write_mod("m", deps={"n": ">=1.0.0"})
@@ -640,7 +671,10 @@ class SelfAndCycleTests(DepsTestCase):
         self.assertEqual([i["code"] for i in report["issues"]], ["dependency-cycle", "dependency-cycle"])
         self.assertEqual(
             [i["message"] for i in report["issues"]],
-            ["mod.ini: dependency cycle: m -> n -> m", "mod.ini: dependency cycle: u -> v -> u"],
+            [
+                "mod.ini: dependency cycle: m -> n -> m (m requires n; n requires m)",
+                "mod.ini: dependency cycle: u -> v -> u (u requires v; v requires u)",
+            ],
         )
 
 
@@ -1122,6 +1156,496 @@ class TargetResolutionTests(DepsTestCase):
         self.assertEqual(json.loads(dumped), first)
 
 
+class TierAndProvidesTests(DepsTestCase):
+    """Tiered dependencies (recommends/suggests/soft_conflicts) and provides aliases."""
+
+    def test_provides_alias_satisfies_required_and_orders_provider_first(self) -> None:
+        lib_a = self.write_mod("lib-a", version="1.0.0", provides=["shared-lib"])
+        user = self.write_mod("user", deps={"shared-lib": ">=1.0.0"})
+
+        report = self.analyze("user")
+
+        self.assertIs(report["ok"], True)
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(report["warnings"], [])
+        self.assertEqual(self.mod_ids(report), ["lib-a", "user"])
+        self.assertEqual(report["mods"][0]["provides"], ["shared-lib"])
+        self.assertEqual(report["mods"][1]["provides"], [])
+        self.assertEqual(report["aliases"], {"shared-lib": ["lib-a"]})
+        self.assertEqual(
+            report["edges"],
+            [
+                {
+                    "from": "user",
+                    "to": "shared-lib",
+                    "range": ">=1.0.0",
+                    "optional": False,
+                    "installed": True,
+                    "installed_version": "1.0.0",
+                    "satisfied": True,
+                    "issue": None,
+                    "alias": True,
+                    "providers": [{"id": "lib-a", "version": "1.0.0"}],
+                }
+            ],
+        )
+        self.assertEqual(list(report["edges"][0].keys()), ALIAS_EDGE_KEYS)
+        self.assertEqual(report["order"], ["lib-a", "user"])
+        self.assertEqual(report["cycles"], [])
+        self.assertEqual(report["soft_conflicts"], [])
+        self.assertEqual(report["advisories"], [])
+        self.assertEqual(report["issues"], [])
+        # Scoping: target user pulls the alias provider into scope.
+        self.assertEqual(report["target"], str(user.resolve()))
+        self.assertIs(deps.analyze(lib_a)["ok"], True)
+
+    def test_multi_provider_required_uses_any_matching_provider(self) -> None:
+        self.write_mod("prov-a", version="1.0.0", provides="shared-lib")
+        self.write_mod("prov-b", version="2.0.0", provides="shared-lib")
+        self.write_mod("user", deps={"shared-lib": ">=2.0.0"})
+
+        report = self.analyze("user")
+
+        self.assertIs(report["ok"], True)
+        self.assertEqual(report["aliases"], {"shared-lib": ["prov-a", "prov-b"]})
+        edge = report["edges"][0]
+        self.assertTrue(edge["alias"])
+        self.assertTrue(edge["satisfied"])
+        self.assertEqual(edge["installed_version"], "2.0.0")
+        self.assertEqual(
+            edge["providers"],
+            [{"id": "prov-a", "version": "1.0.0"}, {"id": "prov-b", "version": "2.0.0"}],
+        )
+        # The dependent waits for a matching provider (prov-b), not every provider.
+        self.assertEqual(report["order"], ["prov-a", "prov-b", "user"])
+        self.assertEqual(report["issues"], [])
+
+        # No provider matches the range -> version-mismatch with providers listed.
+        self.write_mod("user2", deps={"shared-lib": ">=3.0.0"})
+        bad = self.analyze("user2")
+        self.assertIs(bad["ok"], False)
+        edge = bad["edges"][0]
+        self.assertEqual(edge["issue"], "version-mismatch")
+        self.assertIn("required dependency alias 'shared-lib' needs >=3.0.0, providers: prov-a 1.0.0, prov-b 2.0.0", bad["issues"][0]["message"])
+
+    def test_exact_mod_id_wins_over_alias_provider(self) -> None:
+        self.write_mod("shared-lib", version="0.5.0")
+        self.write_mod("prov", version="2.0.0", provides="shared-lib")
+        self.write_mod("user", deps={"shared-lib": ">=2.0.0"})
+
+        report = self.analyze("user")
+
+        self.assertIs(report["ok"], False)
+        edge = report["edges"][0]
+        self.assertNotIn("alias", edge)
+        self.assertNotIn("providers", edge)
+        self.assertEqual(edge["installed_version"], "0.5.0")
+        self.assertEqual(edge["issue"], "version-mismatch")
+        self.assertEqual(list(edge.keys()), EDGE_KEYS)
+        self.assertEqual(
+            report["issues"][0]["message"],
+            "mod.ini: required dependency 'shared-lib' needs >=2.0.0, sibling is 0.5.0",
+        )
+        # Exact id wins for scope/ordering too: only the exact shared-lib is in scope.
+        self.assertEqual(report["order"], ["shared-lib", "user"])
+        self.assertEqual(report["aliases"], {"shared-lib": ["prov"]})
+
+    def test_missing_and_invalid_alias_providers(self) -> None:
+        # No exact id and no provider: historical missing-target message/shape.
+        self.write_mod("lonely", deps={"shared-lib": ">=1.0.0"})
+        missing = self.analyze("lonely")
+        self.assertIs(missing["ok"], False)
+        edge = missing["edges"][0]
+        self.assertNotIn("alias", edge)
+        self.assertEqual(edge["installed"], False)
+        self.assertEqual(edge["issue"], "missing-dependency")
+        self.assertIn("required dependency 'shared-lib' is not in a sibling mod folder", missing["issues"][0]["message"])
+
+        # Only an invalid provider exists: alias edge lists it and reports peer-invalid.
+        self.write_mod("bad-prov", version="nope", provides="shared-lib")
+        self.write_mod("user", deps={"shared-lib": ">=1.0.0"})
+        invalid = self.analyze("user")
+        self.assertIs(invalid["ok"], False)
+        edge = invalid["edges"][0]
+        self.assertTrue(edge["alias"])
+        self.assertTrue(edge["installed"])
+        self.assertFalse(edge["satisfied"])
+        self.assertEqual(edge["issue"], "peer-invalid")
+        self.assertEqual(edge["providers"], [{"id": "bad-prov", "version": "nope"}])
+        self.assertIn("required dependency alias 'shared-lib' has no loadable provider", invalid["issues"][0]["message"])
+        self.assertIn("bad-prov: invalid version 'nope'", invalid["issues"][0]["message"])
+
+    def test_optional_alias_states(self) -> None:
+        self.write_mod("opt-a", version="1.2.0", provides="shared-opt")
+        self.write_mod("app", optional={"shared-opt": ">=1.0.0"})
+        ok = self.analyze("app")
+        self.assertIs(ok["ok"], True)
+        self.assertEqual(ok["edges"][0]["alias"], True)
+        self.assertTrue(ok["edges"][0]["satisfied"])
+        self.assertEqual(ok["order"], ["opt-a", "app"])
+
+        self.write_mod("app-missing", optional={"other-opt": "*"})
+        missing = self.analyze("app-missing")
+        self.assertIs(missing["ok"], True)
+        self.assertEqual(missing["edges"][0]["installed"], False)
+        self.assertEqual(missing["edges"][0]["issue"], "missing-dependency")
+        # No exact id and no provider: plain missing-target message (alias cannot be inferred).
+        self.assertIn("optional dependency 'other-opt' is not installed (skipped)", missing["issues"][0]["message"])
+
+        self.write_mod("bad-opt", version="nope", provides="bad-shared")
+        self.write_mod("app-bad", optional={"bad-shared": ">=1.0.0"})
+        bad = self.analyze("app-bad")
+        self.assertIs(bad["ok"], True)
+        self.assertEqual(bad["edges"][0]["issue"], "peer-invalid")
+        self.assertIn("optional dependency alias 'bad-shared' has no loadable provider", bad["issues"][0]["message"])
+
+    def test_conflict_alias_and_exact_precedence(self) -> None:
+        self.write_mod("bad-a", version="1.0.0", provides="shared-bad")
+        self.write_mod("bad-b", version="0.5.0", provides="shared-bad")
+        self.write_mod("guard", conflicts={"shared-bad": ">=1.0.0"})
+
+        report = self.analyze("guard")
+
+        self.assertIs(report["ok"], False)
+        entry = report["conflicts"][0]
+        self.assertTrue(entry["alias"])
+        self.assertTrue(entry["conflict"])
+        self.assertEqual(entry["installed_version"], "1.0.0")
+        self.assertEqual(
+            entry["providers"],
+            [{"id": "bad-a", "version": "1.0.0"}, {"id": "bad-b", "version": "0.5.0"}],
+        )
+        self.assertEqual(list(entry.keys()), ALIAS_CONFLICT_KEYS)
+        self.assertEqual(
+            report["issues"][0]["message"],
+            "mod.ini: conflicts with alias 'shared-bad' (provider bad-a 1.0.0, range >=1.0.0)",
+        )
+        self.assertEqual(report["issues"][0]["code"], "conflict")
+
+        # Exact id wins over alias providers; an exact non-matching version clears it.
+        self.write_mod("shared-bad", version="0.5.0")
+        cleared = self.analyze("guard")
+        self.assertIs(cleared["ok"], True)
+        entry = cleared["conflicts"][0]
+        self.assertNotIn("alias", entry)
+        self.assertNotIn("providers", entry)
+        self.assertEqual(entry["installed_version"], "0.5.0")
+        self.assertFalse(entry["conflict"])
+        self.assertEqual(list(entry.keys()), CONFLICT_KEYS)
+
+    def test_recommends_suggests_soft_conflicts_are_advisory(self) -> None:
+        self.write_mod("nice", version="1.5.0", provides="nice-lib")
+        self.write_mod("rival", version="2.0.0")
+        self.write_mod("friend", version="1.0.0")
+        self.write_mod("rec-bad", version="1.0.0")
+        self.write_mod(
+            "user",
+            recommends={"nice-lib": ">=1.0.0", "rec-bad": ">=2.0.0"},
+            suggests={"hint-lib": "*"},
+            soft_conflicts={"rival": ">=1.0.0", "friend": ">=2.0.0"},
+        )
+
+        report = self.analyze("user")
+
+        self.assertIs(report["ok"], True)
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(report["edges"], [])
+        self.assertEqual(report["conflicts"], [])
+        # soft_conflicts: active rival + clear friend.
+        self.assertEqual(
+            report["soft_conflicts"],
+            [
+                {
+                    "from": "user",
+                    "to": "rival",
+                    "range": ">=1.0.0",
+                    "installed": True,
+                    "installed_version": "2.0.0",
+                    "conflict": True,
+                },
+                {
+                    "from": "user",
+                    "to": "friend",
+                    "range": ">=2.0.0",
+                    "installed": True,
+                    "installed_version": "1.0.0",
+                    "conflict": False,
+                },
+            ],
+        )
+        self.assertEqual(list(report["soft_conflicts"][0].keys()), SOFT_CONFLICT_KEYS)
+        # advisories: recommends satisfied/mismatch + suggests missing.
+        self.assertEqual(len(report["advisories"]), 3)
+        rec_ok, rec_bad, sug = report["advisories"]
+        self.assertEqual(rec_ok["tier"], "recommends")
+        self.assertTrue(rec_ok["alias"])
+        self.assertTrue(rec_ok["satisfied"])
+        self.assertIsNone(rec_ok["issue"])
+        self.assertEqual(rec_ok["providers"], [{"id": "nice", "version": "1.5.0"}])
+        self.assertEqual(rec_bad["tier"], "recommends")
+        self.assertFalse(rec_bad["satisfied"])
+        self.assertEqual(rec_bad["issue"], "recommends-mismatch")
+        self.assertEqual(rec_bad["installed_version"], "1.0.0")
+        self.assertNotIn("alias", rec_bad)
+        self.assertEqual(sug["tier"], "suggests")
+        self.assertFalse(sug["installed"])
+        self.assertEqual(sug["issue"], "suggests-missing")
+        self.assertEqual(list(report["advisories"][0].keys()), ALIAS_ADVISORY_KEYS)
+        self.assertEqual(list(report["advisories"][1].keys()), ADVISORY_KEYS)
+        self.assertEqual(list(report["advisories"][2].keys()), ADVISORY_KEYS)
+        # Advisory warnings only (never errors); order: soft_conflicts then advisories.
+        self.assertEqual(
+            [(i["severity"], i["code"], i["peer"]) for i in report["issues"]],
+            [
+                ("warning", "soft-conflict", "rival"),
+                ("warning", "recommends-mismatch", "rec-bad"),
+                ("warning", "suggests-missing", "hint-lib"),
+            ],
+        )
+        self.assertEqual(report["issues"][0]["message"], "mod.ini: [soft_conflicts] conflicts with sibling 'rival' version 2.0.0 (range >=1.0.0); advisory only, runtime warns and continues")
+        self.assertEqual(report["issues"][1]["message"], "mod.ini: [recommends] 'rec-bad' needs >=2.0.0, sibling is 1.0.0 (advisory only)")
+        self.assertEqual(report["issues"][2]["message"], "mod.ini: [suggests] 'hint-lib' * is not in a sibling mod folder or provided as an alias (hint; advisory only)")
+        self.assertTrue(all(w.startswith("user: ") for w in report["warnings"]))
+        self.assertEqual(report["errors"], [])
+        # Advisory/soft-conflict targets are not pulled into the user's order scope
+        # (aliases still list declared providers from the sibling root).
+        self.assertEqual(report["order"], ["user"])
+        self.assertEqual(report["aliases"], {"nice-lib": ["nice"]})
+
+    def test_advisory_self_references_are_warnings(self) -> None:
+        # A target may appear in only one of the six sections, so use one mod per tier.
+        self.write_mod("self-rec", recommends={"self-rec": "*"})
+        self.write_mod("self-sug", suggests={"self-sug": "*"})
+        self.write_mod("self-soft", soft_conflicts={"self-soft": "*"})
+
+        rec = self.analyze("self-rec")
+        self.assertIs(rec["ok"], True)
+        self.assertEqual(rec["errors"], [])
+        self.assertEqual([(i["severity"], i["code"]) for i in rec["issues"]], [("warning", "self-dependency")])
+        self.assertIn("refers to this mod itself (advisory only)", rec["issues"][0]["message"])
+        self.assertEqual(rec["advisories"][0]["issue"], "self-dependency")
+        self.assertFalse(rec["advisories"][0]["satisfied"])
+
+        sug = self.analyze("self-sug")
+        self.assertIs(sug["ok"], True)
+        self.assertEqual([(i["severity"], i["code"]) for i in sug["issues"]], [("warning", "self-dependency")])
+        self.assertEqual(sug["advisories"][0]["issue"], "self-dependency")
+
+        soft = self.analyze("self-soft")
+        self.assertIs(soft["ok"], True)
+        self.assertEqual([(i["severity"], i["code"]) for i in soft["issues"]], [("warning", "self-conflict")])
+        self.assertEqual(soft["soft_conflicts"][0]["conflict"], False)
+        self.assertEqual(soft["advisories"], [])
+
+    def test_duplicate_target_across_six_sections_is_an_error(self) -> None:
+        self.write_mod("lib")
+        self.raw_mod(
+            "dupall",
+            "[mod]\n"
+            "id = dupall\n"
+            "version = 1.0.0\n"
+            "[dependencies]\n"
+            "lib = >=1.0.0\n"
+            "[recommends]\n"
+            "lib = >=1.0.0\n"
+            "[suggests]\n"
+            "lib = >=1.0.0\n",
+        )
+
+        report = self.analyze("dupall")
+
+        self.assertIs(report["ok"], False)
+        self.assertEqual(
+            [(i["code"], i["peer"]) for i in report["issues"]],
+            [("duplicate-dependency", "lib"), ("duplicate-dependency", "lib")],
+        )
+        self.assertEqual(report["issues"][0]["message"], "mod.ini: duplicate dependency entry 'lib'")
+        # First declaration (dependencies) is retained; later ones are ignored.
+        self.assertEqual(len(report["edges"]), 1)
+        self.assertEqual(report["edges"][0]["to"], "lib")
+        self.assertEqual(report["advisories"], [])
+        self.assertEqual(report["order"], ["lib"])
+
+    def test_provides_validation_errors(self) -> None:
+        self.write_mod("bad-alias", provides="bad!alias")
+        self.write_mod("dup-alias", provides="a, a")
+        self.write_mod("self-alias", provides="self-alias")
+        self.write_mod("too-many", provides=[f"alias-{i}" for i in range(17)])
+        self.raw_mod("empty-provides", "[mod]\nid = empty-provides\nversion = 1.0.0\nprovides =   \n")
+
+        root = self.analyze()
+
+        self.assertIs(root["ok"], False)
+        by_mod: dict[str, list[dict]] = {}
+        for issue in root["issues"]:
+            by_mod.setdefault(str(issue["mod"]), []).append(issue)
+        self.assertEqual([i["code"] for i in by_mod["bad-alias"]], ["bad-provides"])
+        self.assertIn("[mod] provides has bad alias 'bad!alias'", by_mod["bad-alias"][0]["message"])
+        self.assertEqual([i["code"] for i in by_mod["dup-alias"]], ["bad-provides"])
+        self.assertIn("[mod] provides has duplicate alias 'a'", by_mod["dup-alias"][0]["message"])
+        self.assertEqual([i["code"] for i in by_mod["self-alias"]], ["bad-provides"])
+        self.assertIn("[mod] provides alias 'self-alias' duplicates mod id", by_mod["self-alias"][0]["message"])
+        self.assertEqual([i["code"] for i in by_mod["too-many"]], ["bad-provides"])
+        self.assertIn("too many [mod] provides aliases (17; max 16)", by_mod["too-many"][0]["message"])
+        self.assertEqual([i["code"] for i in by_mod["empty-provides"]], ["bad-provides"])
+        self.assertIn("[mod] provides is empty", by_mod["empty-provides"][0]["message"])
+        # All invalid mods are excluded from the order graph.
+        self.assertEqual(root["order"], [])
+        self.assertEqual(root["errors"], [f"{i['mod']}: {i['message']}" for i in root["issues"]])
+        # Valid alias tokens from invalid mods remain listed as declarations; invalid
+        # tokens are filtered and invalid providers never resolve a dependency.
+        self.assertNotIn("bad!alias", root["aliases"])
+        self.assertIn("alias-0", root["aliases"])
+        self.assertIn("a", root["aliases"])
+
+    def test_self_alias_is_hard_error_but_exact_sibling_id_wins(self) -> None:
+        self.write_mod("solo", provides="shared-solo", deps={"shared-solo": ">=1.0.0"})
+
+        report = self.analyze("solo")
+
+        self.assertIs(report["ok"], False)
+        self.assertEqual([i["code"] for i in report["issues"]], ["self-dependency"])
+        self.assertEqual(report["issues"][0]["message"], "mod.ini: [dependencies] 'shared-solo' refers to this mod itself (alias)")
+        edge = report["edges"][0]
+        self.assertTrue(edge["alias"])
+        self.assertEqual(edge["issue"], "self-dependency")
+        self.assertFalse(edge["satisfied"])
+        self.assertEqual(report["order"], [])
+
+        # An exact sibling id (even if it is another mod) wins: not a self alias.
+        self.write_mod("shared-solo", version="1.0.0")
+        self.write_mod("solo2", provides="shared-solo", deps={"shared-solo": ">=1.0.0"})
+        exact = self.analyze("solo2")
+        self.assertIs(exact["ok"], True)
+        edge = exact["edges"][0]
+        self.assertNotIn("alias", edge)
+        self.assertEqual(edge["installed_version"], "1.0.0")
+        self.assertTrue(edge["satisfied"])
+
+    def test_alias_order_after_before_and_diagnostics(self) -> None:
+        self.write_mod("base", provides="shared-base")
+        self.write_mod("app", after=["shared-base"])
+        self.write_mod("early", before=["shared-base"])
+        self.write_mod("ghost-after", after=["missing-alias"])
+        self.write_mod("bad-prov", version="nope", provides="bad-shared")
+        self.write_mod("bad-after", after=["bad-shared"])
+        self.write_mod("self-after", provides="loop-alias", after=["loop-alias"])
+
+        base_report = self.analyze("app")
+        self.assertIs(base_report["ok"], True)
+        self.assertEqual(self.mod_ids(base_report), ["app", "base"])
+        self.assertEqual(base_report["order"], ["base", "app"])
+        self.assertEqual(base_report["load_order"], [{"mod": "app", "after": ["shared-base"], "before": []}])
+        self.assertEqual(base_report["issues"], [])
+
+        early_report = self.analyze("early")
+        self.assertIs(early_report["ok"], True)
+        self.assertEqual(early_report["order"], ["early", "base"])
+
+        ghost = self.analyze("ghost-after")
+        self.assertIs(ghost["ok"], True)
+        self.assertEqual([i["code"] for i in ghost["issues"]], ["load-order-missing"])
+        self.assertIn("references 'missing-alias', which is not installed", ghost["issues"][0]["message"])
+
+        bad = self.analyze("bad-after")
+        self.assertIs(bad["ok"], True)
+        self.assertEqual([i["code"] for i in bad["issues"]], ["load-order-invalid"])
+        self.assertIn("references alias 'bad-shared', whose providers cannot load", bad["issues"][0]["message"])
+
+        self_alias = self.analyze("self-after")
+        self.assertIs(self_alias["ok"], True)
+        self.assertEqual([i["code"] for i in self_alias["issues"]], ["load-order-self"])
+        self.assertIn("references this mod itself via alias 'loop-alias' (ignored)", self_alias["issues"][0]["message"])
+
+    def test_examples_tiers_demo(self) -> None:
+        """The checked-in examples/tiers-demo fixture resolves without false errors."""
+        report = deps.analyze(REPO / "examples" / "tiers-demo")
+        self.assertIs(report["ok"], True)
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(report["cycles"], [])
+        self.assertEqual(report["order"], ["lib-a", "lib-b", "nice", "rival", "user"])
+        self.assertEqual(
+            report["aliases"],
+            {"nice-lib": ["nice"], "shared-extra": ["lib-b"], "shared-lib": ["lib-a"]},
+        )
+        self.assertEqual(
+            {m["id"]: m["provides"] for m in report["mods"]},
+            {"lib-a": ["shared-lib"], "lib-b": ["shared-extra"], "nice": ["nice-lib"], "rival": [], "user": []},
+        )
+        req = next(e for e in report["edges"] if e["from"] == "user")
+        self.assertEqual((req["to"], req["alias"], req["satisfied"], req["issue"]), ("shared-lib", True, True, None))
+        self.assertEqual(
+            [(a["to"], a["satisfied"], a["issue"]) for a in report["advisories"]],
+            [("nice-lib", True, None), ("hint-lib", False, "suggests-missing")],
+        )
+        self.assertEqual([(s["to"], s["conflict"]) for s in report["soft_conflicts"]], [("rival", True)])
+        self.assertEqual([i["code"] for i in report["issues"]], ["soft-conflict", "suggests-missing"])
+        self.assertEqual(report["warnings"], [
+            "user: mod.ini: [soft_conflicts] conflicts with sibling 'rival' version 2.0.0 (range >=1.0.0); advisory only, runtime warns and continues",
+            "user: mod.ini: [suggests] 'hint-lib' * is not in a sibling mod folder or provided as an alias (hint; advisory only)",
+        ])
+
+    def test_alias_cycles_report_participants_and_edges(self) -> None:
+        # [load_order] cycle through cross-provided aliases.
+        self.write_mod("alias-a", provides="cyc-b", after=["cyc-a"])
+        self.write_mod("alias-b", provides="cyc-a", after=["cyc-b"])
+        order_cycle = self.analyze()
+        self.assertIs(order_cycle["ok"], False)
+        self.assertEqual(order_cycle["cycles"], [["alias-a", "alias-b", "alias-a"]])
+        self.assertEqual([i["code"] for i in order_cycle["issues"]], ["load-order-cycle"])
+        self.assertEqual(
+            order_cycle["issues"][0]["message"],
+            "mod.ini: load-order cycle: alias-a -> alias-b -> alias-a "
+            "(alias-a after alias 'cyc-a' -> alias-b; alias-b after alias 'cyc-b' -> alias-a)",
+        )
+
+        # Required cycle through aliases (fresh root: separate class instance not available here,
+        # so use a dedicated sub-root with --siblings).
+        other = self.root / "alias-required"
+        other.mkdir()
+        self.write_mod("a", root=other, provides="a-alias", deps={"b-alias": "*"})
+        self.write_mod("b", root=other, provides="b-alias", deps={"a-alias": "*"})
+        req_cycle = deps.analyze(other)
+        self.assertIs(req_cycle["ok"], False)
+        self.assertEqual(req_cycle["cycles"], [["a", "b", "a"]])
+        self.assertEqual([i["code"] for i in req_cycle["issues"]], ["dependency-cycle"])
+        self.assertEqual(
+            req_cycle["issues"][0]["message"],
+            "mod.ini: dependency cycle: a -> b -> a "
+            "(a requires alias 'b-alias' -> b; b requires alias 'a-alias' -> a)",
+        )
+        self.assertEqual(req_cycle["order"], ["a", "b"])
+
+    def test_multi_provider_does_not_create_false_cycle_and_or_wait(self) -> None:
+        # app requires alias 'shared' (providers p1, p2); p2 requires app.
+        # The loader waits for ANY matching provider, so p1 unlocks app, then p2 loads.
+        self.write_mod("p1", provides="shared")
+        self.write_mod("p2", provides="shared", deps={"app": ">=1.0.0"})
+        self.write_mod("app", deps={"shared": ">=1.0.0"})
+
+        report = self.analyze("app")
+
+        self.assertIs(report["ok"], True)
+        self.assertEqual(report["order"], ["p1", "app", "p2"])
+        self.assertEqual(report["cycles"], [])
+        self.assertEqual(report["errors"], [])
+
+        # When only the cyclic provider matches the range, it is a real cycle.
+        root2 = self.root / "alias-cycle-range"
+        root2.mkdir()
+        self.write_mod("p1", root=root2, version="1.0.0", provides="shared")
+        self.write_mod("p2", root=root2, version="2.0.0", provides="shared", deps={"app": ">=1.0.0"})
+        self.write_mod("app", root=root2, deps={"shared": ">=2.0.0"})
+        cyclic = deps.analyze(root2)
+        self.assertIs(cyclic["ok"], False)
+        self.assertEqual(cyclic["cycles"], [["app", "p2", "app"]])
+        self.assertEqual([i["code"] for i in cyclic["issues"]], ["dependency-cycle"])
+        self.assertEqual(
+            cyclic["issues"][0]["message"],
+            "mod.ini: dependency cycle: app -> p2 -> app (app requires alias 'shared' -> p2; p2 requires app)",
+        )
+
+
 class FormatTextTests(DepsTestCase):
     def test_format_text_success(self) -> None:
         self.write_mod("base", version="1.2.0")
@@ -1200,6 +1724,37 @@ class FormatTextTests(DepsTestCase):
         self.assertIn("load_order: 2", cycle_text)
         self.assertIn("  x: before y", cycle_text)
         self.assertIn("result: FAIL (1 error, 0 warnings)", cycle_text)
+
+
+    def test_format_text_tiers_aliases_and_advisories(self) -> None:
+        self.write_mod("lib-a", version="1.0.0", provides="shared-lib")
+        self.write_mod("nice", version="1.5.0", provides="nice-lib")
+        self.write_mod("rival", version="2.0.0")
+        self.write_mod(
+            "user",
+            deps={"shared-lib": ">=1.0.0"},
+            recommends={"nice-lib": ">=1.0.0"},
+            suggests={"hint-lib": "*"},
+            soft_conflicts={"rival": ">=1.0.0"},
+        )
+
+        report = self.analyze("user")
+        text = deps.format_text(report)
+        self.assertIn("  lib-a 1.0.0 (lua)  provides=shared-lib  " + self.dir_of("lib-a"), text)
+        self.assertIn("  user 1.0.0 (lua)  " + self.dir_of("user") + " [target]", text)
+        self.assertIn("aliases: 2", text)
+        self.assertIn("  nice-lib -> nice", text)
+        self.assertIn("  shared-lib -> lib-a", text)
+        self.assertIn("dependencies: 1 (1 OK, 0 MISSING, 0 UNSAT)", text)
+        self.assertIn("  [OK     ] user -> shared-lib >=1.0.0 (alias, installed 1.0.0, providers: lib-a 1.0.0)", text)
+        self.assertIn("soft_conflicts: 1 (1 active)", text)
+        self.assertIn("  [SOFT-CONFLICT] user -> rival >=1.0.0 (installed 2.0.0)", text)
+        self.assertIn("advisories: 2 (1 advisory)", text)
+        self.assertIn("  [OK  ] recommends user -> nice-lib >=1.0.0 (alias, installed 1.5.0, providers: nice 1.5.0)", text)
+        self.assertIn("  [WARN] suggests user -> hint-lib * (not installed, suggests-missing)", text)
+        # Advisory/soft-conflict targets are not pulled into the user's order scope.
+        self.assertIn("order: lib-a -> user", text)
+        self.assertIn("result: ok (0 errors, 2 warnings)", text)
 
 
 class RangeHelperTests(unittest.TestCase):
