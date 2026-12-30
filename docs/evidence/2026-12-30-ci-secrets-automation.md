@@ -126,3 +126,8 @@ revoke #2: ok=true action=revoke deleted=[] already_absent=[both] verified=true 
 **docs/ROADMAP.md（「仍待做」中的密钥泄露吊销自动化项）**：
 
 > 密钥泄露吊销自动化已补：`rmtool ci keys` + `rmtool ci secrets`（set/status/revoke/dry-run/JSON；配套校验、base64 仅 stdin、输出脱敏、`gh` 错误分类）；真实临时仓库实跑设置→签名 run→轮换→旧归档仍用旧公钥验证→吊销→未签名回落，见 `evidence/2026-12-30-ci-secrets-automation.md`。仍待做：`ci secrets` 不管理 Environment secrets、无原子多 secret 更新（两次顺序 `gh secret set` 的中间态 fail-fast，文档已说明）、fork PR/Environment 未实跑；旧指纹退役/重签/公告仍为流程约定。
+
+## 合并后真实 Relink 复验（2026-12-30 21:35，Lead）
+
+- 合并到 `main`（`703 tests`）后设 `MHGUXX_RELINK=/home/elite/Documents/deepseek-harness/default-workspace/MHGUXX-Relink` 跑 `tests.test_ci_keys tests.test_release_archive tests.test_ci`：**79 tests OK**；全量 `discover`：**703 tests OK（0 skipped）**。`RealReleaseArchiveTest` 在有真实 Relink 检出时通过（此前 agent 环境未设检出路径，仅跳过）。
+- 临时仓库 `MEKCCK/rm-ci-secrets-test` 与 K1/K2 密钥已删除；本文件不含密钥。

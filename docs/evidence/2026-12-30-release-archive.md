@@ -165,3 +165,8 @@ rmtool: error: --verify-archive cannot be combined with --archive
 **ROADMAP（发布/审核策略条目）：**
 
 > 发布归档/审核策略（2026-12-30，`task-74`）：`rmtool release --archive [--archive-name FILE]` 生成确定性 `<out>/<id>-<version>-release.zip`（本次产物 + 排序 `SHA256SUMS`；固定时间戳/权限/条目顺序/`ZIP_STORED`；stage 原子 rename；`--force` 才覆盖；`--report-only` 拒绝；失败/索引失败不留 ZIP；只打包显式产物，排除私钥/密钥/临时/陈旧/外部文件；归档 `sha256`/`size`/`entries`/`manifest_sha256` 记入 `release.json.bundle` + `--json` + 人类输出，默认 `release` 行为/键序不变；ZIP 内嵌 `release.json` 为无 `bundle` 的归档前清单）；`rmtool release [MOD_DIR] --verify-archive FILE [--json]` 只读校验（无 Relink/不写文件；ZIP/CRC/安全扁平条目/恰好一个 `.rmod` + 必需文件 + 可选 index 文件/`SHA256SUMS`/`release.json` 与 `.rmod`、`index.json`/`index.json.sig` 交叉一致；exit 0/1/2；`MOD_DIR` 可选核对 id/version）；明确边界：`--verify-archive` 与 `SHA256SUMS` 只证明内部完整性，不验证 Ed25519 签名/发布者身份（仍需 pin 公钥 `pack verify`/`install --index-sig --pub`），真实 SDK `hello-f1` 实跑待有检出时补（本环境无 Relink 检出）。测试 `tests/test_release_archive.py` 22 便携 + 1 可选真实；默认 **671 tests OK（41 skipped）**；`git diff --check` 干净；证据 `docs/evidence/2026-12-30-release-archive.md`。
+
+## 合并后真实 SDK 复验（2026-12-30 21:35，Lead）
+
+- 合并到 `main` 后设 `MHGUXX_RELINK=<Relink 检出>` 跑 `tests.test_release_archive`：**23 tests OK（0 skipped）**，`RealReleaseArchiveTest`（真实 `hello-f1` → `release --archive` → verify-archive → 真实 `rmod_pack.py verify` → 重建/SDK 变体）通过；全量 **703 tests OK（0 skipped）**。
+- 真实 SDK 结论已覆盖此前 agent 环境“无 Relink 检出/未实测”的限制；其余限制（`--verify-archive` 不验证签名、确定性范围、Workbench 未接 `--archive`）不变。
