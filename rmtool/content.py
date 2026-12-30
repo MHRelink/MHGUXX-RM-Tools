@@ -95,6 +95,25 @@ Capabilities
   ``{template|preset, params?}`` objects are emitted as provided.
   ``item`` bindings are rejected: the GU item manifest has no
   ``effects``/``traits`` fields and items are not equipment binding targets.
+* Custom offline towns (``--type town`` / batch ``{"type": "town", ...}``):
+  emit a Lua mod that submits GU's ``towns`` batch directly through
+  ``rm.register_content`` (all town entries are merged into one JSON batch;
+  town-only mods do not bundle or load ``mhgu.lua``).  Field rules mirror
+  ``runtime/gu/src/town.rs`` (``Manifest`` with ``deny_unknown_fields`` and
+  ``prepare``) plus ``runtime/runtime_mod.c`` ``rm_host_town_key``: local
+  ``key`` 1..31 bytes of ``[a-z0-9_-]`` (the host qualifies it to
+  ``<mod_id>/<key>``, under 96 bytes), nonblank UTF-8 ``name`` up to 79 bytes
+  without control characters, ``carrier`` 1..4, optional boolean ``npc``;
+  duplicate town keys in the batch are rejected.  No content key, catalog
+  ``content_id`` or ``content_meta`` is emitted (the host assigns a
+  per-session slot).  Private archives
+  (``romfs/nativeNX/arc/rtown/<mod_id>/<key>/v.arc``,
+  ``a00.arc`` and optional ``npc.arc``) are author-provided: the builder never
+  creates or copies ARC files, the generated README documents the exact paths,
+  and optional ``--assets-dir``/``assets_dir`` only pre-checks that the
+  required files exist.  Entering a custom town requires a native mod using
+  ``rm_native_town_request_v1``; this Lua builder registers the town slot and
+  archives routing only (the stock world map can leave a custom town).
 * Localized names and descriptions: upstream accepts either a plain string or a
   locale table (``name = { en = "...", zh = "..." }``,
   ``description = { ... }``).  ``name_locales`` / ``description_locales`` emit
@@ -162,6 +181,7 @@ import json
 import os
 import re
 import shutil
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -199,9 +219,31 @@ PRESET_TYPES = ("effect_preset", "trait_preset")
 #: ``trait_presets`` object per finalization.
 NATIVE_BUNDLE_TYPES = (AMULET_TYPE,) + PRESET_TYPES
 
+#: Custom offline town type.  GU's ``towns`` batch is emitted directly through
+#: ``rm.register_content`` (not through ``mhgu.native_rows``) and carries no
+#: content key, catalog ``content_id`` or ``content_meta``.
+TOWN_TYPE = "town"
+TOWN_TYPES = (TOWN_TYPE,)
+
+#: GU ``towns`` manifest limits mirrored from ``runtime/gu/src/town.rs``
+#: (``Manifest`` / ``prepare``) and ``runtime/runtime_mod.c``
+#: (``rm_host_town_key``).  Keys are ASCII lowercase, 1..31 bytes; the host
+#: qualifies them to ``<mod_id>/<key>`` (under 96 bytes).  Names are nonblank
+#: UTF-8 up to 79 bytes without Unicode control characters.  Carriers are
+#: retail village templates 1..4; 5 (Palico Ranch) is not accepted.
+TOWN_KEY_RE = re.compile(r"[a-z0-9_-]{1,31}")
+TOWN_KEY_MAX_BYTES = 31
+TOWN_FULL_KEY_MAX_BYTES = 95
+TOWN_NAME_MAX_BYTES = 79
+TOWN_CARRIER_RANGE = (1, 4)
+TOWN_ENTRY_FIELDS = ("type", "key", "name", "carrier", "npc")
+TOWN_REQUIRED_FIELDS = ("key", "name", "carrier")
+TOWN_ASSET_ROOT = "romfs/nativeNX/arc/rtown"
+TOWN_BATCH_MAX_BYTES = 1 << 20  # RM_CONTENT_BATCH_MAX (runtime/runtime_mod.h)
+
 #: Every type accepted by ``content new --type`` and ``content batch`` entries.
 #: ``CONTENT_TYPES`` stays the legacy item/armor/weapon/style tuple for compatibility.
-BUILDER_TYPES = CONTENT_TYPES + METADATA_TYPES + NATIVE_BUNDLE_TYPES
+BUILDER_TYPES = CONTENT_TYPES + METADATA_TYPES + NATIVE_BUNDLE_TYPES + TOWN_TYPES
 
 #: Relink native style controllers (``mhgu.lua`` ``validate_style`` / ``Binding::valid``).
 CUSTOM_CONTROLLERS = ("stock", "swap_x_a", "registered")
@@ -474,6 +516,24 @@ class RecipeSpec:
 
 
 @dataclass(frozen=True)
+class TownSpec:
+    """Validated GU ``towns`` manifest row.
+
+    ``key`` is the local key (1..31 bytes of ``[a-z0-9_-]``); the host qualifies
+    it with the actual mod id as ``<mod_id>/<key>``.  ``npc`` defaults to
+    ``False``; when true the author must also provide ``npc.arc``.
+    """
+
+    key: str
+    name: str
+    carrier: int
+    npc: bool = False
+
+    def full_key(self, mod_id: str) -> str:
+        return f"{mod_id}/{self.key}"
+
+
+@dataclass(frozen=True)
 class Declaration:
     ctype: str
     native_id: int | None
@@ -513,6 +573,9 @@ class Declaration:
     # Weapon kind alias for native weapon declarations (needed to emit the
     # inline ``weapon_piece`` content metadata for raw binding rows).
     weapon_kind: str | None = None
+    # Custom town manifest row (``ctype == "town"``) for direct
+    # ``rm.register_content`` batch emission and README/assets rendering.
+    town: TownSpec | None = None
 
 
 def lua_string(value: str) -> str:
@@ -2634,6 +2697,403 @@ def validate_native_bundle(entries: Sequence[Declaration]) -> tuple[tuple[str, o
     return tuple(rows)
 
 
+# --------------------------------------------------------------------------- custom towns
+
+
+def town_asset_relpaths(town: TownSpec, mod_id: str) -> tuple[str, ...]:
+    """Return the mod-relative private archive paths required by one town.
+
+    Mirrors ``rm_host_town_key`` in ``runtime/runtime_mod.c``: the host checks
+    ``nativeNX/arc/rtown/<mod_id>/<key>/{v,a00[,npc]}.arc`` through the mod's
+    ``romfs/`` overlay, i.e. these paths under the mod folder.
+    """
+    root = f"{TOWN_ASSET_ROOT}/{mod_id}/{town.key}"
+    names = ["v.arc", "a00.arc"]
+    if town.npc:
+        names.append("npc.arc")
+    return tuple(f"{root}/{name}" for name in names)
+
+
+def _town_required_assets(mod_id: str, towns: Sequence[TownSpec]) -> list[dict[str, object]]:
+    return [
+        {
+            "full_key": f"{mod_id}/{town.key}",
+            "town_key": town.key,
+            "carrier": town.carrier,
+            "npc": town.npc,
+            "files": list(town_asset_relpaths(town, mod_id)),
+        }
+        for town in towns
+    ]
+
+
+def town_assets_unchecked(mod_id: str, towns: Sequence[TownSpec]) -> dict[str, object]:
+    """Report shape for town batches when no ``assets_dir``/``--assets-dir`` check was requested."""
+    return {"checked": False, "required": _town_required_assets(mod_id, towns)}
+
+
+def _town_asset_candidates(
+    base: Path, mod_id: str, towns: Sequence[TownSpec]
+) -> list[tuple[str, list[tuple[TownSpec, Path]]]]:
+    """Yield accepted ``assets_dir`` layouts and the concrete required files for each town."""
+    layouts: list[tuple[str, Path]] = [
+        ("mod root", base / "romfs" / "nativeNX" / "arc" / "rtown" / mod_id),
+        ("romfs", base / "nativeNX" / "arc" / "rtown" / mod_id),
+        ("nativeNX", base / "arc" / "rtown" / mod_id),
+        ("arc", base / "rtown" / mod_id),
+        ("rtown", base / mod_id),
+        ("mod folder", base),
+        ("town folder", base),
+    ]
+    out: list[tuple[str, list[tuple[TownSpec, Path]]]] = []
+    for label, prefix in layouts:
+        if label == "town folder":
+            if len(towns) != 1:
+                continue
+            entries = [
+                (town, prefix / filename)
+                for town in towns
+                for filename in (["v.arc", "a00.arc"] + (["npc.arc"] if town.npc else []))
+            ]
+        else:
+            entries = [
+                (town, prefix / town.key / filename)
+                for town in towns
+                for filename in (["v.arc", "a00.arc"] + (["npc.arc"] if town.npc else []))
+            ]
+        out.append((label, entries))
+    return out
+
+
+def check_town_assets(
+    assets_dir: object,
+    mod_id: str,
+    towns: Sequence[TownSpec],
+) -> dict[str, object]:
+    """Pre-check that the required private town archives exist under ``assets_dir``.
+
+    This is an optional builder-side convenience mirroring the host's presence
+    check (``rm_host_romfs_exists`` in ``runtime_mod.c``): files are only
+    checked for existence with ``Path.is_file``; contents, ARC validity and
+    carrier compatibility are the author's responsibility.  ``assets_dir`` may
+    point at the mod root, ``romfs/``, ``nativeNX/``, ``arc/``, ``rtown/``, the
+    ``rtown/<mod_id>/`` folder, or the single town folder.  Returns a JSON-ready
+    report; raises :class:`ContentError` when the directory is invalid or any
+    required file is missing.
+    """
+    if not isinstance(assets_dir, (str, os.PathLike)):
+        raise ContentError(f"--assets-dir/assets_dir must be a directory path: {assets_dir!r}")
+    raw = os.fspath(assets_dir)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ContentError("--assets-dir/assets_dir must name a directory")
+    if "\x00" in raw:
+        raise ContentError("--assets-dir/assets_dir must not contain NUL")
+    try:
+        base = Path(raw).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ContentError(f"--assets-dir/assets_dir cannot be resolved ({raw}): {exc}") from exc
+    if not base.exists():
+        raise ContentError(f"--assets-dir/assets_dir does not exist: {base}")
+    if not base.is_dir():
+        raise ContentError(f"--assets-dir/assets_dir is not a directory: {base}")
+    if not towns:
+        raise ContentError("--assets-dir/assets_dir is only valid when entries include at least one town")
+
+    best_label = ""
+    best_missing: list[Path] = []
+    best_required: list[tuple[TownSpec, Path]] = []
+    for label, required in _town_asset_candidates(base, mod_id, towns):
+        missing = [path for _town, path in required if not path.is_file()]
+        if not missing:
+            report_towns: list[dict[str, object]] = []
+            for town in towns:
+                files = [
+                    path.relative_to(base).as_posix()
+                    for owner, path in required
+                    if owner is town
+                ]
+                report_towns.append(
+                    {
+                        "full_key": f"{mod_id}/{town.key}",
+                        "town_key": town.key,
+                        "carrier": town.carrier,
+                        "npc": town.npc,
+                        "files": files,
+                    }
+                )
+            return {"checked": True, "dir": str(base), "layout": label, "towns": report_towns}
+        if not best_missing or len(missing) < len(best_missing):
+            best_label, best_missing, best_required = label, missing, required
+
+    lines = [
+        f"--assets-dir/assets_dir {base} is missing required private town archive(s) "
+        f"(closest layout: {best_label}):"
+    ]
+    lines.extend(f"  - {path}" for path in best_missing)
+    lines.append(
+        "Place v.arc and a00.arc (plus npc.arc when npc is true) under "
+        "romfs/nativeNX/arc/rtown/<mod_id>/<key>/ inside the mod folder; --assets-dir may point at "
+        "a mod root, romfs/, nativeNX/, arc/, rtown/, the rtown/<mod_id>/ folder"
+        + (" or the single town folder." if len(towns) == 1 else ".")
+    )
+    missing_towns = sorted(
+        {f"{mod_id}/{town.key}" for town, path in best_required if path in set(best_missing)}
+    )
+    if missing_towns:
+        lines.append("Affected town(s): " + ", ".join(f"`{key}`" for key in missing_towns))
+    raise ContentError("\n".join(lines))
+
+
+def _normalize_town(mod_id: str, raw: object, *, label: str = "town", allow_type: bool = False) -> TownSpec:
+    """Validate one GU ``towns`` manifest row (mirrors ``runtime/gu/src/town.rs``).
+
+    ``Manifest`` uses ``#[serde(deny_unknown_fields)]`` with required ``key``,
+    ``name`` and ``carrier`` plus optional ``npc`` (default false).  ``prepare``
+    checks carrier 1..4, nonblank name < 80 UTF-8 bytes without control
+    characters, and duplicate keys.  ``rm_host_town_key`` adds the local key
+    rules (1..31 bytes of ``[a-z0-9_-]``), the host-qualified ``mod_id/key``
+    under 96 bytes, and the private archive existence check (pre-checked here
+    only when the caller supplies ``assets_dir``).
+    """
+    data = _require_mapping(label, raw)
+    allowed = set(TOWN_ENTRY_FIELDS) if allow_type else set(TOWN_ENTRY_FIELDS) - {"type"}
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        raise ContentError(
+            f"{label}: unknown field(s): {', '.join(unknown)} (allowed: {', '.join(sorted(allowed))})"
+        )
+    if allow_type and data.get("type") != TOWN_TYPE:
+        raise ContentError(f"{label}.type must be {TOWN_TYPE!r}: {data.get('type')!r}")
+    missing = [field for field in TOWN_REQUIRED_FIELDS if field not in data]
+    if missing:
+        raise ContentError(
+            f"{label}: missing required field(s): {', '.join(missing)} "
+            f"(allowed: {', '.join(sorted(allowed))}; GU town manifests require key, name and carrier)"
+        )
+
+    key_raw = data["key"]
+    town_label = f"town {mod_id}/{key_raw!r}" if isinstance(key_raw, str) else f"{label} ({mod_id}/?)"
+
+    # GU prepare() checks carrier and name before rm_host_town_key() validates
+    # the key and archives; keep that error precedence for parity.
+    carrier_raw = data["carrier"]
+    if isinstance(carrier_raw, bool) or not isinstance(carrier_raw, int):
+        raise ContentError(
+            f"{town_label}: carrier must be an integer 1..4 (retail village template): {carrier_raw!r}"
+        )
+    if not (TOWN_CARRIER_RANGE[0] <= carrier_raw <= TOWN_CARRIER_RANGE[1]):
+        raise ContentError(
+            f"invalid town carrier {carrier_raw} for {town_label}: expected village 1..4 "
+            "(GU rejects with 'invalid town name or carrier (expected village 1..4)'; "
+            "5 is Palico Ranch and is not a valid carrier)"
+        )
+
+    name_raw = data["name"]
+    if not isinstance(name_raw, str):
+        raise ContentError(
+            f"invalid town name for {town_label}: must be a nonblank UTF-8 string up to 79 bytes "
+            f"without control characters: {name_raw!r}"
+        )
+    if "\x00" in name_raw:
+        raise ContentError(f"invalid town name for {town_label}: NUL/control characters are not allowed")
+    try:
+        name_bytes = name_raw.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ContentError(f"invalid town name for {town_label}: must be valid UTF-8: {name_raw!r}") from exc
+    if name_raw.strip() == "":
+        raise ContentError(f"invalid town name for {town_label}: must not be blank")
+    controls = sorted({ch for ch in name_raw if unicodedata.category(ch) == "Cc"})
+    if controls:
+        shown = ", ".join(f"U+{ord(ch):04X}" for ch in controls[:4])
+        raise ContentError(
+            f"invalid town name for {town_label}: control character(s) {shown} are not allowed "
+            "(GU checks char::is_control; name must be nonblank UTF-8 up to 79 bytes)"
+        )
+    if len(name_bytes) > TOWN_NAME_MAX_BYTES:
+        raise ContentError(
+            f"invalid town name for {town_label}: {len(name_bytes)} UTF-8 bytes exceeds the 79-byte limit "
+            "(GU rejects name.len() >= 80)"
+        )
+
+    if not isinstance(key_raw, str):
+        raise ContentError(
+            f"{town_label}: key must be 1..{TOWN_KEY_MAX_BYTES} bytes from [a-z0-9_-] "
+            f"(GU host town key rule): {key_raw!r}"
+        )
+    if not TOWN_KEY_RE.fullmatch(key_raw):
+        raise ContentError(
+            f"invalid town key for {town_label}: {key_raw!r} must be 1..{TOWN_KEY_MAX_BYTES} bytes from [a-z0-9_-] "
+            "(GU host town key rule; full key is <mod_id>/<key>)"
+        )
+    full_key = f"{mod_id}/{key_raw}"
+    full_bytes = len(full_key.encode("utf-8"))
+    if full_bytes > TOWN_FULL_KEY_MAX_BYTES:
+        raise ContentError(
+            f"invalid town key for {town_label}: full key {full_key!r} is {full_bytes} bytes; "
+            "must be under 96 bytes (shorten the mod id or local key)"
+        )
+
+    npc_raw = data.get("npc", False)
+    if not isinstance(npc_raw, bool):
+        raise ContentError(
+            f"{town_label}: npc must be a boolean or omitted (GU default false): {npc_raw!r}"
+        )
+    return TownSpec(key=key_raw, name=name_raw, carrier=carrier_raw, npc=npc_raw)
+
+
+def town_declaration(
+    mod_id: str,
+    raw: object,
+    *,
+    index: int | None = None,
+    allow_type: bool = False,
+) -> Declaration:
+    """Build one custom-town declaration from a validated GU manifest entry."""
+    town = _normalize_town(mod_id, raw, label="town entry" if allow_type else "town", allow_type=allow_type)
+    key = f"{mod_id.lower()}:town" + (f"/{index}" if index is not None else "")
+    return Declaration(
+        TOWN_TYPE,
+        None,
+        key,
+        "",
+        (town.name, {}),
+        ("", {}),
+        None,
+        None,
+        mode="native",
+        town=town,
+    )
+
+
+def town_batch_payload(towns: Sequence[TownSpec], *, mod_id: str | None = None) -> dict[str, object]:
+    """Build the exact ``{"towns": [...]}`` JSON object submitted to ``rm.register_content``."""
+    if not towns:
+        raise ContentError("towns batch is empty: at least one town is required")
+    rows: list[dict[str, object]] = []
+    seen: set[str] = set()
+    for town in towns:
+        if town.key in seen:
+            qualified = f" (full key {mod_id}/{town.key})" if mod_id is not None else ""
+            raise ContentError(
+                f"duplicate town key {town.key!r}{qualified}: "
+                "GU prepare() rejects duplicate keys within or across batches"
+            )
+        seen.add(town.key)
+        row: dict[str, object] = {"key": town.key, "name": town.name, "carrier": town.carrier}
+        if town.npc:
+            row["npc"] = True
+        rows.append(row)
+    return {"towns": rows}
+
+
+def town_batch_json(
+    towns: Sequence[TownSpec], *, mod_id: str | None = None
+) -> tuple[dict[str, object], str]:
+    """Return the payload and compact UTF-8 JSON batch; enforce the host 1 MiB limit."""
+    payload = town_batch_payload(towns, mod_id=mod_id)
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    size = len(encoded.encode("utf-8"))
+    if size > TOWN_BATCH_MAX_BYTES:
+        raise ContentError(
+            f"towns batch JSON is {size} bytes; the host accepts at most {TOWN_BATCH_MAX_BYTES} bytes "
+            "(1 MiB, RM_CONTENT_BATCH_MAX) per rm.register_content call"
+        )
+    return payload, encoded
+
+
+def _town_register_lua(towns: Sequence[TownSpec], mod_id: str) -> str:
+    """Render the direct ``rm.register_content`` block for all towns in one batch."""
+    _payload, encoded = town_batch_json(towns, mod_id=mod_id)
+    lines = [
+        "-- Custom towns: one merged `towns` batch submitted directly through `rm.register_content` during init.",
+        "-- The host validates key/name/carrier/npc, checks the private archives under "
+        "`romfs/nativeNX/arc/rtown/<mod-id>/<key>/`",
+        "-- and assigns per-session slots from the mod id + local key (no content key/content_id/content_meta is emitted).",
+        f"local towns_ok, towns_err = rm.register_content({lua_string(encoded)})",
+        "if not towns_ok then",
+        '    error("towns content batch rejected: " .. tostring(towns_err), 0)',
+        "end",
+    ]
+    return "\n".join(lines)
+
+
+def town_assets_markdown(mod_id: str, towns: Sequence[TownSpec]) -> str:
+    """Render the README section with exact author-provided archive paths and limits."""
+    lines = [
+        "The builder never creates or copies ARC files. Provide your own private, carrier-compatible archives "
+        "inside the generated mod folder (`<mod_id>/`):",
+        "",
+    ]
+    for town in towns:
+        extra = f", `npc = true`" if town.npc else ""
+        lines.append(f"- Town `{mod_id}/{town.key}` (name `{town.name}`, carrier `{town.carrier}`{extra}):")
+        for rel in town_asset_relpaths(town, mod_id):
+            lines.append(f"  - `{rel}`")
+        if not town.npc:
+            lines.append("  - (`npc.arc` is not required: `npc` is false/omitted)")
+    lines.extend(
+        [
+            "",
+            "- `v.arc` (main village archive) and `a00.arc` (area 0 archive) are always required; "
+            "`npc.arc` is required only when the town sets `npc: true` (it redirects only the matching NPC archive).",
+            "- The host resolves these files as `nativeNX/arc/rtown/<mod_id>/<key>/{v.arc,a00.arc[,npc.arc]}` "
+            "through the mod's `romfs/` overlay and checks existence at registration; a missing file rejects the "
+            "town batch (`[rm] town: missing ...`).",
+            "- Author responsibility: contents must be valid ARC archives compatible with the chosen carrier "
+            "(scene layout/collision/quest rules/NPCs); the host checks presence only. Do not copy or redistribute "
+            "retail game data; generated/private assets remain your responsibility.",
+            "- Optional pre-check: `--assets-dir DIR` (or batch `assets_dir`) only checks that the required files "
+            "exist under DIR; it does not open, create or validate archive contents.",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def town_notes_markdown(mod_id: str, towns: Sequence[TownSpec], *, mixed: bool = False) -> list[str]:
+    """Render the shared README notes for single-town and batch mods (bullets, no heading)."""
+    names = ", ".join(f"`{mod_id}/{town.key}`" for town in towns)
+    notes = [
+        f"- Town registration ({names}) is submitted during init through `rm.register_content`; the host validates the "
+        "GU manifest, checks the private archives and assigns per-session logical slots from the mod id + local key. "
+        "`rmod_check` only checks the manifest/Lua statically and does not validate the `towns` JSON or archives; "
+        "real validation runs in GU at startup. Check `log.txt` for "
+        "`[rm] register_content <mod-id>: registered (rc=0)`, `[rm] town: missing ...` and `[gu]` rejection lines.",
+        "- Exact GU rules mirrored (`runtime/gu/src/town.rs` `Manifest`/`prepare`; `runtime/runtime_mod.c` "
+        "`rm_host_town_key`): local `key` 1..31 bytes of `[a-z0-9_-]`; full key `<mod-id>/<key>` under 96 bytes; "
+        "`name` nonblank UTF-8 up to 79 bytes without control characters; `carrier` 1..4 (1 = Bherna template; "
+        "5 = Palico Ranch is not accepted); optional `npc` boolean default false; duplicate town keys in one batch "
+        "are rejected; unknown fields are rejected. `rm.register_content` returning true only means the batch was "
+        "queued; actual registration happens on the GU thread at startup.",
+        "- No content key, catalog `content_id` or `content_meta` is emitted: GU assigns per-session slots; retail "
+        "village IDs (1..4) remain in game tables and saves, and the full key is the only stable identity across "
+        "launches. Different mods may use the same local key (their full keys differ); the same full key cannot be "
+        "registered twice.",
+        "- Offline only: a custom town is walkable only outdoors in an offline village with no posted quest; the "
+        "route switches only after a move commit and clears on departure (houses remain retail). The stock world map "
+        "can take you out of a custom town back to retail Bherna/Palico Ranch, but entering a custom town requires "
+        "a native mod calling `rm_native_town_request_v1` (`rm_native_town_query_v1` enumerates slots/keys and "
+        "returns the current location). This Lua-only builder registers the town and archive routing; it does not "
+        "add an F1 travel menu or native request code. Pair it with the upstream native example "
+        "`sdk/runtime-mod/examples/town` or your own native module (see `docs/RUNTIME-MODS-API.md` §5.3.8).",
+        "- Author-provided assets: the builder never writes or copies `v.arc`/`a00.arc`/`npc.arc`; place your own "
+        "carrier-compatible archives at the paths listed above. Missing files reject the batch at registration; "
+        "`--assets-dir`/`assets_dir` pre-checks presence only. Back up saves before testing and follow the upstream "
+        "example's local-use-only asset guidance.",
+        "- Install by copying this folder into `runtime_mods/<id>/` (next to the game executable), restart Relink, "
+        "then check `log.txt` for `[rm] register_content <id>: registered (rc=0)` and `[rm] town:` routing lines.",
+        "- Re-run validation: `python -m rmtool check . --relink <path-to-MHGUXX-Relink>`.",
+    ]
+    if mixed:
+        notes.insert(
+            1,
+            "- Mixed batch: the `towns` batch is a separate direct `rm.register_content` call emitted before "
+            "`mhgu.finalize()`; the other entries use the usual `mhgu` helper batch. Upstream accepts multiple "
+            "content batches per mod and processes them in submit order; `towns` is not merged into the `mhgu` "
+            "batch. Town fields do not overlap with the other content types.",
+        )
+    return notes
+
+
 def _validate_metadata_fields(
     ctype: str,
     metadata: object,
@@ -3261,6 +3721,7 @@ def _build_readme(
     native_rows: tuple[tuple[str, object], ...] = (),
     effects: tuple[object, ...] = (),
     traits: tuple[object, ...] = (),
+    town: TownSpec | None = None,
 ) -> str:
     def display_value(value: object) -> str:
         if isinstance(value, bool):
@@ -3277,7 +3738,24 @@ def _build_readme(
     name_plain, name_locales = name
     desc_plain, desc_locales = description
     native_row_map = dict(native_rows)
-    if ctype == STYLE_TYPE:
+    if ctype == TOWN_TYPE:
+        if town is None:  # pragma: no cover - declaration() always supplies it
+            raise ContentError("town declaration is missing its validated town manifest")
+        npc_line = (
+            "- NPC archive: `npc = true` -> `npc.arc` is required and redirects only the matching NPC archive."
+            if town.npc
+            else "- NPC archive: not set (`npc` omitted -> GU default false); `npc.arc` is not required."
+        )
+        declared = [
+            f"- Full town key: `{mod_id}/{town.key}` (local key `{town.key}`, host-qualified with `<mod-id>/`; "
+            "type: `town`; native row ID: none — GU assigns a per-session logical slot at startup).",
+            f"- Display name: `{town.name}` (plain UTF-8 string, nonblank, at most 79 bytes, no control characters; "
+            "GU's `towns` manifest has no locale table).",
+            f"- Carrier: `{town.carrier}` (retail village template 1..4; 1 = Bherna; 5 = Palico Ranch is not accepted; "
+            "the retail village ID remains in game tables/saves).",
+            npc_line,
+        ]
+    elif ctype == STYLE_TYPE:
         if style is not None and style.custom:
             declared = [
                 f"- Content key: `{key}`; type: `style` (`custom = true` native style); native row ID: `style_id = {style.style_id}`."
@@ -3363,7 +3841,7 @@ def _build_readme(
             declared = [f"- Content key: `{key}`; type: `{ctype}`; mode: metadata-only (no native game row)."]
     else:
         declared = [f"- Content key: `{key}`; type: `{ctype}`; native ID: `{native_id}`."]
-    if ctype not in NATIVE_BUNDLE_TYPES:
+    if ctype not in NATIVE_BUNDLE_TYPES and ctype != TOWN_TYPE:
         if name_locales:
             declared.append(f"- Name: locale table with languages: {_locale_names(name_locales)} (emitted as `name = {{ ... }}`).")
         elif not name_plain and ctype in METADATA_TYPES:
@@ -3568,7 +4046,11 @@ def _build_readme(
                 + " (bare strings use the Auto shorthand: trait preset first, then template name)."
             )
 
-    if ctype == STYLE_TYPE:
+    if ctype == TOWN_TYPE:
+        if town is None:  # pragma: no cover - declaration() always supplies it
+            raise ContentError("town declaration is missing its validated town manifest")
+        notes = town_notes_markdown(mod_id, [town], mixed=False)
+    elif ctype == STYLE_TYPE:
         if style is not None and style.custom:
             notes = [
                 "- `custom=true` native style: `mhgu.finalize()` submits a native `styles` row (and a `controllers` row for",
@@ -3868,6 +4350,25 @@ def _build_readme(
                 "  registered (rc=0)` and `[gu]` binding warnings."
             )
 
+    if ctype == TOWN_TYPE:
+        if town is None:  # pragma: no cover - declaration() always supplies it
+            raise ContentError("town declaration is missing its validated town manifest")
+        return (
+            f"# {mod_display}\n\n"
+            f"Generated by `rmtool content new` ({ctype}). Directory: `{mod_id}`.\n\n"
+            "- `mod.ini`: kind=lua, entry `main.lua`.\n"
+            "- `main.lua`: custom town registration via `rm.register_content(...)`; all towns are merged into one "
+            "`towns` batch (direct call; no `mhgu` helper needed).\n"
+            "- `lib/`: not bundled: a town-only mod calls `rm.register_content` directly and does not load "
+            "`lib/mhgu.lua`.\n\n"
+            "## Declared content\n\n"
+            + "\n".join(declared)
+            + "\n\n## Custom town archives\n\n"
+            + town_assets_markdown(mod_id, [town])
+            + "\n\n## Notes\n\n"
+            + "\n".join(notes)
+            + "\n"
+        )
     return (
         f"# {mod_display}\n\n"
         f"Generated by `rmtool content new` ({ctype}). Directory: `{mod_id}`.\n\n"
@@ -3931,6 +4432,9 @@ def declaration(
     preset: object = None,
     params: object = None,
     native_limits: bool = True,
+    town_key: object = None,
+    carrier: object = None,
+    npc: object = None,
 ) -> Declaration:
     """Render a validated registration. Batches also enforce GU backend limits.
 
@@ -3950,6 +4454,53 @@ def declaration(
     optional ``effects``/``traits`` bindings.  See :func:`create_content_mod`
     for the parameter documentation.
     """
+    if ctype != TOWN_TYPE and any(value is not None for value in (town_key, carrier, npc)):
+        raise ContentError(
+            "--town-key/--key, --carrier and --npc are only valid with --type town "
+            f"(got --type {ctype})"
+        )
+    if ctype == TOWN_TYPE:
+        if native_id is not None:
+            raise ContentError(
+                "--id is not a native row ID for town: GU assigns a per-session slot from the mod id and local "
+                "town key; use --town-key/--key for the local key"
+            )
+        _reject_stray_bundle_args(ctype, effects=effects, traits=traits, template=template, preset=preset, params=params)
+        if custom or controller is not None or controller_input is not None or moves is not None or hunter_arts is not None or motion_banks is not None or sync is not None:
+            raise ContentError(
+                "--custom/--controller/--moves/--hunter-arts/--motion-banks/--sync are only valid with --type style "
+                "(got --type town)"
+            )
+        if metadata is not None or native is not None:
+            raise ContentError(
+                "towns have no catalog metadata or mhgu native row object (content_id/content_meta and native rows "
+                "are not emitted; GU assigns per-session slots from the mod id + local key); pass key/name/carrier/npc "
+                "with --type town"
+            )
+        if content_key is not None:
+            raise ContentError(
+                "--content-key is not used for town: GU towns have no content key; pass the local key with "
+                "--town-key/--key (full key becomes <mod-id>/<key>)"
+            )
+        if name_locales or description_locales:
+            raise ContentError(
+                "towns use the plain GU manifest name/carrier/npc fields only: "
+                "--name-locale/--description-locale are not supported for --type town"
+            )
+        if description not in (None, ""):
+            raise ContentError(
+                "towns have no description field in GU's towns manifest: --description is not supported for --type town"
+            )
+        raw: dict[str, object] = {}
+        if town_key is not None:
+            raw["key"] = town_key
+        if name is not None:
+            raw["name"] = name
+        if carrier is not None:
+            raw["carrier"] = carrier
+        if npc is not None:
+            raw["npc"] = npc
+        return town_declaration(mod_id, raw)
     if ctype == AMULET_TYPE:
         if native_id is not None:
             raise ContentError(
@@ -4283,20 +4834,31 @@ def write_mod(
     mod_display = validate_mod_metadata("mod_name", mod_name) or mod_id
     author_text = validate_mod_metadata("author", author)
     description_text = validate_mod_metadata("mod_description", mod_description)
-    lib_src = repo.sdk_dir / "lib"
-    missing = [name for name in _REQUIRED_LIBS if not (lib_src / name).is_file()]
-    if missing:
-        raise ContentError("Relink SDK is missing lib/: " + ", ".join(missing) + f" (under {lib_src})")
-    # Merge/validate raw native_rows fragments before touching the destination.
+    town_entries = [entry for entry in entries if entry.ctype == TOWN_TYPE]
+    towns: list[TownSpec] = []
+    for entry in town_entries:
+        if entry.town is None:  # pragma: no cover - internal shape
+            raise ContentError(f"internal: town declaration {entry.key!r} is missing its town manifest")
+        towns.append(entry.town)
+    has_town = bool(town_entries)
+    has_mhgu = len(town_entries) != len(entries)
+    # Validate/merge everything before touching the destination.
+    town_block = _town_register_lua(towns, mod_id) if has_town else ""
     merged_rows = validate_native_bundle(entries)
+    lib_src = repo.sdk_dir / "lib"
+    if has_mhgu:
+        missing = [name for name in _REQUIRED_LIBS if not (lib_src / name).is_file()]
+        if missing:
+            raise ContentError("Relink SDK is missing lib/: " + ", ".join(missing) + f" (under {lib_src})")
 
     out = dest_root / mod_id
     if os.path.lexists(out):
         raise ContentError("destination already exists: " + str(out))
     out.mkdir(parents=True)
-    (out / "lib").mkdir()
-    for lib in _REQUIRED_LIBS:
-        shutil.copyfile(lib_src / lib, out / "lib" / lib)
+    if has_mhgu:
+        (out / "lib").mkdir()
+        for lib in _REQUIRED_LIBS:
+            shutil.copyfile(lib_src / lib, out / "lib" / lib)
 
     ini = ["[mod]", f"id = {mod_id}", f"name = {mod_display}", "version = 1.0.0"]
     if author_text:
@@ -4306,47 +4868,57 @@ def write_mod(
     ini += ["kind = lua", "api = 1", "game = 1.4.0", "lua = main.lua"]
     (out / "mod.ini").write_bytes(("\n".join(ini) + "\n").encode("utf-8"))
 
-    header = (
-        f"-- Generated by `rmtool content {command}` (M3 content builder).\n"
-        "-- Declarative content via the upstream mhgu helper library; IDs must not collide with vanilla or other mods.\n"
-    )
-    if any(entry.ctype == STYLE_TYPE and not (entry.style and entry.style.custom) for entry in entries):
+    header = f"-- Generated by `rmtool content {command}` (M3 content builder).\n"
+    if has_mhgu:
         header += (
-            "-- Styles have no native integer ID: `style_id` (10..65535) is the global style identity, auto-allocated when omitted.\n"
+            "-- Declarative content via the upstream mhgu helper library; IDs must not collide with vanilla or other mods.\n"
         )
-    if any(entry.ctype == STYLE_TYPE and entry.style and entry.style.custom for entry in entries):
-        header += (
-            "-- custom=true styles use explicit style_id (10..65535) and submit a native styles/controllers batch; "
-            "IDs must not collide with vanilla styles, other mods or saves.\n"
-        )
-    if any(entry.ctype in METADATA_TYPES for entry in entries):
-        if any(entry.mode == "native" for entry in entries):
+        if any(entry.ctype == STYLE_TYPE and not (entry.style and entry.style.custom) for entry in entries):
             header += (
-                "-- native quest/map/recipe rows are submitted through mhgu.finalize(); metadata-only entries only claim "
-                "content_id and export rm.content_meta.\n"
+                "-- Styles have no native integer ID: `style_id` (10..65535) is the global style identity, auto-allocated when omitted.\n"
             )
-        else:
+        if any(entry.ctype == STYLE_TYPE and entry.style and entry.style.custom for entry in entries):
             header += (
-                "-- Metadata-only declarations: content_id (0x100..0xffff) is claimed and exported via rm.content_meta; "
-                "no native rows are registered.\n"
+                "-- custom=true styles use explicit style_id (10..65535) and submit a native styles/controllers batch; "
+                "IDs must not collide with vanilla styles, other mods or saves.\n"
             )
-    if any(entry.ctype == AMULET_TYPE for entry in entries):
+        if any(entry.ctype in METADATA_TYPES for entry in entries):
+            if any(entry.mode == "native" for entry in entries):
+                header += (
+                    "-- native quest/map/recipe rows are submitted through mhgu.finalize(); metadata-only entries only claim "
+                    "content_id and export rm.content_meta.\n"
+                )
+            else:
+                header += (
+                    "-- Metadata-only declarations: content_id (0x100..0xffff) is claimed and exported via rm.content_meta; "
+                    "no native rows are registered.\n"
+                )
+        if any(entry.ctype == AMULET_TYPE for entry in entries):
+            header += (
+                "-- amulets: one native `amulets` bundle (tiers + skill_pools + slot_pools) submitted through "
+                "mhgu.native_rows(...); tier IDs 11..255, skill pools 0..7, slot pools 0..3 with 4 probs summing <= 100.\n"
+            )
+        if any(entry.ctype in PRESET_TYPES for entry in entries):
+            header += (
+                "-- effect/trait presets: registered through mhgu.native_rows(...); presets only store template/preset "
+                "references (builtin mhgu:* templates or providers from other mods).\n"
+            )
+        if any(entry.ctype == "weapon" and entry.native_rows for entry in entries):
+            header += (
+                "-- native weapons with effects/traits bindings are emitted as raw `weapons` rows through "
+                "mhgu.native_rows(...) instead of mhgu.weapon(...); the builder replicates the weapon_piece "
+                "claim/content_meta inline (upstream WEAPON_FIELDS/native_batch do not expose effects/traits).\n"
+            )
+        if has_town:
+            header += (
+                "-- Custom towns: separate `towns` batch submitted directly through `rm.register_content` before "
+                "`mhgu.finalize()` (see README.md for the required private archives).\n"
+            )
+    else:
         header += (
-            "-- amulets: one native `amulets` bundle (tiers + skill_pools + slot_pools) submitted through "
-            "mhgu.native_rows(...); tier IDs 11..255, skill pools 0..7, slot pools 0..3 with 4 probs summing <= 100.\n"
+            "-- Custom towns: GU manifests merged into one `towns` batch; see README.md for the required private archives.\n"
         )
-    if any(entry.ctype in PRESET_TYPES for entry in entries):
-        header += (
-            "-- effect/trait presets: registered through mhgu.native_rows(...); presets only store template/preset "
-            "references (builtin mhgu:* templates or providers from other mods).\n"
-        )
-    if any(entry.ctype == "weapon" and entry.native_rows for entry in entries):
-        header += (
-            "-- native weapons with effects/traits bindings are emitted as raw `weapons` rows through "
-            "mhgu.native_rows(...) instead of mhgu.weapon(...); the builder replicates the weapon_piece "
-            "claim/content_meta inline (upstream WEAPON_FIELDS/native_batch do not expose effects/traits).\n"
-        )
-    blocks = [entry.lua for entry in entries if not entry.native_rows]
+    blocks = [entry.lua for entry in entries if entry.ctype != TOWN_TYPE and not entry.native_rows]
     if merged_rows:
         blocks.append(_native_rows_lua(merged_rows))
     blocks.extend(
@@ -4354,12 +4926,17 @@ def write_mod(
         for entry in entries
         if entry.ctype == "weapon" and entry.native_rows
     )
-    main_lua = (
-        header
-        + "local mhgu = assert(load(rm.asset_read('lib/mhgu.lua')))()\n\n"
-        + "\n\n".join(blocks)
-        + "\n\nmhgu.finalize()\n"
-    )
+    if has_mhgu:
+        if has_town:
+            blocks.append(town_block)
+        main_lua = (
+            header
+            + "local mhgu = assert(load(rm.asset_read('lib/mhgu.lua')))()\n\n"
+            + "\n\n".join(blocks)
+            + "\n\nmhgu.finalize()\n"
+        )
+    else:
+        main_lua = header + town_block + "\n"
     (out / "main.lua").write_bytes(main_lua.encode("utf-8"))
     if command == "new":
         entry = entries[0]
@@ -4382,10 +4959,18 @@ def write_mod(
             native_rows=entry.native_rows,
             effects=entry.effects,
             traits=entry.traits,
+            town=entry.town,
         )
     else:
         def inventory_line(entry: Declaration) -> str:
             label = f"- {entry.ctype} `{entry.key}`"
+            if entry.ctype == TOWN_TYPE and entry.town is not None:
+                town = entry.town
+                return (
+                    f"- town `{mod_id}/{town.key}` (custom GU town; carrier `{town.carrier}`, "
+                    f"npc `{'true' if town.npc else 'false'}`; direct `rm.register_content` `towns` batch; "
+                    "no content key/catalog content_id/content_meta)"
+                )
             if entry.ctype == STYLE_TYPE and entry.style is not None and entry.style.custom:
                 return label + f" (custom style native row; style_id `{entry.style.style_id}`)"
             if entry.ctype == AMULET_TYPE:
@@ -4435,7 +5020,8 @@ def write_mod(
             return label + " (no native ID)"
 
         inventory = "\n".join(inventory_line(entry) for entry in entries)
-        readme = f"""# {mod_display}
+        if not has_town:
+            readme = f"""# {mod_display}
 
 Generated by `rmtool content {command}`. Directory: `{mod_id}`.
 
@@ -4454,6 +5040,46 @@ Generated by `rmtool content {command}`. Directory: `{mod_id}`.
 - Install by copying this folder into `runtime_mods/<id>/` (next to the game executable), restart Relink, then check
   `log.txt` for `[rm] ... registered` / load messages.
 - Re-run validation: `python -m rmtool check . --relink <path-to-MHGUXX-Relink>`.
+"""
+        else:
+            if has_mhgu:
+                intro = (
+                    "- `main.lua`: declarative content via `lib/mhgu.lua`, finalized with `mhgu.finalize()`; custom "
+                    "towns are submitted earlier as a separate direct `rm.register_content` batch.\n"
+                    "- `lib/`: upstream `mhgu.lua` / `content.lua` / `registry.lua` copies from the Relink SDK."
+                )
+            else:
+                intro = (
+                    "- `main.lua`: custom town registration via `rm.register_content(...)`; all towns are merged "
+                    "into one `towns` batch (direct call; no `mhgu` helper needed).\n"
+                    "- `lib/`: not bundled: a town-only mod calls `rm.register_content` directly and does not load "
+                    "`lib/mhgu.lua`."
+                )
+            extra_tail = (
+                "\n- Other entries in this batch keep their own game IDs and requirements: game IDs must not collide "
+                "with vanilla rows, other mods or existing saves; check `docs/RUNTIME-MODS-API.md` §5.3.8 and back up "
+                "saves before testing."
+                if has_mhgu
+                else ""
+            )
+            readme = f"""# {mod_display}
+
+Generated by `rmtool content {command}`. Directory: `{mod_id}`.
+
+- `mod.ini`: kind=lua, entry `main.lua`.
+{intro}
+
+## Registrations
+
+{inventory}
+
+## Custom town archives
+
+{town_assets_markdown(mod_id, towns)}
+
+## Notes
+
+{chr(10).join(town_notes_markdown(mod_id, towns, mixed=has_mhgu))}{extra_tail}
 """
     (out / "README.md").write_bytes(readme.encode("utf-8"))
     return out
@@ -4512,6 +5138,10 @@ def create_content_mod(
     template: object = None,
     preset: object = None,
     params: object = None,
+    town_key: object = None,
+    carrier: object = None,
+    npc: object = None,
+    assets_dir: str | os.PathLike[str] | None = None,
 ) -> int:
     """Create a content mod and run upstream rmod_check; returns exit code.
 
@@ -4524,7 +5154,7 @@ def create_content_mod(
         mod_id: Mod id / output directory name (``[A-Za-z0-9._-]{1,48}``).
         ctype: ``item``, ``armor``, ``weapon``, ``style``, ``quest``, ``map``,
             ``monster``, ``recipe``, ``amulet``, ``effect_preset`` or
-            ``trait_preset``.
+            ``trait_preset``, or ``town`` (custom offline GU town).
         native_id: Native game row id (item 2991..65534, armor 1287..65535,
             weapon ``data_id`` 256..65535).  Optional and ignored for
             ``style`` (styles have no native integer row ID; content key
@@ -4649,6 +5279,20 @@ def create_content_mod(
         params: ``effect_preset``/``trait_preset``: optional non-empty JSON
             object passed to the template (Lua ``native_json`` limits: no
             null, no empty objects, numbers within ±4294967295, depth < 16).
+        town_key: ``town`` only (required): local GU town key, 1..31 bytes from
+            ``[a-z0-9_-]``; the host qualifies it as ``<mod-id>/<town_key>``.
+        carrier: ``town`` only (required): retail village template 1..4
+            (1 = Bherna; 5 = Palico Ranch is not accepted).
+        npc: ``town`` only: optional boolean (default false).  When true, the
+            author must also provide ``npc.arc`` and the town batch is rejected
+            by the host if it is missing.
+        assets_dir: ``town`` only: optional directory used to pre-check that
+            the required private archives exist (presence only).  Accepted
+            layouts: mod root, ``romfs/``, ``nativeNX/``, ``arc/``, ``rtown/``,
+            the ``rtown/<mod_id>/`` folder, or the single town folder.  When
+            omitted, no check is performed; the README lists every required
+            path.  Missing files raise ``ContentError`` before anything is
+            written.  The builder never creates or copies ARC files.
 
     Style declarations are static (non-``custom``) ``mhgu.style`` entries:
     they cover ``name``/``description``, ``base``, ``kinds``, ``art_slots``,
@@ -4669,6 +5313,13 @@ def create_content_mod(
             existing destination directory.
     """
     validate_mod_id(mod_id)
+    if ctype != TOWN_TYPE and any(value is not None for value in (town_key, carrier, npc)):
+        raise ContentError(
+            "--town-key/--key, --carrier and --npc are only valid with --type town "
+            f"(got --type {ctype})"
+        )
+    if assets_dir is not None and ctype != TOWN_TYPE:
+        raise ContentError("--assets-dir/assets_dir is only valid with --type town")
     entry = declaration(
         mod_id, ctype=ctype, native_id=native_id, name=name, description=description,
         name_locales=name_locales, description_locales=description_locales, content_key=content_key,
@@ -4683,6 +5334,7 @@ def create_content_mod(
         metadata=metadata, native=native,
         effects=effects, traits=traits, template=template, preset=preset, params=params,
         native_limits=False,
+        town_key=town_key, carrier=carrier, npc=npc,
     )
     if entry.recipe is not None and entry.recipe.native:
         raise ContentError(
@@ -4692,6 +5344,9 @@ def create_content_mod(
         )
     validate_recipe_refs(entry, {entry.key: entry})
     validate_native_bundle([entry])
+    assets_report: dict[str, object] | None = None
+    if entry.ctype == TOWN_TYPE and entry.town is not None and assets_dir is not None:
+        assets_report = check_town_assets(assets_dir, mod_id, [entry.town])
     try:
         out = write_mod(repo, Path(dest or ".").expanduser(), mod_id, [entry], command="new",
                         mod_name=mod_name, author=author, mod_description=mod_description)
@@ -4700,7 +5355,27 @@ def create_content_mod(
         raise ContentError(str(exc)) from exc
     if result.returncode != 0:
         return int(result.returncode)
-    if entry.ctype == STYLE_TYPE and entry.style is not None:
+    if entry.ctype == TOWN_TYPE and entry.town is not None:
+        town = entry.town
+        full_key = f"{mod_id}/{town.key}"
+        npc_text = "true" if town.npc else "false"
+        if assets_report is not None:
+            checked = sum(len(row["files"]) for row in assets_report["towns"])  # type: ignore[index]
+            print(
+                f"created {out} (town content mod; full key={full_key}, carrier={town.carrier}, npc={npc_text}; "
+                f"assets ok: {checked} file(s) under {assets_report['layout']} layout)"
+            )
+        else:
+            print(
+                f"created {out} (town content mod; full key={full_key}, carrier={town.carrier}, npc={npc_text}; "
+                "assets unchecked)"
+            )
+            extra = " and npc.arc" if town.npc else ""
+            print(
+                f"warning: private town archives were not checked; place v.arc and a00.arc{extra} under "
+                f"{out}/romfs/nativeNX/arc/rtown/{mod_id}/{town.key}/ (or pass --assets-dir DIR)"
+            )
+    elif entry.ctype == STYLE_TYPE and entry.style is not None:
         style = entry.style
         kinds_text = ", ".join(_style_kind_label(kind) for kind in style.kinds) if style.kinds else "all"
         if style.custom:

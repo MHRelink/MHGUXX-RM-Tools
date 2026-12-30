@@ -12,9 +12,9 @@ Start with the [README](../README.md). Run `python -m rmtool` from the repositor
 
 ## 批量构建 · Batch creation
 
-将 [workshop-kit.json](../examples/workshop-kit.json) 复制一份再改。`content batch FILE --out DIR --json` 生成 `DIR/<mod_id>/`，每条内容注册一次，最后统一调用 `mhgu.finalize()`。顶层必填 `mod_id` 和非空数组 `entries`，可选 `mod_name`、`author`、`mod_description`。每条必填 `type`；`item`/`armor`/`weapon` 必填整数 `id`，`style`、`amulet`、`effect_preset`/`trait_preset` 无原生整数 ID（键规则见下；`amulet` 的 tier ID 在 `native.tiers[].id` 内，预设名就是内容键）；`name` 可省略但需给出 `name_locales`（style 条目可在只给 `content_key` 时仅作元数据声明；`amulet`/预设条目没有展示名，禁止顶层 `name`/`description`），可选 `description` 和 `content_key`。使用 UTF-8 JSON，布尔值写 `true` 或 `false`，数字不加引号。
+将 [workshop-kit.json](../examples/workshop-kit.json) 复制一份再改。`content batch FILE --out DIR --json` 生成 `DIR/<mod_id>/`，每条内容注册一次，最后统一调用 `mhgu.finalize()`；`town` 是例外：全部 `town` 条目合并为一个 `towns` 批次，在 `mhgu.finalize()` 之前直接调用 `rm.register_content`（纯 `town` 模组不加载/不捆绑 `lib/`）。顶层必填 `mod_id` 和非空数组 `entries`，可选 `mod_name`、`author`、`mod_description`，以及仅用于 `town` 的 `assets_dir`（也可用 CLI `--assets-dir`）。每条必填 `type`；`item`/`armor`/`weapon` 必填整数 `id`，`style`、`amulet`、`effect_preset`/`trait_preset`、`town` 无原生整数 ID（键规则见下；`amulet` 的 tier ID 在 `native.tiers[].id` 内，预设名就是内容键，`town` 的 `key` 是本地 GU 键、完整键为 `<mod-id>/<key>`）；`name` 可省略但需给出 `name_locales`（style 条目可在只给 `content_key` 时仅作元数据声明；`amulet`/预设条目没有展示名，禁止顶层 `name`/`description`；`town` 必填纯字符串 `name` 且不接受 locale/description），可选 `description` 和 `content_key`（`town` 不接受）。使用 UTF-8 JSON，布尔值写 `true` 或 `false`，数字不加引号。
 
-Copy the [example](../examples/workshop-kit.json). A batch creates a single Lua mod with one finalization call. Required top-level fields are `mod_id` and a nonempty `entries` array. Optional metadata includes `mod_name`, `author` and `mod_description`. Each entry requires `type`, integer `id` and `name`. Optional common fields are `description` and `content_key`. Use UTF-8, JSON integers and booleans.
+Copy the [example](../examples/workshop-kit.json). A batch creates a single Lua mod with one finalization call; `town` entries are the exception: they are merged into one `towns` batch submitted directly via `rm.register_content` before `mhgu.finalize()` (a town-only mod does not bundle or load `lib/`). Required top-level fields are `mod_id` and a nonempty `entries` array. Optional metadata includes `mod_name`, `author`, `mod_description` and the town-only `assets_dir` (also `--assets-dir`). Each entry requires `type`; `item`/`armor`/`weapon` also need integer `id`, while `town` has no native ID (its local `key` is host-qualified to `<mod-id>/<key>`, and its `name` is a required plain GU string). Optional common fields are `description` and `content_key` (not accepted for `town`). Use UTF-8, JSON integers and booleans.
 
 | 类型 / Type | ID | 专属可选字段 / Optional fields |
 | --- | --- | --- |
@@ -26,14 +26,15 @@ Copy the [example](../examples/workshop-kit.json). A batch creates a single Lua 
 | `quest` / `map` / `monster` / `recipe` | 无原生整数 ID（`content_id` 0x100–0xffff 可选，省略自动 0x7000–0xffff） | **默认仅元数据**：`name`/`name_locales`/`description`/`description_locales`、`content_id`、`category`/`slot`/`size`/`kind`、`base_id`/`rarity`/`price`/`slots`/`level`/`defense`/`attack`/`duration`/`count`/`grade`/`rank`/`stack`；`recipe` 元数据必填 `kind`（`shop`/`forge`/`upgrade`/`derive`）及可选 `target`/`item`/`price`/`materials`。`map`/`quest`/`recipe` 可带 `native: {…}` 生成原生行（`monster` 原生行不支持）；`recipe` 原生行仅批量（需同批原生武器） |
 | `amulet` | 无原生整数 ID（tier ID 11–255 在 `native.tiers[].id`） | `native`: `{tiers?, skill_pools?, slot_pools?}`（至少一个非空；`tiers`: `id` 11–255 + `name` 必填，可选 `details`/`price`/`rarity`；`skill_pools`: `pool` 0–7 + `skill_type` 0–65535 + `min_value`/`max_value` -128..127 且 min ≤ max；`slot_pools`: `pool` 0–3 + `probs` 恰好 4 个 0–255 整数且和 ≤100）；**不接受**顶层 `name`/`description`/元数据 |
 | `effect_preset` / `trait_preset` | 无原生整数 ID；**内容键即预设名**（默认 `<mod>:<type>/<n>`；`content_key`/`key` 须为小写 `namespace:path` ≤96 字节；禁止 `mhgu:` 命名空间） | `template` XOR `preset`（二选一；`mhgu:*` 必须是该 store 的内置模板名，其他模板名由外部模组提供）；可选 `params` 非空 JSON 对象（禁止 `null`/空对象；数值 |v| ≤ 4294967295；表嵌套深度 <16）；**不接受**顶层 `name`/`description`/`native`/元数据 |
+| `town` | 无原生整数 ID、无内容键、无 `content_id`/`content_meta`；`key` 是本地 GU 键，完整键为 `<mod-id>/<key>`（主机按模组 ID 限定、会话内分配逻辑槽） | `key` 必填（1–31 字节 `[a-z0-9_-]`）、`name` 必填（非空 UTF-8、≤79 字节、无控制字符）、`carrier` 必填（1–4，原版村庄模板；5=随从广场不是合法 carrier）、`npc` 可选布尔（默认 false，true 需 `npc.arc`）；`id`/`content_key`/`description`/`meta`/`native`/`effects`/`traits` 均报错；同批重复 `key` 拒绝。资源自备：`romfs/nativeNX/arc/rtown/<mod-id>/<key>/{v.arc,a00.arc[,npc.arc]}` |
 
 - 可用 `"name_locales": {"zh": "工坊双刀"}` 和 `description_locales` 补充多语言（给出 `name_locales` 时可省略 `name`，`name` 会作为 `en` 回退合并）。武器 `attack` 或防具 `defense` 可以写成数组，例如 `[82, 92]` 代表两级。其他武器等级参数可以用同长度数组或单个整数。批量模式按原生范围校验，单条 `content new` 保留较宽的元数据范围。
 - Add translated strings via `name_locales` and `description_locales` objects (`name` may be omitted when `name_locales` is given; a plain `name` is merged as `en` fallback). An array for weapon `attack` or armor `defense` sets the level count. Other weapon level fields accept arrays of that length or a single integer for all levels. Batch validation applies native limits. Single-entry creation retains the wider metadata ranges.
 - `weapon_kind` 支持 / Supported values include `gs ls sns db hammer hh lance gl sa cb ig lbg hbg bow`. Default / 默认 `gs`.
 - Workbench「构建 → 单条内容」表单（2026-12-30 第八批）暴露同一组参数：类型 `item/armor/weapon/style`、`名称多语言`/`描述多语言`（`LANG=TEXT` 用 `;` 分隔，普通名称/描述缺 `en` 时合并为 `en`）、多级 `攻击/防御/斩味类型/斩味等级/孔位/会心` 逗号列表、style `基础风格/适用武器/狩技槽/狩技 ID/风格 ID`（空 `基础风格`=省略 base、空 `适用武器`=全部 14 种；不传 `--id`），点击生成才调用 `rmtool content new`；无效输入显示客户端校验或 CLI 错误且不生成模组；`--builder-demo item|armor|weapon|style` 仅预填演示。 / The Workbench Builder single-entry form exposes the same options (locales separated by `;`, comma-separated multi-level lists, style fields with empty base/kinds semantics, no `--id` for style); nothing is generated until Generate is clicked, and invalid input shows a client/CLI error without writing a mod. `--builder-demo` only prefills the form.
-- 默认内容键为 `<小写模组 ID>:<类型>/<ID>`，防具再加 `/<部位>`；`style` 默认 `<mod>:style/<n>`（或显式 `content_key`/`key`/slug `id` → `<mod>:style/<slug>`）；`quest`/`map`/`monster`/`recipe`/`amulet`/`effect_preset`/`trait_preset` 默认 `<mod>:<类型>/<n>`（该类型第 n 个条目，1 起；**不接受**顶层 `id`）或显式 `content_key`/`key`。`amulet` 的内容键只是本地标签（不写入 Lua）；`effect_preset`/`trait_preset` 的内容键**就是预设名**（`content new` 默认 `<mod>:<类型>`，不进 Lua；批量默认带 `/<n>`）。同类内容键和 ID 不得重复（style 与元数据/新类型按内容键唯一；不占 item/armor/weapon 的原生 ID 槽位；原生 map/quest 仍校验同批 ID 唯一；原生配方校验重复 shop/forge/upgrade；tier ID 在 bundle/合并后唯一；预设名在同一 store 内唯一）。`style` 条目可用静态字段或 `custom: true` 原生字段，与 `content new --type style` 同语义；批量 JSON 的数值字段须为整数/数组（不支持逗号字符串），`base` 可为名称/整数/数字串，`kinds` 可为别名/逗号串/整数/数组。防具允许同一系列不同部位，共用 `model_id`、`price`、`defense` 和 `shop`。示例编号只用于演示，安装前自行核对其他模组和存档占用。
+- 默认内容键为 `<小写模组 ID>:<类型>/<ID>`，防具再加 `/<部位>`；`style` 默认 `<mod>:style/<n>`（或显式 `content_key`/`key`/slug `id` → `<mod>:style/<slug>`）；`quest`/`map`/`monster`/`recipe`/`amulet`/`effect_preset`/`trait_preset` 默认 `<mod>:<类型>/<n>`（该类型第 n 个条目，1 起；**不接受**顶层 `id`）或显式 `content_key`/`key`。`amulet` 的内容键只是本地标签（不写入 Lua）；`effect_preset`/`trait_preset` 的内容键**就是预设名**（`content new` 默认 `<mod>:<类型>`，不进 Lua；批量默认带 `/<n>`）。`town` **没有**内容键/目录元数据：`key` 只接受 GU 本地键规则，完整键由宿主拼成 `<mod-id>/<key>`，报告里 `content_key` 仅作构建器本地标签（`<mod>:town` / `<mod>:town/<n>`），不写入 Lua。同类内容键和 ID 不得重复（style 与元数据/新类型按内容键唯一；不占 item/armor/weapon 的原生 ID 槽位；原生 map/quest 仍校验同批 ID 唯一；原生配方校验重复 shop/forge/upgrade；tier ID 在 bundle/合并后唯一；预设名在同一 store 内唯一；town 同批完整键唯一）。`style` 条目可用静态字段或 `custom: true` 原生字段，与 `content new --type style` 同语义；批量 JSON 的数值字段须为整数/数组（不支持逗号字符串），`base` 可为名称/整数/数字串，`kinds` 可为别名/逗号串/整数/数组。防具允许同一系列不同部位，共用 `model_id`、`price`、`defense` 和 `shop`。示例编号只用于演示，安装前自行核对其他模组和存档占用。
 - Default keys use `<lowercase-mod-id>:<type>/<id>`, with an extra `/<part>` for armor. Keep keys and IDs unique within a type. Armor parts in the same series must share the four fields above. Example IDs are illustrative. Check for collisions with other mods and existing saves before use.
-- 工具拒绝未知字段、重复 JSON 字段和已有的目标模组目录。先在目标所在文件系统暂存，SDK 校验成功后才移入目标。输入或环境错误返回 2，SDK 检查失败沿用其退出码。JSON 报告含 `ok` 和 `output`、`entries`、`check`，输入错误时含 `error`。
+- 工具拒绝未知字段、重复 JSON 字段和已有的目标模组目录。先在目标所在文件系统暂存，SDK 校验成功后才移入目标。输入或环境错误返回 2，SDK 检查失败沿用其退出码。JSON 报告含 `ok` 和 `output`、`entries`、`check`，输入错误时含 `error`；含 `town` 的批量额外带 `assets`（`checked`、`required` 或 `dir`/`layout`/`towns`），`town` 条目还带 `town_key`/`full_key`/`carrier`/`npc`。
 - Unknown or duplicate fields and existing destinations are rejected. The staged folder moves into place only on SDK success. Input and environment errors return 2. SDK failures preserve the SDK exit code. Inspect `check.stdout` and `check.stderr` for details.
 
 ## 风格 · Styles
@@ -169,8 +170,52 @@ python3 -B -m rmtool content batch preset-kit.json --out .work/tutorial/rmtool-o
 
 验证：`rmod_check` 0 error/0 warning；真实 `mhgu.lua` mock host（Lua 5.5.1 + LuaJIT）验证 `finalize()`、原生 `{"amulets":{...}}` / `{"effect_presets":{...},"trait_presets":{...}}` / 护甲行与原始武器行 `effects`/`traits`、`equipment`/`weapon_piece` content_meta 与 claim（`tests/test_content_amulet.py`、`tests/test_content_presets.py`、`tests/test_content_bindings.py` 可选测试）。真实游戏内护石/效果/特性行为仍未验收；先备份存档并检查 `log.txt` 的 `[rm] register_content <id>: registered (rc=0)`。
 
+## 自定义村庄（`town`）· Custom towns
+
+`content new MOD_ID --type town --key <local-key> --carrier 1..4 --name "<display>" [--npc] [--assets-dir DIR]`（`--key` 也可写作 `--town-key`），或批量条目 `{"type":"town","key":"terrace","name":"Azure Terrace","carrier":1,"npc":true}`；批量顶层可选 `assets_dir`（等价于 `content batch --assets-dir DIR`）。生成模组把**全部** `town` 条目合并为一个 `towns` 批次，在初始化阶段**直接**调用 `rm.register_content(json)`；`town` 没有内容键、`content_id`、`content_meta` 或 `mhgu` 原生行，也**不接受** `id`/`content_key`/`description`/`name_locales`/`meta`/`native`/`effects`/`traits`。纯 `town` 模组不捆绑/不加载 `lib/{mhgu,content,registry}.lua`；与 item/armor/weapon/style/amulet/预设等混合时，`towns` 批次在 `mhgu.finalize()` **之前**单独提交（上游允许一个模组初始化期提交多个批次，按提交顺序处理），其余内容仍走原 `mhgu` 路径。
+
+字段与校验（镜像上游 `runtime/gu/src/town.rs` 的 `Manifest`/`prepare`、`runtime/runtime_mod.c` 的 `rm_host_town_key`；未知字段/缺失字段/类型错误均报错）：
+
+- `key`（必填，字符串）：1–31 字节，仅 `[a-z0-9_-]`；宿主用实际模组 ID 拼成完整键 `<mod-id>/<key>`（<96 字节；构建器也检查），并在会话内分配逻辑槽位。同批重复 `key` 被构建器拒绝；同模组跨批重复由 GU 拒绝；不同模组的相同本地 `key` 完整键不同，允许共存。
+- `name`（必填，字符串）：非空白（`trim` 后非空）、UTF-8 `≤79` 字节、不含 Unicode 控制字符（`char::is_control`，含 NUL/换行/C1）；GU 的 `towns` manifest 只有纯字符串名称，没有 locale 表或 `description`。
+- `carrier`（必填，整数）：`1..4`（原版村庄模板；`1` = 贝鲁纳；`5` = 随从广场不是合法 carrier；0、负数和布尔/字符串拒绝）。
+- `npc`（可选，布尔）：默认 `false`；显式 `null`/数字/字符串拒绝（GU `serde` 不接受）。`true` 时还需 `npc.arc`，只替换对应 NPC 资源包。
+- 单批大小：构建器按宿主 `RM_CONTENT_BATCH_MAX` 限制 `towns` JSON `≤1,048,576` 字节（1 MiB）；`rm.register_content` 返回 `true` 只表示已入队，尚未验证。
+
+**作者自备资源**（构建器绝不创建、伪造或复制 ARC 文件；README 会列出每个村庄的完整路径）：
+
+```text
+<mod>/romfs/nativeNX/arc/rtown/<mod-id>/<key>/v.arc       # 必填：主村庄包
+<mod>/romfs/nativeNX/arc/rtown/<mod-id>/<key>/a00.arc     # 必填：area 0 包
+<mod>/romfs/nativeNX/arc/rtown/<mod-id>/<key>/npc.arc     # 仅 npc=true 时必填
+```
+
+- 宿主以 `nativeNX/arc/rtown/<mod-id>/<key>/{v,a00[,npc]}.arc` 通过模组 `romfs/` 覆盖层查找，并在注册时只检查**存在性**（`rm_host_romfs_exists`）。注意：`docs/RUNTIME-MODS-API.md` §5.3.8 的简写 `rtown/<mod-id>/<key>/` 省略了 `arc/`；上游 `sdk/runtime-mod/examples/town/README.md`、`make_terrace.py` 与 `rm_host_town_key` 的实际路径均含 `arc/`，构建器按后者执行。
+- `--assets-dir DIR`（或批量 `assets_dir`）只做存在性预检：接受模组根目录、`romfs/`、`nativeNX/`、`arc/`、`rtown/`、`rtown/<mod-id>/` 或单村庄目录；缺失时 exit 2 且不写模组；不传时只打印提示并写入 README（默认不检查）。空文件也会通过存在性预检，但游戏内加载会失败；ARC 内容、载体兼容性由作者负责，且不要复制/分发原版游戏数据。
+- 路由语义（GU 侧）：只在离线且未接任务、室外可走动时切换；切村提交（move commit）时才切换资源目录，离开后恢复原版；自宅仍属原版；存档/游戏表继续使用原版 carrier 村庄号，不新增存档字段。**进入自定义村庄需要 native 模组调用 `rm_native_town_request_v1`**（`rm_native_town_query_v1` 枚举槽位/键并查询当前位置）；原版世界地图可以把自定义村庄里的玩家带回原版贝鲁纳/随从广场，但不会凭空增加自定义目的地。本 Lua 构建器只注册 `towns` 与资源路由，不生成 F1 旅行菜单或 native 请求代码；请配合上游 `sdk/runtime-mod/examples/town` 或自己的 native 模组（见 `docs/RUNTIME-MODS-API.md` §5.3.8）。
+- `rmod_check` 只做静态检查，不解析 `towns` JSON、不检查资源文件；真实校验在 GU 启动时进行。查看 `log.txt` 的 `[rm] register_content <id>: registered (rc=0)`、`[rm] town: missing ...`、`[rm] town: depart/move ...` 与 `[gu]` 拒绝信息；先备份整个存档目录。
+
+```sh
+# 单村庄（可选 pre-check 资源目录）
+python3 -B -m rmtool content new demo-town --type town --key terrace --carrier 1 \
+  --name "Azure Terrace" --assets-dir .work/tutorial/assets \
+  --dest .work/tutorial/rmtool-out --relink "$RELINK"
+
+# 批量：多个 town 合并为一个 towns 批次；可与 item 等混合（towns 单独一批）
+cat > demo-towns.json <<'JSON'
+{"mod_id": "demo-towns", "entries": [
+  {"type": "town", "key": "port", "name": "Port Town", "carrier": 3, "npc": true},
+  {"type": "town", "key": "terrace", "name": "Azure Terrace", "carrier": 1}
+]}
+JSON
+python3 -B -m rmtool content batch demo-towns.json --out .work/tutorial/rmtool-out --relink "$RELINK"
+```
+
+验证：`tests/test_content_town.py` 覆盖字段/重复键/未知字段/资源布局/批次合并/混合批次与 CLI；可选真实测试跑上游 `rmod_check`（0 error/0 warning）并用真实 `lib/mhgu.lua` + mock host（Lua 5.5.1 与 LuaJIT）断言 `rm.register_content` 收到的 JSON 与混合调用顺序（`docs/evidence/2026-12-30-content-town.md`）。真实游戏内进村/离开/资源加载仍需实机验收；上游 GU 的 towns 用例（`tests/test_gu_content.c`）只证明后端 schema/校验，状态仍为“仅离线验证/待实机”。
+
 **其它明确不在构建器范围的能力**：
 
+- `town` 的进入/切换 UI 与 native 查询/请求导出：Lua 构建器只注册 `towns` 与私有资源路由；进入自定义村庄需 native 模组调用 `rm_native_town_request_v1`（参考上游 `sdk/runtime-mod/examples/town`），`content new --type town` 不生成 F1 菜单或 native 代码。原生 C/Android 风格构建器也不在范围内。
 - `controller`：不存在独立控制器行；后端拒绝未绑定控制器（`unbound controller`）。控制器只作为 `custom=true` 风格的 `controller`/`controller_input` 生成（`registered` 时同时提交 `controllers` 行）。
 - 原生 `monster`：见上节（需要物种资源、`template`/`behavior` 或动作图/控制器与资源文件，无法无头验证；只生成元数据）。可玩怪物请手写 `mhgu.native_rows`/原生批次（`docs/RUNTIME-MODS-MONSTERS.md`、`tests/forge_rows.lua`、`tests/lua_monster_mod.lua`）。
 - 模板**实现**（自定义效果/特性提供者）：构建器只生成预设引用；内置 `mhgu:*` 模板始终可用，其他模板需其他模组/原生代码提供。

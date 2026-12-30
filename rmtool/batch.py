@@ -5,6 +5,10 @@ quest/map/monster/recipe, native quest/map/recipe rows (batch-only for
 native recipes: they need a native weapon in the same batch), native ``amulet``
 bundles and RM content presets (``effect_preset``/``trait_preset``); armor
 entries may bind presets/templates through ``effects``/``traits``.
+Custom offline ``town`` entries (``{"type": "town", "key": ..., "name": ...,
+"carrier": ...}``) are merged into one ``towns`` batch submitted directly via
+``rm.register_content``; optional top-level/CLI ``assets_dir`` pre-checks the
+author-provided private archives.  Town entries accept no other fields.
 """
 
 from __future__ import annotations
@@ -22,7 +26,7 @@ from . import content
 from .content import ContentError, Declaration
 from .relink import RelinkError, RelinkRepo
 
-_METADATA = {"mod_id", "mod_name", "author", "mod_description"}
+_METADATA = {"mod_id", "mod_name", "author", "mod_description", "assets_dir"}
 _MOD_TEXT_METADATA = ("mod_name", "author", "mod_description")
 _COMMON = {"type", "id", "name", "description", "name_locales", "description_locales", "content_key"}
 # Style entries have no native integer ID; ``_style_entry`` resolves their content key before
@@ -113,7 +117,11 @@ def add_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentParse
             "preset/template name strings or {template, preset, params} objects (effect strings are presets; trait "
             "strings are trait presets first, then templates); native weapon entries also accept effects/traits "
             "(emitted on a raw weapons row via mhgu.native_rows, with inline weapon_piece claim/content_meta); item "
-            "entries reject effects/traits (GU JsonItemEntry has no binding fields and items are not equipment targets)."
+            "entries reject effects/traits (GU JsonItemEntry has no binding fields and items are not equipment targets). "
+            "Additional type: town (custom offline GU town) with key/name/carrier/npc; all town entries merge into one "
+            "towns batch submitted directly via rm.register_content, before mhgu.finalize(); optional top-level "
+            "assets_dir or --assets-dir pre-checks the required private archives under "
+            "romfs/nativeNX/arc/rtown/<mod-id>/<key>/{v.arc,a00.arc[,npc.arc]} (presence only; never created/copied)."
         ),
     )
     parser.add_argument(
@@ -122,6 +130,13 @@ def add_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentParse
     )
     parser.add_argument("--out", required=True, metavar="DIR", help="parent directory of the new mod")
     parser.add_argument("--json", action="store_true", help="emit one JSON report including SDK diagnostics")
+    parser.add_argument(
+        "--assets-dir", metavar="DIR",
+        help="town batches only: pre-check that the required private town archives exist under DIR "
+             "(accepted roots: mod root, romfs/, nativeNX/, arc/, rtown/, the rtown/<mod_id>/ folder or the single "
+             "town folder; presence only, no files are created). Overrides top-level assets_dir. Missing files fail "
+             "before any mod is written.",
+    )
     return parser
 
 
@@ -533,6 +548,24 @@ def _preset_entry(mod_id: str, row: dict[str, Any], index: int) -> Declaration:
     )
 
 
+def _town_entry(mod_id: str, row: dict[str, Any], index: int) -> Declaration:
+    """Build one custom ``towns`` declaration from a batch entry.
+
+    GU's ``towns`` manifest has exactly ``key``/``name``/``carrier`` and
+    optional ``npc``; the batch entry adds only ``type``.  There is no native
+    integer ID or content key: the local ``key`` is host-qualified as
+    ``<mod_id>/<key>`` and the builder keeps a local ``<mod>:town/<n>`` label
+    for inventory/report only.
+    """
+    row = row.copy()
+    if "id" in row:
+        raise ContentError(
+            "town entries have no native integer id field: GU assigns a per-session slot from the mod id and local "
+            "key; use key for the local GU key"
+        )
+    return content.town_declaration(mod_id, row, index=index, allow_type=True)
+
+
 def _entry(mod_id: str, raw: Any, style_index: int = 1, new_index: int = 1) -> Declaration:
     if not isinstance(raw, dict):
         raise ContentError("expected an object")
@@ -544,6 +577,8 @@ def _entry(mod_id: str, raw: Any, style_index: int = 1, new_index: int = 1) -> D
         return _amulet_entry(mod_id, row, new_index)
     if kind in content.PRESET_TYPES:
         return _preset_entry(mod_id, row, new_index)
+    if kind == content.TOWN_TYPE:
+        return _town_entry(mod_id, row, new_index)
     if kind not in content.CONTENT_TYPES:
         raise ContentError("type must be one of: " + ", ".join(content.BUILDER_TYPES))
     if kind == content.STYLE_TYPE:
@@ -574,7 +609,10 @@ def read_spec(path: Path) -> tuple[dict[str, str], list[Declaration]]:
     slots: dict[tuple[str, int, int | None], int] = {}
     armor: dict[int, int] = {}
     styles = 0
-    new_counts = {kind: 0 for kind in content.METADATA_TYPES + content.NATIVE_BUNDLE_TYPES}
+    new_counts = {
+        kind: 0 for kind in content.METADATA_TYPES + content.NATIVE_BUNDLE_TYPES + content.TOWN_TYPES
+    }
+    town_keys: dict[str, int] = {}
     for i, raw in enumerate(rows):
         try:
             raw_type = raw.get("type") if isinstance(raw, dict) else None
@@ -592,6 +630,13 @@ def read_spec(path: Path) -> tuple[dict[str, str], list[Declaration]]:
                     raise ContentError(f"duplicate {entry.ctype} ID {entry.native_id} with entries[{slots[slot]}]")
             if key in keys:
                 raise ContentError(f"duplicate content_key {entry.key!r} with entries[{keys[key]}]")
+            if entry.ctype == content.TOWN_TYPE and entry.town is not None:
+                first_town = town_keys.setdefault(entry.town.key, i)
+                if first_town != i:
+                    raise ContentError(
+                        f"duplicate town key {entry.town.key!r} "
+                        f"(full key {spec['mod_id']}/{entry.town.key}) with entries[{first_town}]"
+                    )
             if entry.ctype == "armor":
                 first = armor.setdefault(entry.native_id, i)
                 if first != i and entries[first].armor_series != entry.armor_series:
@@ -644,8 +689,28 @@ def read_spec(path: Path) -> tuple[dict[str, str], list[Declaration]]:
     return spec, entries
 
 
-def _build(repo: RelinkRepo, spec: Path, root: Path) -> dict[str, Any]:
+def _build(
+    repo: RelinkRepo,
+    spec: Path,
+    root: Path,
+    assets_dir: str | None = None,
+) -> dict[str, Any]:
     metadata, entries = read_spec(spec)
+    spec_assets_dir = metadata.pop("assets_dir", None)
+    if assets_dir is None:
+        assets_dir = spec_assets_dir
+    towns = [entry.town for entry in entries if entry.ctype == content.TOWN_TYPE and entry.town is not None]
+    assets_report: dict[str, Any] | None = None
+    if towns:
+        # Validate the merged towns batch (duplicate keys and the host 1 MiB
+        # per-batch limit) before staging anything.
+        content.town_batch_json(towns, mod_id=metadata["mod_id"])
+        if assets_dir is not None:
+            assets_report = content.check_town_assets(assets_dir, metadata["mod_id"], towns)
+        else:
+            assets_report = content.town_assets_unchecked(metadata["mod_id"], towns)
+    elif assets_dir is not None:
+        raise ContentError("assets_dir/--assets-dir is only valid when entries include at least one town")
     out = root / metadata["mod_id"]
     if os.path.lexists(out):
         raise ContentError(f"destination already exists: {out}")
@@ -664,7 +729,7 @@ def _build(repo: RelinkRepo, spec: Path, root: Path) -> dict[str, Any]:
             if os.path.lexists(out):
                 raise ContentError(f"destination already exists: {out}")
             staged.rename(out)
-    return {
+    report: dict[str, Any] = {
         "ok": check.returncode == 0,
         "mod_id": metadata["mod_id"],
         "output": str(out) if check.returncode == 0 else None,
@@ -680,11 +745,24 @@ def _build(repo: RelinkRepo, spec: Path, root: Path) -> dict[str, Any]:
                     if (e.ctype == content.STYLE_TYPE and e.style is not None and e.style.custom)
                     else {}
                 ),
+                **(
+                    {
+                        "town_key": e.town.key,
+                        "full_key": f"{metadata['mod_id']}/{e.town.key}",
+                        "carrier": e.town.carrier,
+                        "npc": e.town.npc,
+                    }
+                    if (e.ctype == content.TOWN_TYPE and e.town is not None)
+                    else {}
+                ),
             }
             for e in entries
         ],
         "check": {"returncode": check.returncode, "stdout": check_stdout, "stderr": check_stderr},
     }
+    if assets_report is not None:
+        report["assets"] = assets_report
+    return report
 
 
 def _rewrite_staging_paths(text: str | None, staging_root: str, root: Path) -> str | None:
@@ -719,7 +797,7 @@ def run(args: argparse.Namespace, relink: Callable[[argparse.Namespace], RelinkR
             root = Path(args.out).expanduser().absolute()
         except RuntimeError as exc:
             raise ContentError(str(exc)) from exc
-        report = _build(relink(args), spec, root)
+        report = _build(relink(args), spec, root, assets_dir=getattr(args, "assets_dir", None))
     except (ContentError, RelinkError, OSError, ValueError, RecursionError) as exc:
         if args.json:
             print(json.dumps({"ok": False, "error": str(exc)}))
@@ -734,6 +812,18 @@ def run(args: argparse.Namespace, relink: Callable[[argparse.Namespace], RelinkR
         sys.stderr.write(check["stderr"])
         if report["ok"]:
             print(f"created {report['output']} ({len(report['entries'])} registrations)")
+            assets = report.get("assets")
+            if assets:
+                if assets["checked"]:
+                    count = sum(len(row["files"]) for row in assets["towns"])
+                    print(
+                        f"assets ok: {count} required town archive(s) found under {assets['dir']} "
+                        f"({assets['layout']} layout)"
+                    )
+                else:
+                    print("warning: private town archives were not checked; required paths (inside the mod folder):")
+                    for row in assets["required"]:
+                        print(f"  {row['full_key']}: " + ", ".join(row["files"]))
         else:
             print("rmtool: rmod_check failed, no mod written", file=sys.stderr)
     return int(check["returncode"])
