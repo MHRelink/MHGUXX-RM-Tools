@@ -18,6 +18,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <sstream>
 #include <mutex>
@@ -396,6 +397,32 @@ struct AppState {
     std::string release_ci_output;
     std::string release_ci_log;
     std::string release_ci_error;
+    // Release archive (`rmtool release MOD --archive [--archive-name FILE]
+    // [--out DIR] [--force]`) and read-only bundle verification (`rmtool
+    // release --verify-archive FILE`).  Editable options (`release_archive`,
+    // archive name/out/force, verify path) persist across mod/workspace
+    // switches like the distribution options above; transient results are
+    // cleared by reset_release() on a mod switch, reload, save or workspace
+    // rescan.  The auto review on tab entry stays `--report-only`; archive
+    // outputs are only written by an explicit archive action click (or the
+    // documented `--release-archive-demo` startup flag).
+    bool release_archive = false;
+    std::string release_archive_name;
+    std::string release_archive_out;
+    bool release_archive_force = false;
+    bool release_archive_ran = false;
+    bool release_archive_ok = false;
+    std::string release_archive_error;
+    int release_archive_exit_code = -1;
+    std::string release_archive_log;
+    std::string release_verify_path;
+    bool release_verify_ran = false;
+    bool release_verify_ok = false;
+    json release_verify_result;
+    std::string release_verify_error;
+    std::string release_verify_log;
+    int release_verify_exit_code = -1;
+    bool release_verify_open = false;  // one-shot: auto-open section after a run/startup flag
     std::map<std::string, json> explain_topic_cache;
     std::string diag_mod;
     std::string relink_exe;
@@ -546,6 +573,7 @@ enum class DialogTarget {
     ReleaseSignKey,
     ReleaseIndexSig,
     ReleaseSigOut,
+    VerifyArchive,
 };
 SDL_Window* g_window = nullptr;
 
@@ -583,6 +611,7 @@ void apply_selection(AppState& state, DialogTarget target, const std::string& ch
     else if (target == DialogTarget::ReleaseSignKey) state.release_index_sign_key = chosen;
     else if (target == DialogTarget::ReleaseIndexSig) state.release_install_sig = chosen;
     else if (target == DialogTarget::ReleaseSigOut) state.release_index_sig_out = chosen;
+    else if (target == DialogTarget::VerifyArchive) state.release_verify_path = chosen;
     state.status = "path selected";
 }
 
@@ -2035,6 +2064,23 @@ void reset_release(AppState& state) {
     state.release_install_target.clear();
     state.release_install_output.clear();
     state.release_install_log.clear();
+    // Release archive / verify results are tied to the previous mod/workspace
+    // session: drop them on a mod switch, reload, save or workspace rescan so a
+    // stale bundle or "verify OK" card can never survive the switch.  Options
+    // (archive checkbox/name/out/force, verify path) stay so typed input is
+    // not lost; the verify section's forced-open flag is transient and resets.
+    state.release_archive_ran = false;
+    state.release_archive_ok = false;
+    state.release_archive_error.clear();
+    state.release_archive_exit_code = -1;
+    state.release_archive_log.clear();
+    state.release_verify_ran = false;
+    state.release_verify_ok = false;
+    state.release_verify_result = json();
+    state.release_verify_error.clear();
+    state.release_verify_log.clear();
+    state.release_verify_exit_code = -1;
+    state.release_verify_open = false;
 }
 
 json fetch_explain_topic(AppState& state, const std::string& id) {
@@ -2289,6 +2335,205 @@ void run_all_diagnostics(AppState& state) {
     append_log(state, "[diagnostics] refreshed for " + fs::u8path(state.mods[state.selected]).filename().u8string());
 }
 
+// --------------------------------------------------------------------------- release archive / verify helpers
+//
+// Pure command-composition and JSON-parsing helpers for the Release tab's
+// archive option (`rmtool release MOD --archive [--archive-name FILE]
+// [--out DIR] [--force] --json`) and the read-only bundle verification
+// (`rmtool release --verify-archive FILE --json`).  No ImGui/SDL state is
+// touched here so `--self-test` can assert the contract directly.
+
+struct BundleSummary {
+    bool valid = false;
+    std::string path;
+    std::string name;
+    std::string format;
+    std::string sha256;
+    long long size = -1;
+    std::vector<std::string> entries;
+    std::string manifest;
+    std::string manifest_sha256;
+};
+
+struct VerifyArchiveSummary {
+    bool valid = false;  // payload is a usable verify-archive report (has bundle + errors[])
+    bool ok = false;     // valid + report ok=true + exit code 0
+    int exit_code = -1;
+    BundleSummary bundle;
+    bool has_mod = false;
+    std::string mod_id;
+    std::string mod_version;
+    bool has_archive = false;
+    std::string archive_file;
+    std::string archive_sha256;
+    long long archive_size = -1;
+    bool archive_signed = false;
+    bool archive_verified = false;
+    bool has_index = false;
+    int index_count = 0;
+    bool index_signed = false;
+    std::vector<std::string> errors;
+    std::vector<std::string> warnings;
+};
+
+std::string join_strings(const std::vector<std::string>& items, const std::string& sep) {
+    std::string out;
+    for (const std::string& item : items) {
+        if (!out.empty()) out += sep;
+        out += item;
+    }
+    return out;
+}
+
+// Reject option combinations the CLI treats as fatal before spawning anything.
+// The Release tab never requests report-only + archive together (the auto
+// review is report-only; the archive action is pack mode) and only shows the
+// archive-name field while the archive option is checked, so these guards
+// mirror the CLI contract (`--archive requires pack mode: it cannot be
+// combined with --report-only`, `--archive-name requires --archive`) and let
+// self-test/UI surface the same reason instead of a raw argparse error.
+std::string release_archive_options_error(bool report_only, bool archive, const std::string& archive_name) {
+    const std::string name = trim_copy(archive_name);
+    if (report_only && archive) return "--archive requires pack mode: it cannot be combined with --report-only";
+    if (!archive && !name.empty()) return "--archive-name requires --archive";
+    return {};
+}
+
+// Compose the `rmtool release` argv (the bridge prepends --relink/--ports).
+// `report_only` is the existing read-only review (`release MOD --report-only
+// --json`); `archive` switches to pack mode and adds `--archive` plus the
+// optional `--archive-name`, `--out` and `--force` only when set.  `--json`
+// always stays last so logs/self-test assertions match the CLI contract.
+std::vector<std::string> build_release_args(const std::string& mod, bool report_only, bool archive, const std::string& archive_name,
+                                            const std::string& out_dir, bool force) {
+    std::vector<std::string> args = {"release", mod};
+    if (report_only) args.push_back("--report-only");
+    if (archive) args.push_back("--archive");
+    const std::string clean_name = trim_copy(archive_name);
+    if (archive && !clean_name.empty()) {
+        args.push_back("--archive-name");
+        args.push_back(clean_name);
+    }
+    const std::string clean_out = trim_copy(out_dir);
+    if (!clean_out.empty()) {
+        args.push_back("--out");
+        args.push_back(clean_out);
+    }
+    if (force) args.push_back("--force");
+    args.push_back("--json");
+    return args;
+}
+
+// Compose `rmtool release --verify-archive FILE --json`.  No MOD_DIR is passed
+// (verification must also work for another mod's bundle while a mod is
+// selected) and no --relink is required; the bridge only prepends --relink
+// when one is configured, and the CLI ignores it in verify-archive mode.
+std::vector<std::string> build_verify_archive_args(const std::string& file) {
+    return {"release", "--verify-archive", trim_copy(file), "--json"};
+}
+
+// Parse the additive `bundle` record from a release (pack mode) or
+// verify-archive report.  Verify reports may carry `manifest_sha256: null`, so
+// missing/empty fields are tolerated; `valid` requires the fields the UI
+// displays (path, sha256, size, at least one entry).
+BundleSummary parse_bundle_summary(const json& report) {
+    BundleSummary out;
+    const json& bundle = json_field(report, "bundle");
+    if (!bundle.is_object()) return out;
+    out.path = json_string(bundle, "path");
+    out.name = json_string(bundle, "name");
+    out.format = json_string(bundle, "format");
+    out.sha256 = json_string(bundle, "sha256");
+    if (bundle.contains("size") && bundle["size"].is_number_integer()) out.size = bundle["size"].get<long long>();
+    const json& entries = json_field(bundle, "entries");
+    if (entries.is_array()) {
+        for (const auto& item : entries) {
+            if (item.is_string()) out.entries.push_back(item.get<std::string>());
+        }
+    }
+    out.manifest = json_string(bundle, "manifest");
+    out.manifest_sha256 = json_string(bundle, "manifest_sha256");
+    out.valid = !out.path.empty() && !out.sha256.empty() && out.size >= 0 && !out.entries.empty();
+    return out;
+}
+
+// Parse `rmtool release --verify-archive FILE --json` for the result card:
+// bundle/archive/mod/index summaries plus errors[]/warnings[].  `exit_code`
+// is the CLI exit code (0 valid, 1 verification failure with JSON, 2 fatal
+// with no JSON).  `valid` means the payload is a usable verify-archive report;
+// `ok` additionally requires ok=true, exit 0 and an empty errors list.
+VerifyArchiveSummary parse_verify_archive_report(const json& report, int exit_code) {
+    VerifyArchiveSummary out;
+    out.exit_code = exit_code;
+    if (!report.is_object() || json_string(report, "mode") != "verify-archive") return out;
+    out.bundle = parse_bundle_summary(report);
+    if (!out.bundle.valid) return out;
+    if (!report.contains("errors") || !report["errors"].is_array()) return out;
+    out.valid = true;
+    out.errors.clear();
+    for (const auto& item : report["errors"]) {
+        if (item.is_string()) out.errors.push_back(item.get<std::string>());
+    }
+    for (const auto& item : json_field(report, "warnings")) {
+        if (item.is_string()) out.warnings.push_back(item.get<std::string>());
+    }
+    out.ok = json_bool(report, "ok", false) && exit_code == 0 && out.errors.empty();
+    const json& mod = json_field(report, "mod");
+    if (mod.is_object()) {
+        out.has_mod = true;
+        out.mod_id = json_string(mod, "id");
+        out.mod_version = json_string(mod, "version");
+    }
+    const json& archive = json_field(report, "archive");
+    if (archive.is_object()) {
+        out.has_archive = true;
+        out.archive_file = json_string(archive, "file");
+        out.archive_sha256 = json_string(archive, "sha256");
+        if (archive.contains("size") && archive["size"].is_number_integer()) out.archive_size = archive["size"].get<long long>();
+        out.archive_signed = json_bool(archive, "signed", false);
+        out.archive_verified = json_bool(archive, "verified", false);
+    }
+    const json& index = json_field(report, "index");
+    if (index.is_object()) {
+        out.has_index = true;
+        out.index_count = index.contains("count") && index["count"].is_number_integer() ? index["count"].get<int>() : 0;
+        out.index_signed = json_bool(index, "signed", false);
+    }
+    return out;
+}
+
+// `[release] bundle: ...` log detail (path, sha256, size and entry names).
+std::string bundle_log_line(const BundleSummary& bundle) {
+    if (!bundle.valid) return {};
+    return "bundle: " + bundle.path + " (sha256 " + bundle.sha256 + ", " + std::to_string(bundle.size) + " bytes, entries=" +
+           std::to_string(bundle.entries.size()) + ": " + join_strings(bundle.entries, ", ") + ")";
+}
+
+// Inline/summary line for a successful `release --archive` action.
+std::string release_archive_ok_log_line(const BundleSummary& bundle) {
+    if (!bundle.valid) return "release archive OK";
+    return "release archive OK: " + bundle.path + " (" + std::to_string(bundle.size) + " bytes, " + std::to_string(bundle.entries.size()) +
+           " entries, sha256 " + bundle.sha256 + ")";
+}
+
+// Inline/summary line for the verify-archive action.  `path` is the verified
+// bundle path (or the user input for fatal errors), `summary` is the parsed
+// report (invalid when the CLI exited 2 / produced no JSON) and `error` is the
+// fatal/launch message.
+std::string verify_archive_log_line(const std::string& path, const VerifyArchiveSummary& summary, const std::string& error) {
+    const std::string shown_path = summary.valid && !summary.bundle.path.empty() ? summary.bundle.path : path;
+    if (summary.valid) {
+        if (summary.ok) {
+            return "verify-archive OK: " + shown_path + " (" + std::to_string(summary.bundle.size) + " bytes, " +
+                   std::to_string(summary.bundle.entries.size()) + " entries, sha256 " + summary.bundle.sha256 + ")";
+        }
+        return "verify-archive FAILED (" + std::to_string(summary.errors.size()) + " error(s), rc=" + std::to_string(summary.exit_code) + "): " +
+               shown_path;
+    }
+    const std::string reason = error.empty() ? "no JSON report" : error;
+    return "verify-archive failed (rc=" + std::to_string(summary.exit_code) + "): " + reason;
+}
+
 // `rmtool release MOD --report-only --json`: exit 0 when ready, exit 1 when
 // validation fails; both still emit valid JSON.  Exit 2 / stderr only means the
 // command is unavailable or fatal.  rmwb::run_rmtool_json() returns true
@@ -2298,7 +2543,8 @@ bool fetch_release_report(AppState& state, const std::string& mod, json& result,
     result = json();
     error.clear();
     exit_code = 0;
-    if (!rmwb::run_rmtool_json(state.bridge, {"release", mod, "--report-only", "--json"}, result, exit_code, error)) {
+    const std::vector<std::string> args = build_release_args(mod, true, false, {}, {}, false);
+    if (!rmwb::run_rmtool_json(state.bridge, args, result, exit_code, error)) {
         result = json();
         return false;
     }
@@ -2311,6 +2557,15 @@ bool run_release_review(AppState& state) {
     state.release_error.clear();
     state.release_available = true;
     state.release_exit_code = -1;
+    // Switching back to the read-only review replaces the pack-mode report in
+    // `release_result`, so drop the previous archive action's inline state
+    // (the files on disk are untouched; re-run the archive action to refresh
+    // the bundle info).
+    state.release_archive_ran = false;
+    state.release_archive_ok = false;
+    state.release_archive_error.clear();
+    state.release_archive_exit_code = -1;
+    state.release_archive_log.clear();
     if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) {
         state.release_error = "no mod selected";
         state.release_available = false;
@@ -2528,6 +2783,135 @@ std::string cli_json_error(const json& payload, const std::string& output, const
     }
     const std::string summary = cli_error_summary(output);
     return summary.empty() ? fallback : summary;
+}
+
+// Explicit Release-tab archive action: `rmtool release MOD --archive
+// [--archive-name FILE] [--out DIR] [--force] --json`.  Writes the .rmod,
+// release.json, RELEASE.md and the deterministic release bundle under --out
+// (CLI default: dist relative to the Workbench working directory).  The
+// pack-mode report is stored in `release_result` so the existing review
+// summary/checks render it, and the additive `bundle` record is parsed for the
+// summary/log.  A fatal error (exit 2 / no JSON) keeps the previous review
+// report and surfaces the CLI's `rmtool: error: ...` line in the archive row.
+bool run_release_archive(AppState& state) {
+    state.release_archive_ran = true;
+    state.release_archive_ok = false;
+    state.release_archive_error.clear();
+    state.release_archive_exit_code = -1;
+    state.release_archive_log.clear();
+    if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) {
+        state.release_archive_error = "no mod selected";
+        state.release_archive_log = "release archive failed: no mod selected";
+        state.status = "release archive failed";
+        append_log(state, "[release] " + state.release_archive_log);
+        return false;
+    }
+    const std::string mod = state.mods[state.selected];
+    const std::string mod_label = fs::u8path(mod).filename().u8string();
+    const std::string name = trim_copy(state.release_archive_name);
+    const std::string out = trim_copy(state.release_archive_out);
+    const std::string option_error = release_archive_options_error(false, true, name);
+    if (!option_error.empty()) {
+        state.release_archive_error = option_error;
+        state.release_archive_log = "release archive failed: " + option_error;
+        state.status = "release archive failed";
+        append_log(state, "[release] " + state.release_archive_log);
+        return false;
+    }
+    const std::vector<std::string> args = build_release_args(mod, false, true, name, out, state.release_archive_force);
+    json result;
+    int code = 0;
+    std::string error;
+    if (!rmwb::run_rmtool_json(state.bridge, args, result, code, error)) {
+        state.release_archive_error = cli_error_summary(error);
+        state.release_archive_exit_code = code;
+        state.release_archive_log = "release archive failed (rc=" + std::to_string(code) + "): " + state.release_archive_error;
+        state.status = "release archive failed";
+        append_log(state, "[release] " + mod_label + ": NOT READY (pack+archive, rc=" + std::to_string(code) + ")\n[release] " +
+                               state.release_archive_error + "\n[release] command: " + format_command_line(args));
+        return false;
+    }
+    state.release_archive_exit_code = code;
+    state.release_result = result;
+    state.release_exit_code = code;
+    state.release_mod = mod;
+    state.release_ran = true;
+    state.release_available = true;
+    state.release_error.clear();
+    const BundleSummary bundle = parse_bundle_summary(result);
+    const bool ok = json_bool(result, "ok", false) && code == 0 && bundle.valid;
+    state.release_archive_ok = ok;
+    if (ok) {
+        state.release_archive_log = release_archive_ok_log_line(bundle);
+    } else {
+        state.release_archive_log =
+            "release archive failed (rc=" + std::to_string(code) + "): " + cli_json_error(result, "", "release did not succeed");
+    }
+    state.status = ok ? "release archive OK" : "release archive failed";
+    std::string log = "[release] " + mod_label + (ok ? ": READY" : ": NOT READY") + " (pack+archive, rc=" + std::to_string(code) + ")";
+    if (bundle.valid) log += "\n[release] " + bundle_log_line(bundle);
+    if (!ok) {
+        for (const auto& item : json_field(result, "errors")) {
+            if (item.is_string()) log += "\n[release] error: " + item.get<std::string>();
+        }
+    }
+    append_log(state, log + "\n[release] command: " + format_command_line(args));
+    return ok;
+}
+
+// Read-only `rmtool release --verify-archive FILE --json` action.  Needs no
+// Relink checkout and no mod selection (no MOD_DIR is passed); the CLI writes
+// nothing.  Exit 0 -> OK; exit 1 -> verification failure with JSON (errors are
+// parsed for the card, and the bundle summary is still shown); exit 2 / no JSON
+// -> fatal error line only (e.g. archive not found).
+bool run_release_verify(AppState& state) {
+    state.release_verify_ran = true;
+    state.release_verify_ok = false;
+    state.release_verify_result = json();
+    state.release_verify_error.clear();
+    state.release_verify_log.clear();
+    state.release_verify_exit_code = -1;
+    state.release_verify_open = true;
+    const std::string path_raw = trim_copy(state.release_verify_path);
+    if (path_raw.empty()) {
+        state.release_verify_error = "archive path required";
+        state.release_verify_log = "verify-archive failed: archive path required";
+        state.status = "verify-archive failed";
+        append_log(state, "[verify-archive] " + state.release_verify_log);
+        return false;
+    }
+    // Resolve relative to the Workbench working directory (same as the CLI) so
+    // the log/card show the concrete file being verified.
+    const std::string path = abs_from_cwd(path_raw).u8string();
+    const std::vector<std::string> args = build_verify_archive_args(path);
+    json result;
+    int code = 0;
+    std::string error;
+    if (!rmwb::run_rmtool_json(state.bridge, args, result, code, error)) {
+        state.release_verify_exit_code = code;
+        state.release_verify_error = cli_error_summary(error);
+        VerifyArchiveSummary fatal;
+        fatal.exit_code = code;
+        state.release_verify_log = verify_archive_log_line(path, fatal, state.release_verify_error);
+        state.status = "verify-archive failed";
+        append_log(state, "[verify-archive] " + state.release_verify_log + "\n[verify-archive] command: " + format_command_line(args));
+        return false;
+    }
+    state.release_verify_exit_code = code;
+    state.release_verify_result = result;
+    const VerifyArchiveSummary summary = parse_verify_archive_report(result, code);
+    state.release_verify_ok = summary.valid && summary.ok;
+    if (summary.valid && !summary.ok && !summary.errors.empty()) {
+        state.release_verify_error = summary.errors.front();
+    } else if (!summary.valid) {
+        state.release_verify_error = "invalid verify-archive report (missing mode=verify-archive/bundle/errors)";
+    }
+    state.release_verify_log = verify_archive_log_line(path, summary, state.release_verify_error);
+    state.status = state.release_verify_ok ? "verify-archive OK" : "verify-archive failed";
+    std::string log = "[verify-archive] " + state.release_verify_log;
+    for (const std::string& item : summary.errors) log += "\n[verify-archive] error: " + item;
+    append_log(state, log + "\n[verify-archive] command: " + format_command_line(args));
+    return state.release_verify_ok;
 }
 
 // Default detached Ed25519 index signature path for an index file: <index>.sig
@@ -5296,6 +5680,416 @@ bool self_test_find_state(AppState& state, const fs::path& selftest_dir) {
 
 #undef SELF_TEST_CHECK
 
+// --------------------------------------------------------------------------- release archive / verify self-test helpers
+//
+// Pure command/JSON assertions first, then a live flow through the real
+// `rmtool release --archive` / `--verify-archive` CLI under
+// .work/workbench-selftest (nothing written outside it; the archive run uses an
+// explicit --out there).  Verifies: default + custom archive name, --force and
+// existing-output fatal handling, report-only+archive / orphan archive-name
+// CLI fatals with no writes, bundle summary/copy-text/log details, verify OK
+// (also without Relink/mod selection), tampered bundle failure (rc=1 with
+// errors), missing-file fatal (rc=2, no JSON), and workspace rescan clearing
+// transient results while keeping option fields.
+bool self_test_release_archive_pure() {
+#define RA_PURE(cond, msg)                                                                 \
+    do {                                                                                   \
+        if (!(cond)) {                                                                     \
+            std::fprintf(stderr, "self-test: archive: %s\n", msg);                         \
+            return false;                                                                  \
+        }                                                                                  \
+    } while (0)
+    using Args = std::vector<std::string>;
+    // Option-combination guards mirror the CLI fatal contract.
+    RA_PURE(release_archive_options_error(false, true, "").empty(), "archive with default name must be allowed");
+    RA_PURE(release_archive_options_error(false, true, "demo.zip").empty(), "archive with custom name must be allowed");
+    RA_PURE(release_archive_options_error(true, false, "").empty(), "report-only review must be allowed");
+    RA_PURE(release_archive_options_error(false, false, "  ").empty(), "blank archive name without archive must be ignored");
+    {
+        const std::string err = release_archive_options_error(true, true, "");
+        RA_PURE(err.find("--archive requires pack mode") != std::string::npos && err.find("--report-only") != std::string::npos,
+                "report-only + archive must be rejected like the CLI");
+        const std::string err2 = release_archive_options_error(false, false, "demo.zip");
+        RA_PURE(err2.find("--archive-name requires --archive") != std::string::npos, "archive-name without archive must be rejected");
+    }
+    // Command composition: existing report-only argv is byte-for-byte unchanged.
+    RA_PURE(build_release_args("hello-f1", true, false, {}, {}, false) == Args({"release", "hello-f1", "--report-only", "--json"}),
+            "report-only argv changed");
+    RA_PURE(build_release_args("hello-f1", false, true, {}, {}, false) == Args({"release", "hello-f1", "--archive", "--json"}),
+            "aggregate archive argv mismatch");
+    RA_PURE(build_release_args("hello-f1", false, true, " demo.zip ", "dist", true) ==
+                Args({"release", "hello-f1", "--archive", "--archive-name", "demo.zip", "--out", "dist", "--force", "--json"}),
+            "custom archive argv mismatch");
+    RA_PURE(build_release_args("hello-f1", false, true, "demo.zip", "  ", false) ==
+                Args({"release", "hello-f1", "--archive", "--archive-name", "demo.zip", "--json"}),
+            "empty --out must be omitted");
+    RA_PURE(build_release_args("hello-f1", false, true, "", "/out", false) == Args({"release", "hello-f1", "--archive", "--out", "/out", "--json"}),
+            "archive with --out only mismatch");
+    {
+        const Args archive_args = build_release_args("hello-f1", false, true, "", "", false);
+        RA_PURE(std::find(archive_args.begin(), archive_args.end(), "--archive") != archive_args.end() &&
+                    std::find(archive_args.begin(), archive_args.end(), "--report-only") == archive_args.end(),
+                "archive argv must contain --archive and never --report-only");
+    }
+    // Verify argv: no MOD_DIR, no --relink/--archive flags, --json last.
+    RA_PURE(build_verify_archive_args(" /bundle/demo.zip ") == Args({"release", "--verify-archive", "/bundle/demo.zip", "--json"}),
+            "verify-archive argv mismatch");
+    // Bundle record parsing (pack-mode release report).
+    const json pack_report = json::parse(R"JSON({
+      "ok": true, "mode": "pack",
+      "archive": {"path": "/out/demo-1.0.0.rmod", "sha256": "rmodsha", "size": 100, "signed": false, "verified": false},
+      "bundle": {"path": "/out/demo-release.zip", "name": "demo-release.zip", "format": "zip", "sha256": "zipsha", "size": 1234,
+                 "entries": ["RELEASE.md", "SHA256SUMS", "demo-1.0.0.rmod", "release.json"],
+                 "manifest": "SHA256SUMS", "manifest_sha256": "mansha"}
+    })JSON");
+    {
+        const BundleSummary bundle = parse_bundle_summary(pack_report);
+        RA_PURE(bundle.valid && bundle.path == "/out/demo-release.zip" && bundle.name == "demo-release.zip" && bundle.format == "zip" &&
+                    bundle.sha256 == "zipsha" && bundle.size == 1234 && bundle.entries.size() == 4 && bundle.entries.front() == "RELEASE.md" &&
+                    bundle.entries.back() == "release.json" && bundle.manifest == "SHA256SUMS" && bundle.manifest_sha256 == "mansha",
+                "bundle summary parse mismatch");
+        const std::string line = bundle_log_line(bundle);
+        RA_PURE(line.find("bundle: /out/demo-release.zip") != std::string::npos && line.find("sha256 zipsha") != std::string::npos &&
+                    line.find("1234 bytes") != std::string::npos && line.find("entries=4") != std::string::npos &&
+                    line.find("SHA256SUMS") != std::string::npos,
+                "bundle log line mismatch");
+        const std::string ok_line = release_archive_ok_log_line(bundle);
+        RA_PURE(ok_line.find("release archive OK: /out/demo-release.zip") != std::string::npos && ok_line.find("1234 bytes") != std::string::npos &&
+                    ok_line.find("4 entries") != std::string::npos && ok_line.find("sha256 zipsha") != std::string::npos,
+                "archive OK log line mismatch");
+    }
+    RA_PURE(!parse_bundle_summary(json::parse(R"({"mode":"report"})")).valid, "report without bundle must not be valid");
+    RA_PURE(!parse_bundle_summary(json::parse(R"({"bundle":{"path":"x"}})")).valid, "incomplete bundle must not be valid");
+    RA_PURE(!parse_bundle_summary(json::parse(R"({"bundle":{"path":"x","sha256":"s","size":1,"entries":[]}})")).valid,
+            "empty bundle entries must not be valid");
+    // Verify report parsing: OK (exit 0), tampered (exit 1), fatal (no JSON/exit 2), malformed.
+    const json verify_ok = json::parse(R"JSON({
+      "ok": true, "mode": "verify-archive",
+      "bundle": {"path": "/out/demo-release.zip", "name": "demo-release.zip", "format": "zip", "sha256": "zipsha", "size": 1234,
+                 "entries": ["RELEASE.md", "SHA256SUMS", "demo-1.0.0.rmod", "release.json"],
+                 "manifest": "SHA256SUMS", "manifest_sha256": "mansha"},
+      "mod": {"id": "demo", "version": "1.0.0"},
+      "archive": {"file": "demo-1.0.0.rmod", "sha256": "rmodsha", "size": 100, "signed": false, "verified": false},
+      "index": null, "errors": [], "warnings": []
+    })JSON");
+    {
+        const VerifyArchiveSummary ok = parse_verify_archive_report(verify_ok, 0);
+        RA_PURE(ok.valid && ok.ok && ok.exit_code == 0 && ok.bundle.valid && ok.bundle.entries.size() == 4, "verify OK parse mismatch");
+        RA_PURE(ok.has_mod && ok.mod_id == "demo" && ok.mod_version == "1.0.0", "verify OK mod parse mismatch");
+        RA_PURE(ok.has_archive && ok.archive_file == "demo-1.0.0.rmod" && ok.archive_sha256 == "rmodsha" && ok.archive_size == 100 &&
+                    !ok.archive_signed && !ok.archive_verified,
+                "verify OK archive parse mismatch");
+        RA_PURE(!ok.has_index && ok.errors.empty() && ok.warnings.empty(), "verify OK index/errors/warnings mismatch");
+        const std::string line = verify_archive_log_line("/fallback.zip", ok, "");
+        RA_PURE(line.find("verify-archive OK: /out/demo-release.zip") != std::string::npos && line.find("1234 bytes") != std::string::npos &&
+                    line.find("4 entries") != std::string::npos && line.find("sha256 zipsha") != std::string::npos,
+                "verify OK log line mismatch");
+    }
+    const json verify_bad = json::parse(R"JSON({
+      "ok": false, "mode": "verify-archive",
+      "bundle": {"path": "/out/tampered.zip", "name": "tampered.zip", "format": "zip", "sha256": "badsha", "size": 1234,
+                 "entries": ["RELEASE.md", "SHA256SUMS", "demo-1.0.0.rmod", "release.json"],
+                 "manifest": "SHA256SUMS", "manifest_sha256": "mansha"},
+      "mod": {"id": "demo", "version": "1.0.0"},
+      "archive": {"file": "demo-1.0.0.rmod", "sha256": "rmodsha", "size": 100, "signed": true, "verified": true},
+      "index": {"file": "index.json", "count": 2, "signed": true, "signature": "index.json.sig"},
+      "errors": ["SHA256SUMS: sha256 mismatch for 'demo-1.0.0.rmod' (manifest rmodsha, actual bad)"],
+      "warnings": ["archive is signed (ed25519); --verify-archive checks the manifest only, not the signature"]
+    })JSON");
+    {
+        const VerifyArchiveSummary bad = parse_verify_archive_report(verify_bad, 1);
+        RA_PURE(bad.valid && !bad.ok && bad.exit_code == 1 && bad.errors.size() == 1 && bad.warnings.size() == 1 && bad.bundle.valid,
+                "verify failed parse mismatch");
+        RA_PURE(bad.errors.front().find("sha256 mismatch") != std::string::npos, "verify failed error text mismatch");
+        RA_PURE(bad.has_index && bad.index_count == 2 && bad.index_signed, "verify failed index parse mismatch");
+        RA_PURE(bad.archive_signed && bad.archive_verified, "verify failed archive flags mismatch");
+        const std::string line = verify_archive_log_line("/fallback.zip", bad, "");
+        RA_PURE(line.find("verify-archive FAILED (1 error(s), rc=1): /out/tampered.zip") != std::string::npos, "verify failed log line mismatch");
+        const VerifyArchiveSummary as_ok = parse_verify_archive_report(verify_bad, 0);
+        RA_PURE(!as_ok.ok, "verify report with errors must never be ok even at exit 0");
+    }
+    {
+        const VerifyArchiveSummary fatal = parse_verify_archive_report(json(), 2);
+        RA_PURE(!fatal.valid && !fatal.ok && fatal.exit_code == 2, "fatal (no JSON) verify parse mismatch");
+        const std::string line = verify_archive_log_line("/out/demo-release.zip", fatal, "archive not found: /out/demo-release.zip");
+        RA_PURE(line.find("verify-archive failed (rc=2): archive not found") != std::string::npos, "fatal verify log line mismatch");
+    }
+    RA_PURE(!parse_verify_archive_report(json::parse(R"({"ok":true,"mode":"pack","bundle":{},"errors":[]})"), 0).valid,
+            "non verify-archive mode must not parse as a verify report");
+    RA_PURE(!parse_verify_archive_report(json::parse(R"({"ok":true,"mode":"verify-archive"})"), 0).valid,
+            "verify report without bundle must not be valid");
+    RA_PURE(!parse_verify_archive_report(json::parse(R"({"ok":true,"mode":"verify-archive","bundle":{"path":"p","sha256":"s","size":1,"entries":["a"]}})"), 0).valid,
+            "verify report without errors[] must not be valid");
+#undef RA_PURE
+    return true;
+}
+
+bool self_test_release_archive(AppState& state, const fs::path& selftest_dir) {
+    if (!self_test_release_archive_pure()) return false;
+#define RA_CHECK(cond, msg)                                                            \
+    do {                                                                               \
+        if (!(cond)) {                                                                 \
+            std::fprintf(stderr, "self-test: archive: %s\n", msg);                     \
+            return false;                                                              \
+        }                                                                              \
+    } while (0)
+    std::error_code ec;
+    const fs::path out = selftest_dir / "release-archive-out";
+    const fs::path tampered = selftest_dir / "tampered-release.zip";
+    fs::remove_all(out, ec);
+    fs::remove(tampered, ec);
+    if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) {
+        std::fprintf(stderr, "self-test: archive: no mod selected\n");
+        return false;
+    }
+    const std::string saved_status = state.status;
+    const std::string saved_relink = state.bridge.relink;
+    const int saved_selected = state.selected;
+    const bool saved_archive_opt = state.release_archive;
+    const std::string saved_archive_name = state.release_archive_name;
+    const std::string saved_archive_out = state.release_archive_out;
+    const bool saved_archive_force = state.release_archive_force;
+    const std::string saved_verify_path = state.release_verify_path;
+    const std::string mod = state.mods[state.selected];
+
+    // Baseline: the report-only review stays read-only and carries no bundle.
+    run_release_review(state);
+    RA_CHECK(state.release_result.is_object() && json_string(state.release_result, "mode") == "report", "report-only review baseline failed");
+    RA_CHECK(release_summary(state).find("bundle:") == std::string::npos, "report-only summary must not contain bundle info");
+
+    // 1) `release --archive` with the default archive name into a fresh --out.
+    state.release_archive = true;
+    state.release_archive_name.clear();
+    state.release_archive_out = out.u8string();
+    state.release_archive_force = false;
+    state.release_verify_path.clear();
+    if (!run_release_archive(state)) {
+        std::fprintf(stderr, "self-test: archive: release --archive failed: %s\n", state.release_archive_log.c_str());
+        state.bridge.relink = saved_relink;
+        return false;
+    }
+    RA_CHECK(state.release_archive_ran && state.release_archive_ok && state.release_archive_exit_code == 0, "archive action not OK");
+    RA_CHECK(state.status == "release archive OK", "archive status mismatch");
+    RA_CHECK(state.release_result.is_object() && json_string(state.release_result, "mode") == "pack" && json_bool(state.release_result, "ok", false),
+             "pack-mode report not stored in release_result");
+    const BundleSummary first = parse_bundle_summary(state.release_result);
+    const json& first_archive = json_field(state.release_result, "archive");
+    const std::string mod_id = json_string(json_field(state.release_result, "mod"), "id");
+    const std::string mod_version = json_string(json_field(state.release_result, "mod"), "version");
+    RA_CHECK(!mod_id.empty() && !mod_version.empty(), "release report missing mod id/version");
+    const std::string expected_rmod = json_string(first_archive, "path").empty() ? std::string() : fs::u8path(json_string(first_archive, "path")).filename().u8string();
+    const std::string expected_zip = mod_id + "-" + mod_version + "-release.zip";
+    RA_CHECK(first.valid && first.name == expected_zip && first.format == "zip" && first.size > 0 && first.entries.size() == 4,
+             "default bundle summary mismatch");
+    RA_CHECK(fs::u8path(first.path).parent_path().lexically_normal() == out.lexically_normal(), "bundle path is not under --out");
+    RA_CHECK(fs::is_regular_file(fs::u8path(first.path), ec), "default bundle file missing");
+    RA_CHECK(!expected_rmod.empty() && expected_rmod.size() > 5 && expected_rmod.compare(expected_rmod.size() - 5, 5, ".rmod") == 0,
+             "archive (.rmod) record missing/invalid");
+    RA_CHECK(std::find(first.entries.begin(), first.entries.end(), "RELEASE.md") != first.entries.end() &&
+                 std::find(first.entries.begin(), first.entries.end(), "SHA256SUMS") != first.entries.end() &&
+                 std::find(first.entries.begin(), first.entries.end(), "release.json") != first.entries.end() &&
+                 std::find(first.entries.begin(), first.entries.end(), expected_rmod) != first.entries.end(),
+             "bundle entries do not match the produced artifacts");
+    RA_CHECK(first.manifest == "SHA256SUMS" && !first.manifest_sha256.empty(), "bundle manifest metadata mismatch");
+    const std::string first_archive_sha = json_string(first_archive, "sha256");
+    RA_CHECK(first_archive.is_object() && !first_archive_sha.empty(), "archive record sha256 missing");
+    RA_CHECK(state.release_archive_log.find(first.path) != std::string::npos && state.release_archive_log.find(first.sha256) != std::string::npos &&
+                 state.release_archive_log.find("4 entries") != std::string::npos,
+             "archive log line missing bundle path/sha256/entries");
+    RA_CHECK(state.log.find("[release] bundle: " + first.path) != std::string::npos, "log panel missing bundle path line");
+    {
+        const std::string summary = release_summary(state);
+        RA_CHECK(summary.find("bundle: " + expected_zip) != std::string::npos && summary.find("bundle path: " + first.path) != std::string::npos &&
+                     summary.find("bundle sha256: " + first.sha256) != std::string::npos && summary.find("bundle entries: ") != std::string::npos &&
+                     summary.find("manual checklist:") != std::string::npos && summary.find("ready: yes") != std::string::npos,
+                 "copy summary missing bundle info");
+    }
+
+    // 2) Custom --archive-name + --force overwrite of existing outputs.
+    state.release_archive_name = "selftest-custom.zip";
+    state.release_archive_force = true;
+    if (!run_release_archive(state)) {
+        std::fprintf(stderr, "self-test: archive: custom-name --force archive failed: %s\n", state.release_archive_log.c_str());
+        state.bridge.relink = saved_relink;
+        return false;
+    }
+    const BundleSummary custom = parse_bundle_summary(state.release_result);
+    RA_CHECK(custom.valid && custom.name == "selftest-custom.zip", "custom archive name mismatch");
+    RA_CHECK(fs::u8path(custom.path).lexically_normal() == (out / "selftest-custom.zip").lexically_normal(), "custom bundle path mismatch");
+    RA_CHECK(fs::is_regular_file(out / "selftest-custom.zip", ec), "custom bundle file missing");
+    RA_CHECK(custom.entries.size() == 4 && state.release_archive_ok && state.release_archive_log.find("selftest-custom.zip") != std::string::npos,
+             "custom bundle entries/log mismatch");
+
+    // 3) CLI-fatal archive combinations (mirroring the pure guards) write nothing.
+    auto out_files = [&]() {
+        std::vector<std::string> names;
+        for (const auto& entry : fs::directory_iterator(out, ec)) names.push_back(entry.path().filename().u8string());
+        std::sort(names.begin(), names.end());
+        return names;
+    };
+    {
+        const std::vector<std::string> before = out_files();
+        json bad;
+        int bad_code = 0;
+        std::string bad_error;
+        const bool parsed = rmwb::run_rmtool_json(state.bridge, build_release_args(mod, true, true, {}, {}, false), bad, bad_code, bad_error);
+        const std::string err = cli_error_summary(bad_error);
+        RA_CHECK(!parsed && bad_code == 2 && err.find("--archive requires pack mode") != std::string::npos &&
+                     err.find("--report-only") != std::string::npos,
+                 "CLI --report-only --archive fatal mismatch");
+        json bad2;
+        int bad2_code = 0;
+        std::string bad2_error;
+        const bool parsed2 = rmwb::run_rmtool_json(state.bridge, {"release", mod, "--archive-name", "orphan.zip", "--json"}, bad2, bad2_code, bad2_error);
+        RA_CHECK(!parsed2 && bad2_code == 2 && cli_error_summary(bad2_error).find("--archive-name requires --archive") != std::string::npos,
+                 "CLI --archive-name without --archive fatal mismatch");
+        RA_CHECK(out_files() == before, "--report-only/--archive or orphan --archive-name wrote files");
+    }
+
+    // 4) Existing outputs without --force: fatal exit 2, previous pack report kept.
+    state.release_archive_name.clear();
+    state.release_archive_force = false;
+    RA_CHECK(!run_release_archive(state), "archive without --force should fail on existing outputs");
+    RA_CHECK(state.release_archive_ran && !state.release_archive_ok && state.release_archive_exit_code == 2 &&
+                 state.status == "release archive failed" && state.release_archive_error.find("output already exists") != std::string::npos &&
+                 state.release_archive_error.find("--force") != std::string::npos &&
+                 state.release_archive_log.find("release archive failed (rc=2)") != std::string::npos,
+             "archive existing-output fatal state mismatch");
+    RA_CHECK(state.release_result.is_object() && json_string(state.release_result, "mode") == "pack" && state.release_result.value("ok", false),
+             "archive fatal error must keep the previous pack report");
+
+    // 5) Read-only verify OK on the custom bundle.
+    state.release_verify_path = custom.path;
+    if (!run_release_verify(state)) {
+        std::fprintf(stderr, "self-test: archive: verify OK failed: %s\n", state.release_verify_log.c_str());
+        state.bridge.relink = saved_relink;
+        return false;
+    }
+    RA_CHECK(state.release_verify_ran && state.release_verify_ok && state.release_verify_exit_code == 0 && state.status == "verify-archive OK" &&
+                 state.release_verify_open,
+             "verify OK state mismatch");
+    RA_CHECK(state.release_verify_result.is_object() && json_string(state.release_verify_result, "mode") == "verify-archive",
+             "verify report not stored");
+    {
+        const VerifyArchiveSummary vs = parse_verify_archive_report(state.release_verify_result, state.release_verify_exit_code);
+        RA_CHECK(vs.valid && vs.ok && vs.bundle.name == "selftest-custom.zip" && vs.bundle.sha256 == custom.sha256 && vs.bundle.size == custom.size &&
+                     vs.bundle.entries == custom.entries,
+                 "verify report bundle mismatch");
+        RA_CHECK(vs.has_mod && vs.mod_id == mod_id && vs.mod_version == mod_version, "verify report mod mismatch");
+        RA_CHECK(vs.has_archive && vs.archive_file == expected_rmod && vs.archive_sha256 == first_archive_sha,
+                 "verify report archive mismatch");
+        RA_CHECK(!vs.has_index && vs.errors.empty() && vs.warnings.empty(), "verify OK report index/errors/warnings mismatch");
+        RA_CHECK(state.release_verify_log.find("verify-archive OK:") == 0 && state.release_verify_log.find(custom.path) != std::string::npos,
+                 "verify OK log line mismatch");
+        RA_CHECK(state.log.find("[verify-archive] verify-archive OK:") != std::string::npos, "verify OK log panel mismatch");
+    }
+
+    // 6) Verify works without a Relink checkout and without a selected mod: no
+    // MOD_DIR is passed, the bridge omits --relink, and nothing is written.
+    {
+        const std::vector<std::string> before = out_files();
+        state.release_verify_open = false;
+        state.bridge.relink.clear();
+        state.selected = -1;
+        RA_CHECK(run_release_verify(state), "verify without Relink/mod selection failed");
+        const VerifyArchiveSummary vs = parse_verify_archive_report(state.release_verify_result, state.release_verify_exit_code);
+        RA_CHECK(state.release_verify_ok && state.release_verify_exit_code == 0 && state.status == "verify-archive OK" && vs.valid && vs.ok,
+                 "verify without Relink/mod state mismatch");
+        RA_CHECK(out_files() == before, "verify wrote files into the bundle directory");
+        state.bridge.relink = saved_relink;
+        state.selected = saved_selected;
+    }
+
+    // 7) Tampered bundle: flip one byte inside the stored .rmod payload; verify
+    // fails with exit 1, ok=false, SHA256SUMS mismatch errors and the bundle
+    // record still shown; nothing is written.
+    {
+        auto read_bytes = [](const fs::path& p) {
+            std::ifstream in(p, std::ios::binary);
+            return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        };
+        const std::string zip_bytes = read_bytes(out / "selftest-custom.zip");
+        const std::string rmod_bytes = read_bytes(out / expected_rmod);
+        const size_t rmod_pos = rmod_bytes.empty() ? std::string::npos : zip_bytes.find(rmod_bytes);
+        RA_CHECK(!zip_bytes.empty() && !rmod_bytes.empty() && rmod_pos != std::string::npos && rmod_bytes.size() > 16,
+                 "could not locate stored .rmod payload in the bundle for the tamper fixture");
+        std::string bad_zip = zip_bytes;
+        bad_zip[rmod_pos + rmod_bytes.size() / 2] = static_cast<char>(bad_zip[rmod_pos + rmod_bytes.size() / 2] ^ 0x5a);
+        {
+            std::ofstream sink(tampered, std::ios::binary | std::ios::trunc);
+            sink.write(bad_zip.data(), static_cast<std::streamsize>(bad_zip.size()));
+        }
+        RA_CHECK(fs::is_regular_file(tampered, ec), "tampered fixture not written");
+        state.release_verify_path = tampered.u8string();
+        RA_CHECK(!run_release_verify(state), "tampered bundle should fail verification");
+        RA_CHECK(state.release_verify_ran && !state.release_verify_ok && state.release_verify_exit_code == 1 &&
+                     state.status == "verify-archive failed",
+                 "tampered verify state mismatch");
+        RA_CHECK(state.release_verify_result.is_object() && !json_bool(state.release_verify_result, "ok", true), "tampered verify report must be ok=false");
+        const VerifyArchiveSummary bad_vs = parse_verify_archive_report(state.release_verify_result, state.release_verify_exit_code);
+        RA_CHECK(bad_vs.valid && !bad_vs.ok && bad_vs.exit_code == 1 && bad_vs.bundle.valid && !bad_vs.errors.empty() &&
+                     bad_vs.bundle.sha256 != custom.sha256,
+                 "tampered verify report parse mismatch");
+        // Flipping a stored payload byte makes the ZIP CRC fail first (the CLI
+        // checks entry CRCs before SHA256SUMS); a self-consistent rewrite would
+        // report the SHA256SUMS mismatch instead.  Both are accepted here.
+        RA_CHECK(bad_vs.errors.front().find("Bad CRC-32") != std::string::npos || bad_vs.errors.front().find("sha256 mismatch") != std::string::npos,
+                 "tampered verify errors missing CRC/sha256 mismatch");
+        RA_CHECK(state.release_verify_log.find("verify-archive FAILED") != std::string::npos && state.release_verify_log.find("rc=1") != std::string::npos,
+                 "tampered verify log line mismatch");
+        RA_CHECK(state.log.find("[verify-archive] error:") != std::string::npos, "tampered verify errors missing from the log");
+    }
+
+    // 8) Missing archive: fatal exit 2, no JSON, error line only, nothing written.
+    state.release_verify_path = (selftest_dir / "missing-release.zip").u8string();
+    RA_CHECK(!run_release_verify(state), "missing archive should fail verification");
+    RA_CHECK(state.release_verify_exit_code == 2 && !state.release_verify_result.is_object() &&
+                 state.release_verify_error.find("archive not found") != std::string::npos && state.status == "verify-archive failed",
+             "verify missing-file fatal state mismatch");
+    RA_CHECK(state.release_verify_log.find("verify-archive failed (rc=2)") != std::string::npos &&
+                 state.release_verify_log.find("archive not found") != std::string::npos,
+             "verify missing-file log line mismatch");
+
+    // 9) Workspace rescan (switch) clears transient archive/verify/review results
+    // while keeping the editable option fields (checked flag, names, --out, path).
+    state.release_archive = true;
+    state.release_archive_name = "keep-option.zip";
+    state.release_archive_out = out.u8string();
+    state.release_archive_force = false;
+    state.release_verify_path = custom.path;
+    state.release_verify_open = false;
+    scan_mods(state);
+    RA_CHECK(!state.release_archive_ran && !state.release_archive_ok && state.release_archive_error.empty() &&
+                 state.release_archive_log.empty() && state.release_archive_exit_code == -1,
+             "workspace switch did not clear archive result state");
+    RA_CHECK(!state.release_verify_ran && !state.release_verify_ok && !state.release_verify_result.is_object() &&
+                 state.release_verify_error.empty() && state.release_verify_log.empty() && state.release_verify_exit_code == -1 &&
+                 !state.release_verify_open,
+             "workspace switch did not clear verify result state");
+    RA_CHECK(!state.release_ran && !state.release_result.is_object() && state.release_mod.empty() && state.release_exit_code == -1,
+             "workspace switch did not clear release review state");
+    RA_CHECK(state.release_archive && state.release_archive_name == "keep-option.zip" && state.release_archive_out == out.u8string() &&
+                 state.release_verify_path == custom.path,
+             "workspace switch dropped editable archive/verify options");
+
+    // Cleanup fixtures + restore the examples state for the remaining self-test
+    // and the final token line.
+    fs::remove_all(out, ec);
+    fs::remove(tampered, ec);
+    state.release_archive = saved_archive_opt;
+    state.release_archive_name = saved_archive_name;
+    state.release_archive_out = saved_archive_out;
+    state.release_archive_force = saved_archive_force;
+    state.release_verify_path = saved_verify_path;
+    state.bridge.relink = saved_relink;
+    state.selected = saved_selected;
+    if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) state.selected = state.mods.empty() ? -1 : 0;
+    load_manifest(state);
+    state.status = saved_status;
+#undef RA_CHECK
+    return true;
+}
+
 int self_test(AppState& state) {
     if (state.bridge.relink.empty() || !fs::is_directory(fs::u8path(state.bridge.relink))) {
         std::fprintf(stderr, "self-test: --relink must point at a MHGUXX-Relink checkout\n");
@@ -7433,12 +8227,21 @@ int self_test(AppState& state) {
     if (!self_test_find_pure()) return 1;
     if (!self_test_find_state(state, selftest_dir)) return 1;
 
+    // Release archive / verify (`release --archive`, `release --verify-archive`):
+    // pure command/JSON helpers + a live flow under .work/workbench-selftest
+    // (default + custom archive name, --force / existing-output fatal, CLI
+    // combo fatals with no writes, verify OK also without Relink/mod, tampered
+    // bundle failure, missing-file fatal, workspace-rescan clearing).  The new
+    // token `archive=ok` is appended after `find=ok`; older tokens/order stay
+    // unchanged.
+    if (!self_test_release_archive(state, selftest_dir)) return 1;
+
     fs::remove_all(selftest_dir, ec);
     const std::string ports_suffix = state.bridge.ports.empty()
         ? std::string()
         : (" ports=" + std::to_string(ports_count) + " ports_check=ok ports_render=ok ports_cmd=ok");
     std::printf(
-        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok builder=ok api_matches=%zu explain=ok locale=ok %s %s %s%s %s builder_fields=ok coexist=ok overview=ok editor=ok highlight=ok graph=ok find=ok\n",
+        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok builder=ok api_matches=%zu explain=ok locale=ok %s %s %s%s %s builder_fields=ok coexist=ok overview=ok editor=ok highlight=ok graph=ok find=ok archive=ok\n",
         state.mods.size(),
         relative_label(state, state.mods[chosen]).c_str(),
         state.catalog["hooks"].size(),
@@ -12231,6 +13034,16 @@ std::string release_summary(const AppState& state) {
     };
     append_items("  error: ", json_field(report, "errors"));
     append_items("  warning: ", json_field(report, "warnings"));
+    // Release archive bundle info (only present for `release --archive` runs;
+    // omitted for report-only reviews so the existing summary is unchanged).
+    const BundleSummary bundle = parse_bundle_summary(report);
+    if (bundle.valid) {
+        out += "bundle: " + bundle.name + " (" + std::to_string(bundle.size) + " bytes, entries=" + std::to_string(bundle.entries.size()) + ")\n";
+        out += "bundle path: " + bundle.path + "\n";
+        out += "bundle sha256: " + bundle.sha256 + "\n";
+        out += "bundle entries: " + join_strings(bundle.entries, ", ") + "\n";
+        if (!bundle.manifest.empty()) out += "bundle manifest: " + bundle.manifest + " (sha256 " + bundle.manifest_sha256 + ")\n";
+    }
     const json& checklist = json_field(report, "manual_checklist");
     if (checklist.is_array() && !checklist.empty()) {
         out += "manual checklist:\n";
@@ -12245,10 +13058,12 @@ std::string release_summary(const AppState& state) {
 // (same interaction pattern as the Ports forms).  Default open so the action
 // buttons are visible at 1360x860; the parent `release-dist` child scrolls when
 // results/YAML are shown.  NoTreePushOnOpen means no TreePop is needed.
-bool release_section_header(const char* id, const char* title, const char* hint = nullptr) {
+bool release_section_header(const char* id, const char* title, const char* hint = nullptr, bool default_open = true, bool force_open = false) {
     ImGui::PushID(id);
-    const ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_Framed | ImGuiTreeNodeFlags_AllowOverlap |
-                                     ImGuiTreeNodeFlags_NoAutoOpenOnLog | ImGuiTreeNodeFlags_NoTreePushOnOpen;
+    ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_Framed | ImGuiTreeNodeFlags_AllowOverlap | ImGuiTreeNodeFlags_NoAutoOpenOnLog |
+                               ImGuiTreeNodeFlags_NoTreePushOnOpen;
+    if (default_open) flags |= ImGuiTreeNodeFlags_DefaultOpen;
+    if (force_open) ImGui::SetNextItemOpen(true);
     ImGui::PushStyleColor(ImGuiCol_Header, ui::g_pal.panel_alt);
     ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ui::g_pal.raised_hover);
     ImGui::PushStyleColor(ImGuiCol_HeaderActive, ui::g_pal.raised_active);
@@ -12595,14 +13410,161 @@ void draw_release_ci_section(AppState& state) {
     }
 }
 
+// ---- Verify release archive: read-only `rmtool release --verify-archive FILE`
+//
+// The header row carries the file field + picker + Verify button so the panel
+// works without a mod selected or a Relink checkout (it stays available while
+// the review above shows "No mod selected").  The result card lives in the
+// collapsible body; a run (or the `--verify-archive FILE` startup flag) opens
+// it.  The CLI never writes anything in this mode.
+void draw_release_verify_section(AppState& state) {
+    const bool force_open = state.release_verify_open;
+    state.release_verify_open = false;
+    const bool open = release_section_header("release-verify", tr("Verify release archive", "校验发布归档"), "rmtool release --verify-archive",
+                                             false, force_open);
+    const float row_h = ImGui::GetFrameHeight();
+    const float picker_w = 28.0f;
+    const char* verify_label = tr("Verify archive", "校验归档");
+    const float btn_w = ui::button_width(verify_label);
+    ImGui::SameLine();
+    const float avail = ImGui::GetContentRegionAvail().x;
+    const float input_w = std::min(360.0f, std::max(150.0f, avail - picker_w - btn_w - 14.0f));
+    const float extra = avail - (input_w + picker_w + 6.0f + btn_w);
+    if (extra > 0.0f) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + extra);
+    ImGui::SetNextItemWidth(input_w);
+    ImGui::InputTextWithHint("##release-verify-path", tr("release bundle .zip path", "发布归档 .zip 路径"), &state.release_verify_path);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s",
+                          tr("Release bundle (ZIP) to verify with `rmtool release --verify-archive FILE --json`; relative paths resolve from the working directory. Runs read-only: no Relink checkout or mod selection needed, nothing is written. Ed25519 signatures are checked for format only, not authenticated.",
+                             "要用 `rmtool release --verify-archive FILE --json` 校验的发布归档（ZIP）；相对路径按当前工作目录解析。只读运行：无需 Relink 检出或选择模组，不写任何文件。Ed25519 签名仅检查格式，不做签名认证。"));
+    }
+    ImGui::SameLine(0.0f, 4.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 5));
+    if (ImGui::Button("…##release-verify-pick", ImVec2(picker_w, row_h))) pick_file_target(state, DialogTarget::VerifyArchive, state.release_verify_path);
+    ImGui::PopStyleVar();
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Choose the release bundle ZIP to verify", "选择要校验的发布归档 ZIP 文件"));
+    ImGui::SameLine(0.0f, 6.0f);
+    if (ui::primary_button(verify_label, ImVec2(btn_w, row_h))) run_release_verify(state);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s",
+                          tr("Run `rmtool release --verify-archive FILE --json`: read-only ZIP/SHA256SUMS/cross-file verification (works without a Relink checkout or selected mod; writes nothing).",
+                             "运行 `rmtool release --verify-archive FILE --json`：只读校验 ZIP/SHA256SUMS/跨文件一致性（无需 Relink 检出或选择模组；不写任何文件）。"));
+    }
+    if (!open) return;
+    if (!state.release_verify_ran) {
+        small_hint(tr("Read-only check of a release bundle: ZIP entries + SHA256SUMS + release.json/index.json cross-checks. No Relink checkout or mod selection needed; nothing is written; Ed25519 signatures are not authenticated.",
+                      "只读校验发布归档：ZIP 结构与条目、SHA256SUMS、release.json/index.json 交叉一致。无需 Relink 检出或选择模组；不写任何文件；不验证 Ed25519 签名。"));
+        return;
+    }
+    if (!state.release_verify_result.is_object()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, diag_error_color(state));
+        ImGui::TextWrapped("%s", state.release_verify_log.c_str());
+        ImGui::PopStyleColor();
+        small_hint(tr("Fatal error: no JSON report (missing/unreadable file or bad argument). Nothing was written.",
+                      "致命错误：没有 JSON 报告（文件缺失/不可读或参数错误）。未写入任何文件。"));
+        return;
+    }
+    const json& report = state.release_verify_result;
+    const VerifyArchiveSummary summary = parse_verify_archive_report(report, state.release_verify_exit_code);
+    if (!summary.valid) {
+        ImGui::PushStyleColor(ImGuiCol_Text, diag_error_color(state));
+        ImGui::TextWrapped("%s", state.release_verify_log.c_str());
+        ImGui::PopStyleColor();
+        small_hint(tr("Unexpected verify-archive report (missing mode=verify-archive/bundle/errors); see the log for the raw output.",
+                      "校验报告格式异常（缺少 mode=verify-archive/bundle/errors）；原始输出见日志。"));
+        return;
+    }
+    ui::card_begin("release-verify-result");
+    {
+        const float row_x = ImGui::GetCursorScreenPos().x;
+        const float row_y = ImGui::GetCursorScreenPos().y;
+        const float row_w = ImGui::GetContentRegionAvail().x;
+        const float pill_h = ui::font_size(ui::small_font()) + 6.0f;
+        ui::pill(summary.ok ? tr("Archive verified", "归档校验通过") : tr("Archive check failed", "归档校验失败"),
+                 summary.ok ? ui::g_pal.ok : ui::g_pal.err, true,
+                 summary.ok ? tr("verify-archive ok=true (read-only; nothing written)", "verify-archive ok=true（只读；未写入任何文件）")
+                            : tr("verify-archive reported errors", "verify-archive 报告校验错误"));
+        ImGui::SameLine(0.0f, 6.0f);
+        ui::pill((std::string("rc=") + std::to_string(summary.exit_code)).c_str(), summary.ok ? ui::g_pal.ok : ui::g_pal.err, false);
+        ImGui::SameLine(0.0f, 6.0f);
+        ui::pill((std::to_string(summary.bundle.entries.size()) + " " + tr("entries", "条目")).c_str(), ui::g_pal.info, false,
+                 tr("bundle entries", "归档条目数"));
+        if (!summary.errors.empty()) {
+            ImGui::SameLine(0.0f, 6.0f);
+            ui::pill((std::to_string(summary.errors.size()) + " " + tr("errors", "错误")).c_str(), ui::g_pal.err, true);
+        }
+        {
+            const char* meta = "mode=verify-archive";
+            ImFont* mf = ui::mono_font();
+            const float mw = ui::text_width(meta, mf);
+            if (row_w > 520.0f) {
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                dl->AddText(mf, ui::font_size(mf), ImVec2(row_x + row_w - mw, row_y + (pill_h - ui::font_size(mf)) * 0.5f),
+                            ImGui::GetColorU32(ui::g_pal.muted), meta);
+            }
+        }
+        ui::push_font(ui::small_font());
+        ImGui::TextWrapped("%s: %s", tr("Archive", "归档"), summary.bundle.path.c_str());
+        std::string meta_line = "sha256 " + summary.bundle.sha256 + "  ·  " + std::to_string(summary.bundle.size) + " " + tr("bytes", "字节") +
+                                "  ·  " + std::to_string(summary.bundle.entries.size()) + " " + tr("entries", "条目");
+        if (!summary.bundle.manifest.empty()) meta_line += "  ·  manifest " + summary.bundle.manifest;
+        ImGui::TextDisabled("%s", meta_line.c_str());
+        ImGui::TextWrapped("%s (%zu): %s", tr("Entries", "条目"), summary.bundle.entries.size(),
+                           join_strings(summary.bundle.entries, ", ").c_str());
+        ui::pop_font(ui::small_font());
+        // Mod / .rmod / index summary.
+        std::string detail;
+        if (summary.has_mod) {
+            detail += std::string(tr("mod", "模组")) + ": " + summary.mod_id;
+            if (!summary.mod_version.empty()) detail += " " + summary.mod_version;
+        }
+        if (summary.has_archive) {
+            if (!detail.empty()) detail += "  |  ";
+            detail += ".rmod: " + summary.archive_file;
+            if (summary.archive_size >= 0) detail += " (" + std::to_string(summary.archive_size) + " " + tr("bytes", "字节") + ")";
+            detail += "  sha256 " + summary.archive_sha256;
+            detail += std::string("  signed=") + (summary.archive_signed ? "true" : "false") +
+                      " verified=" + (summary.archive_verified ? "true" : "false");
+        }
+        if (!detail.empty()) detail += "  |  ";
+        detail += std::string(tr("index", "索引")) + ": ";
+        if (summary.has_index) {
+            detail += "index.json (" + std::to_string(summary.index_count) + " " + tr("mods", "个模组") +
+                      (summary.index_signed ? ", signed" : ", unsigned") + ")";
+        } else {
+            detail += tr("none", "无");
+        }
+        ui::push_font(ui::mono_font());
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        ImGui::TextWrapped("%s", detail.c_str());
+        ImGui::PopStyleColor();
+        ui::pop_font(ui::mono_font());
+        if (!summary.errors.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, diag_error_color(state));
+            ImGui::TextUnformatted((std::string(tr("Errors", "错误")) + " (" + std::to_string(summary.errors.size()) + ")").c_str());
+            ImGui::PopStyleColor();
+            draw_release_messages(state, "error", "错误", json_field(report, "errors"), true);
+        }
+        if (!summary.warnings.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, diag_warn_color(state));
+            ImGui::TextUnformatted((std::string(tr("Warnings", "警告")) + " (" + std::to_string(summary.warnings.size()) + ")").c_str());
+            ImGui::PopStyleColor();
+            draw_release_messages(state, "warning", "警告", json_field(report, "warnings"), false);
+        }
+    }
+    ui::card_end();
+    small_hint(tr("Read-only: nothing was written. This verifies the manifest/entries/cross-file consistency only; it does not authenticate Ed25519 signatures (use `pack verify --ed25519-pub` / `install --index-sig --pub` for publisher identity).",
+                  "只读校验：未写入任何文件。仅校验清单/条目/跨文件一致性，不认证 Ed25519 签名（发布者身份请用 `pack verify --ed25519-pub` / `install --index-sig --pub`）。"));
+}
+
 void draw_release_tab(AppState& state) {
     const bool has_mod = state.selected >= 0 && state.selected < static_cast<int>(state.mods.size());
     std::string mod;
     ImGuiStyle& style = ImGui::GetStyle();
     if (!has_mod) {
         ui::empty_state(tr("No mod selected", "未选择模组"),
-                        tr("Pick a mod in the left panel to review its release readiness. The distribution and CI sections below still work (Install needs a mod id).",
-                           "请先在左侧选择一个模组，再运行发布检查。下方分发与 CI 分区仍可使用（安装需要模组 ID）。"));
+                        tr("Pick a mod in the left panel to review its release readiness. The archive verification, distribution and CI sections below still work (Install needs a mod id).",
+                           "请先在左侧选择一个模组，再运行发布检查。下方的校验发布归档、分发与 CI 分区仍可使用（安装需要模组 ID）。"));
     } else {
         mod = state.mods[state.selected];
         // load_manifest()/save reset release_mod; opening or switching to this tab
@@ -12612,10 +13574,18 @@ void draw_release_tab(AppState& state) {
         const float row_x = ImGui::GetCursorScreenPos().x;
         const float row_y = ImGui::GetCursorScreenPos().y;
         const float row_h = ImGui::GetFrameHeight();
-        const char* run_label = tr("Run release review", "运行发布检查");
-        if (ui::primary_button(run_label, ImVec2(ui::button_width(run_label), row_h))) run_release_review(state);
+        const bool archive_mode = state.release_archive;
+        const char* run_label = archive_mode ? tr("Run release archive", "运行发布归档") : tr("Run release review", "运行发布检查");
+        if (ui::primary_button(run_label, ImVec2(ui::button_width(run_label), row_h))) {
+            if (archive_mode) run_release_archive(state);
+            else run_release_review(state);
+        }
         if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("%s", tr("Run `rmtool release <mod> --report-only --json` for this mod (read-only; no archive or files are written)",
+            ImGui::SetTooltip("%s",
+                              archive_mode
+                                  ? tr("Run `rmtool release <mod> --archive [--archive-name FILE] [--out DIR] [--force] --json`: packs/verifies the .rmod, writes release.json/RELEASE.md and the deterministic release ZIP + SHA256SUMS under --out (default dist). Writes files!",
+                                       "对当前模组运行 `rmtool release <mod> --archive [--archive-name 文件名] [--out 目录] [--force] --json`：打包/校验 .rmod，写入 release.json/RELEASE.md 与确定性发布 ZIP + SHA256SUMS（--out 默认 dist）。会写入文件！")
+                                  : tr("Run `rmtool release <mod> --report-only --json` for this mod (read-only; no archive or files are written)",
                                        "对当前模组运行 `rmtool release <mod> --report-only --json`（只读；不生成归档或写入文件）"));
         }
         ImGui::SameLine(0.0f, 8.0f);
@@ -12632,15 +13602,79 @@ void draw_release_tab(AppState& state) {
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
             ImGui::SetTooltip("%s", tr("Copy the review result as plain text (English tokens)", "把检查结果复制为纯文本（英文固定字段）"));
         }
-        ui::toolbar_hint(tr("report-only · packing stays in the Pack tab", "仅只读评审 · 打包请到「打包」页"));
-        ImGui::SetCursorScreenPos(ImVec2(row_x, row_y + row_h + style.ItemSpacing.y));
+        ImGui::SameLine(0.0f, 8.0f);
+        ImGui::Checkbox(tr("Pack release archive (--archive)", "打包发布归档（--archive）"), &state.release_archive);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s",
+                              tr("When checked, the primary action runs `rmtool release <mod> --archive ...` (pack + verify + deterministic ZIP + SHA256SUMS) instead of the read-only `--report-only` review. The auto review when entering this tab / switching mods always stays read-only; archive outputs are only written by an explicit action click.",
+                                 "勾选后主按钮运行 `rmtool release <mod> --archive ...`（打包 + 校验 + 确定性 ZIP + SHA256SUMS），而非只读 `--report-only` 评审。进入本页/切换模组时的自动检查始终只读；只有点击主按钮才写入归档产物。"));
+        }
+        ImGui::SameLine(0.0f, 8.0f);
+        ui::push_font(ui::small_font());
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (row_h - ui::font_size(ui::small_font())) * 0.5f);
+        ImGui::TextDisabled("%s", archive_mode ? tr("pack + verify + deterministic ZIP (writes --out)", "打包 + 校验 + 确定性 ZIP（写入 --out）")
+                                               : tr("report-only (read-only) · check to archive", "仅只读评审（--report-only）· 勾选后打包归档"));
+        ui::pop_font(ui::small_font());
+        float next_y = row_y + row_h + style.ItemSpacing.y;
+        ImGui::SetCursorScreenPos(ImVec2(row_x, next_y));
+        if (archive_mode) {
+            const float row2_y = next_y;
+            const float rh = row_h;
+            auto small_label = [](const char* text) {
+                ui::push_font(ui::small_font());
+                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (ImGui::GetFrameHeight() - ui::font_size(ui::small_font())) * 0.5f);
+                ImGui::TextDisabled("%s", text);
+                ui::pop_font(ui::small_font());
+            };
+            small_label(tr("Archive name (--archive-name)", "归档名（--archive-name）"));
+            ImGui::SameLine(0.0f, 6.0f);
+            ImGui::SetNextItemWidth(180);
+            ImGui::InputTextWithHint("##release-archive-name", "<id>-<version>-release.zip", &state.release_archive_name);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s",
+                                  tr("Optional `--archive-name FILE`: a plain file name inside --out (no path separators/..; .rmod suffix rejected). Empty = CLI default <mod-id>-<version>-release.zip. Only passed while 打包发布归档 is checked.",
+                                     "可选 `--archive-name 文件名`：--out 内的纯文件名（不能含路径分隔符/..；拒绝 .rmod 后缀）。留空 = CLI 默认 <模组 ID>-<版本>-release.zip。仅在勾选“打包发布归档”时传入。"));
+            }
+            ImGui::SameLine(0.0f, 10.0f);
+            small_label(tr("Output dir (--out)", "输出目录（--out）"));
+            ImGui::SameLine(0.0f, 6.0f);
+            ImGui::SetNextItemWidth(200);
+            ImGui::InputTextWithHint("##release-archive-out", tr("dist (working dir)", "dist（当前工作目录）"), &state.release_archive_out);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s",
+                                  tr("Optional `--out DIR` for the release outputs (.rmod, release.json, RELEASE.md, release ZIP). Relative paths resolve from the Workbench working directory; empty = CLI default `dist`. Existing outputs are refused by the CLI unless Overwrite existing outputs (--force) is checked.",
+                                     "可选的 `--out 目录`，用于发布产物（.rmod、release.json、RELEASE.md、发布 ZIP）。相对路径按 Workbench 当前工作目录解析；留空 = CLI 默认 `dist`。已有产物时需勾选“覆盖已有产物（--force）”，否则由 CLI 拒绝。"));
+            }
+            ImGui::SameLine(0.0f, 10.0f);
+            ImGui::Checkbox(tr("Overwrite existing outputs (--force)", "覆盖已有产物（--force）"), &state.release_archive_force);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s",
+                                  tr("Pass `--force` to overwrite existing release outputs (.rmod, release.json, RELEASE.md, release ZIP) in --out. A different --archive-name does not remove a previously named ZIP; use --force for the current targets.",
+                                     "传 `--force` 覆盖 --out 中已有的发布产物（.rmod、release.json、RELEASE.md、发布 ZIP）。改 --archive-name 不会删除旧名字的 ZIP；只覆盖当前目标。"));
+            }
+            next_y = row2_y + rh + style.ItemSpacing.y;
+        }
+        if (state.release_archive_ran) {
+            ImGui::SetCursorScreenPos(ImVec2(row_x, next_y));
+            ImGui::PushStyleColor(ImGuiCol_Text, state.release_archive_ok ? diag_ok_color(state) : diag_error_color(state));
+            ImGui::TextWrapped("%s", state.release_archive_log.c_str());
+            ImGui::PopStyleColor();
+            next_y = ImGui::GetCursorScreenPos().y + style.ItemSpacing.y;
+        }
+        ImGui::SetCursorScreenPos(ImVec2(row_x, next_y));
     }
     // Upper region: read-only release review (scrolls).  Lower region:
-    // distribution/CI sections (scrolls when command output or YAML is shown).
-    // The lower region keeps the signing option rows and the three default-open
+    // verify/archive + distribution/CI sections (scrolls when command output,
+    // result cards or YAML are shown).  The lower region keeps the verify
+    // header row, the signing option rows and the three distribution/CI
     // sections on screen at 1360x860 while the review scrolls independently.
     const float avail_y = ImGui::GetContentRegionAvail().y;
-    const float dist_h = std::min(310.0f, std::max(252.0f, avail_y * 0.51f));
+    // The archive row (and its inline result line) costs two extra rows; give
+    // the review a bit more height then (bundle summary stays visible) while
+    // the default layout keeps the verify header + the three Index/Install/CI
+    // sections fully on screen at 1360x860.
+    const bool archive_rows = has_mod && (state.release_archive || state.release_archive_ran);
+    const float dist_h = std::min(archive_rows ? 300.0f : 340.0f, std::max(252.0f, avail_y * (archive_rows ? 0.56f : 0.62f)));
     const float review_h = std::max(80.0f, avail_y - dist_h - 14.0f);
     if (has_mod) {
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
@@ -12676,9 +13710,20 @@ void draw_release_tab(AppState& state) {
                 ImGui::SameLine(0.0f, 6.0f);
                 ui::pill((std::string(tr("risk", "风险")) + ": " + risk_name(risk)).c_str(), release_risk_color(state, risk), true, ("risk=" + risk).c_str());
                 const json& archive = json_field(report, "archive");
+                const bool pack_mode = mode == "pack";
+                const BundleSummary bundle = parse_bundle_summary(report);
                 ImGui::SameLine(0.0f, 6.0f);
-                ui::pill(archive.is_object() ? tr("archive built", "已生成归档") : tr("report only", "仅报告"),
-                         archive.is_object() ? ui::g_pal.info : ui::g_pal.muted, archive.is_object());
+                ui::pill(archive.is_object() ? tr("archive built", "已生成归档")
+                                             : (pack_mode ? tr("archive not built", "未生成归档") : tr("report only", "仅报告")),
+                         archive.is_object() ? ui::g_pal.info : ui::g_pal.muted, archive.is_object(),
+                         archive.is_object() ? json_string(archive, "path").c_str() : nullptr);
+                if (bundle.valid) {
+                    ImGui::SameLine(0.0f, 6.0f);
+                    const std::string bundle_pill = "ZIP " + std::to_string(bundle.entries.size()) + " " + tr("entries", "条目");
+                    const std::string bundle_tip =
+                        bundle.path + "  ·  sha256 " + bundle.sha256 + "  ·  " + std::to_string(bundle.size) + " bytes";
+                    ui::pill(bundle_pill.c_str(), ui::g_pal.accent, true, bundle_tip.c_str());
+                }
                 if (aggregate_errors) {
                     ImGui::SameLine(0.0f, 6.0f);
                     ui::pill((std::to_string(aggregate_errors) + " " + tr("errors", "错误")).c_str(), ui::g_pal.err, true);
@@ -12707,6 +13752,7 @@ void draw_release_tab(AppState& state) {
                                     json_string(report_mod, "api", "?").c_str(), json_string(report_mod, "game", "?").c_str());
                 ui::pop_font(ui::small_font());
                 ui::push_font(ui::small_font());
+                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
                 if (archive.is_object()) {
                     std::string line = std::string(tr("Archive", "归档")) + ": " + json_string(archive, "path");
                     if (archive.contains("size") && archive["size"].is_number_integer()) line += " (" + std::to_string(archive["size"].get<long long>()) + " bytes)";
@@ -12714,8 +13760,22 @@ void draw_release_tab(AppState& state) {
                     if (!sha.empty()) line += "  ·  sha256 " + sha;
                     line += std::string("  ·  signed=") + (json_bool(archive, "signed", false) ? "true" : "false") +
                             " verified=" + (json_bool(archive, "verified", false) ? "true" : "false");
-                    ImGui::TextDisabled("%s", line.c_str());
+                    ImGui::TextWrapped("%s", line.c_str());
                 }
+                if (bundle.valid) {
+                    std::string line = std::string(tr("Release bundle", "发布归档")) + ": " + bundle.path + " (" + std::to_string(bundle.size) +
+                                       " bytes, " + std::to_string(bundle.entries.size()) + " " + tr("entries", "条目") + ")";
+                    if (!bundle.sha256.empty()) line += "  ·  sha256 " + bundle.sha256;
+                    ImGui::TextWrapped("%s", line.c_str());
+                    std::string entries_line = std::string(tr("Bundle entries", "归档条目")) + " (" + std::to_string(bundle.entries.size()) + "): " +
+                                               join_strings(bundle.entries, ", ");
+                    if (!bundle.manifest.empty()) {
+                        entries_line += "  ·  manifest " + bundle.manifest;
+                        if (!bundle.manifest_sha256.empty()) entries_line += " (sha256 " + bundle.manifest_sha256 + ")";
+                    }
+                    ImGui::TextWrapped("%s", entries_line.c_str());
+                }
+                ImGui::PopStyleColor();
                 ui::pop_font(ui::small_font());
                 if (aggregate_errors) {
                     ImGui::PushStyleColor(ImGuiCol_Text, diag_error_color(state));
@@ -12870,6 +13930,7 @@ void draw_release_tab(AppState& state) {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10, 4));
     ImGui::BeginChild("release-dist", ImVec2(0, 0), false);
+    draw_release_verify_section(state);
     draw_release_index_section(state);
     draw_release_install_section(state);
     draw_release_ci_section(state);
@@ -13759,9 +14820,12 @@ void print_usage() {
         "  --find QUERY         open the Files/Manifest find bar with QUERY (first match selected; preview highlights all + current; never writes)\n"
         "  --jump-line N|:N     jump to line N in the active editor context (preview scroll/highlight, or editor caret; clamps out-of-range)\n"
         "  --copy-demo          copy the active editor content to the clipboard and show the copied feedback (never writes files; for screenshots/QA)\n"
+        "  --verify-archive FILE  open Release, fill 校验发布归档 with FILE and run `rmtool release --verify-archive FILE --json` on startup (read-only; no Relink checkout or mod needed)\n"
+        "  --release-archive-demo  open Release, tick 打包发布归档 and run the archive action once on startup (packs + writes release outputs and the deterministic ZIP under --out / default dist in the working directory; for screenshots/QA)\n"
+        "  --archive-name NAME  prefill the optional archive name (--archive-name) and enable 打包发布归档 (does not run the action by itself)\n"
         "  --tab NAME|N         start on a detail tab; N is the visual position 0..14 (0 manifest, 1 check, 2 load-plan, 3 audit, 4 inspect, 5 files, 6 locales, 7 builder, 8 pack, 9 catalog, 10 ports, 11 run, 12 diagnostics, 13 release, 14 coexist)\n"
         "                       NAME: manifest check load-plan audit inspect files locales builder pack catalog ports run diagnostics release coexist\n"
-        "  --self-test          headless check of catalog + snippet insertion + checks/audit/diagnostics + release review + pack/install/launch/builder + ports forms + editor undo/redo + syntax tokenizer + find/jump/copy helpers (no window; for CI)\n"
+        "  --self-test          headless check of catalog + snippet insertion + checks/audit/diagnostics + release review/archive/verify + pack/install/launch/builder + ports forms + editor undo/redo + syntax tokenizer + find/jump/copy helpers (no window; for CI)\n"
         "  --self-test-authoring  read-only template and dependency checks; prints `authoring self-test OK: mods=... ready=... templates=... available=... edges=... problems=...`\n"
         "  --load-plan          check all scanned mods (alias: --deps-report)\n"
         "  --graph              start Load plan in the dependency-graph view (`rmtool deps --json <workspace>`; implies --tab load-plan)\n"
@@ -14216,6 +15280,17 @@ int main(int argc, char** argv) {
     bool copy_demo_flag = false;
     bool explicit_tab = false;
     bool graph_flag = false;
+    // Release archive / verify screenshots + QA: `--verify-archive FILE` fills
+    // the Verify panel and runs it once on startup (works without --relink or a
+    // mod, writes nothing); `--release-archive-demo` ticks 打包发布归档 and runs
+    // the archive action once (writes to --out / default dist under the
+    // working directory); `--archive-name NAME` prefills the optional archive
+    // name and enables the archive option (no run by itself).
+    std::string initial_verify_archive;
+    bool verify_archive_flag = false;
+    bool release_archive_demo = false;
+    std::string initial_archive_name;
+    bool archive_name_flag = false;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         auto next = [&](std::string& target) {
@@ -14315,6 +15390,18 @@ int main(int argc, char** argv) {
             jump_flag = true;
         } else if (arg == "--copy-demo") {
             copy_demo_flag = true;
+        } else if (arg == "--verify-archive") {
+            if (!next(initial_verify_archive)) return 2;
+            verify_archive_flag = true;
+            state.release_verify_path = initial_verify_archive;
+        } else if (arg == "--release-archive-demo") {
+            release_archive_demo = true;
+            state.release_archive = true;
+        } else if (arg == "--archive-name") {
+            if (!next(initial_archive_name)) return 2;
+            archive_name_flag = true;
+            state.release_archive_name = initial_archive_name;
+            state.release_archive = true;
         } else if (arg == "--tab") {
             std::string value;
             if (!next(value)) return 2;
@@ -14377,6 +15464,12 @@ int main(int argc, char** argv) {
     if (!initial_file.empty() && !explicit_tab) {
         state.active_tab = TabFiles;
         state.pending_tab = TabFiles;
+    }
+    // --verify-archive / --release-archive-demo act on the Release tab; without
+    // an explicit --tab also open it.
+    if ((verify_archive_flag || release_archive_demo) && !explicit_tab) {
+        state.active_tab = TabRelease;
+        state.pending_tab = TabRelease;
     }
 
     if (test_install) return rmwb::test_install();
@@ -14524,6 +15617,14 @@ int main(int argc, char** argv) {
         std::error_code ec;
         if (fs::is_directory(fs::u8path(state.bridge.ports), ec)) run_ports_list(state);
     }
+    // --release-archive-demo: run the real `release --archive` action once on
+    // startup (writes .rmod/release.json/RELEASE.md/bundle under --out, default
+    // dist in the working directory; screenshots use a fixture cwd so nothing
+    // touches the examples).  --verify-archive FILE: fill + run the read-only
+    // verify panel even with no mod selected / no Relink checkout.  Both hooks
+    // run before the first frame so the screenshot/QA run shows their results.
+    if (release_archive_demo) run_release_archive(state);
+    if (verify_archive_flag) run_release_verify(state);
 
     // --find / --jump-line / --copy-demo: screenshot/QA state on the active
     // editor context (Manifest tab -> mod.ini, otherwise the selected Files
