@@ -8,6 +8,52 @@ Start with the [README](../README.md). Run `python -m rmtool` from the repositor
 
 `templates --json` 读取当前 SDK 的模板文件清单。`available` 说明需要的文件是否齐全，`missing` 给出缺失路径。选择模板后使用 `new ID --template NAME --dest DIR`。生成 Native 或 WASM 脚手架后仍需相应编译环境。常用起点包括 `lua-f1`（设置与翻译）、`lua-ui`（面板）和 `lua-events`（事件）。
 
+当前模板共 **17 个**：14 个上游/示例模板（`lua`、`lua-hello`、`native`、`native-c`、`wasm`、`wasm-c`、`lua-f1`、`lua-f1-page`、`lua-ui`、`lua-events`、`lua-hit-logger`、`lua-content`、`lua-weapon`、`wasm-rust`）加 3 个**本地模板**（`lua-provider`、`lua-consumer`、`lua-controller`）。本地模板由 `rmtool` 自身生成（不复制上游示例文件）：`templates --json` 中 `sources: []`、`missing: []`、`available: true`；`rmtool new --template` 的 choices/help、`templates` 人类输出（`[ready (local)]`）和 `rmtool preset templates` 画廊都列出它们。`templates --kind lua|native|wasm` 仍按后端过滤。
+
+### 依赖 provider / consumer 模板 · Dependency provider & consumer
+
+`lua-provider` 演示 `[mod] provides = rm-example-lib`：最小 Lua 库模组，`main.lua` 用 `rm.shared_set('rm-example-lib.api', ...)` 发布一个 JSON 记录并 `rm.log`；`lua-consumer` 演示 `[dependencies] rm-example-lib = >=1.0.0`：最小消费者，读取该 shared key（`rm.shared_get`），若提供者尚未发布则通过 `host.frame` 最多轮询 60 帧。两个模板都带 `locales/en.ini`、`locales/zh.ini`、README，`rmtool new` 自动运行 `rmod_check`。
+
+**别名语义**：`provides` 是加载顺序/版本契约，不是模块加载器或包管理器；`[dependencies]` 命中别名时解析为所有声明该别名的同级提供者（精确 mod id 优先）。消费方通过 shared key、事件或你们约定的 hook 契约访问提供者 API；别名本身不共享 Lua 代码。`[load_order]` 对 required 别名依赖不是必需（依赖边已保证顺序）。改名时同步修改 provider 的 `provides` 与 consumer 的 `[dependencies]`；改契约时同时提升 provider `version` 与 consumer 范围。`rm-example-lib` 是固定别名，provider/consumer 的 `MOD_ID` 不能等于它（`new` 会在写文件前报错）；其它 mod id 可自由使用。
+
+**校验与预期结果**（真实 Relink 检出）：
+
+- provider 单独：`rmod_check` **0 error / 0 warning**。
+- provider + consumer 作为兄弟：两者均 **0 error / 0 warning**（`rmod_check` 与 `rmtool check` 一致）；`rmtool deps <mods-dir> --json`：`ok=true`、`aliases={"rm-example-lib": ["<provider-id>"]}`、`order=["<provider-id>", "<consumer-id>"]`、无 warnings/issues，别名边带 `alias:true` 与 `providers:[{id,version}]`；`rmtool load-plan <mods-dir> --json`：`ok=true`、`problems=[]`、`advisories=[]`、两者 `status=ready`、顺序 provider → consumer。
+- consumer 单独（无 provider 兄弟）：`rmtool new` 仍 **rc 0**（`rmod_check` 输出 `0 error(s), 1 warning(s)`）；直接 `rmod_check` 为 **0 error / 1 warning**（`required dependency 'rm-example-lib' is not in a sibling mod folder ...`）；`rmtool deps` **exit 1**（`missing-dependency` error，`order` 仅 consumer）；`rmtool load-plan` **exit 1**（`problems` 为 `"<consumer-id>: required rm-example-lib >=1.0.0: missing"`、`order=[]`）；运行时加载器拒绝加载该消费者。这是预期行为：安装/生成 provider 或把两者放在同一目录即可。
+
+```sh
+python3 -B -m rmtool new my-lib --template lua-provider --dest runtime_mods --relink "$RELINK"
+python3 -B -m rmtool new my-addon --template lua-consumer --dest runtime_mods --relink "$RELINK"
+python3 -B -m rmtool check runtime_mods/my-lib runtime_mods/my-addon --relink "$RELINK"
+python3 -B -m rmtool deps runtime_mods --json
+python3 -B -m rmtool load-plan runtime_mods --json
+```
+
+**范围**：这里的 provider 是**启动/依赖 provider**（`provides` 别名 + shared key 示例）。RM 内容模板实现（`effect_presets` / `trait_presets` 的自定义 template 提供者）仍需在自有 Lua/C/WASM 模组中手写，本地模板不生成内容模板提供者；`provides` 也不注册任何内容、风格或怪物。
+
+### 独立 controller 模板 · Independent controller template
+
+`lua-controller` 生成一个可运行的 **RM 通用控制器 V1** Lua 模组：`rm.register_controller_v1(update, hud, monster_hook)`（每个模组初始化期最多注册一次，任一回调可为 `nil`，至少一个非空；成功返回 `true`，失败返回 `nil, err`）。骨架包含 `update(dt)` 累计时间、`hud(width, height, menu_open)` 在菜单关闭时调用 `rm.hud_text` 显示计数，以及 `monster_hook(event)`（`rm.HOOK_TICK` 本地 tick 计数；默认 `return nil` 委托）。可选订阅（`monster_overrides` 的 `hooks=[5]`）以注释给出，取消注释后仍通过 `rmod_check 0/0`；未订阅时 `monster_hook` 不会收到事件，`update`/`hud` 仍正常运行。
+
+**生命周期**：仅在初始化期注册；无内容批次时初始化成功即激活；有批次时须**全部批次成功**才激活（失败批次/注册失败不激活、不会获得回调）；无热卸载；每个模组最多一个控制器；回调不得阻塞或重入，Lua 错误计入模组错误预算；只有 `monster_hook` 内可调用 `rm.monster_op_v1`（`update`/HUD 不可）。事件返回值：Lua 返回 `nil` 委托，返回 1..4 个 u32 决定；**返回 0 不是委托**。
+
+**独立 controller vs 原生 v17 / WASM**：Lua 模板使用通用控制器 V1；Native 通过 `rm_native_lookup(api, "rm_native_register_controller_v1")` 取独立导出并填写 `RmControllerV1`（`size=sizeof spec, version=1, user, update, hud, monster`，`runtime/mod_native_content.h`；`RmHostApi` v17 布局/992B 不变）；WASM 调用 `rm_register_controller_v1(flags, exchange)` 并导出 `rmod_update_v1`/`rmod_hud_v1`/`rmod_monster_hook_v1`。`rmtool preset show controller-v1-lua` 提供同一份可复制片段与 lifecycle/边界说明。
+
+**验证**：真实 `rmod_check` 0/0；真实 `rmod_check` 对取消注释订阅的副本仍 0/0；真实 Lua 解释器 mock host（本机实测 Lua 5.5.1 与 LuaJIT 2.1）加载生成 `main.lua`，断言三个回调注册、`update` 累计、`hud` 仅在 `menu_open=false` 绘制、`monster_hook` 对 `HOOK_TICK` 返回 `nil` 并计数；`tests/test_provider_controller_templates.py` 覆盖。**未在真实游戏内验证**（无头仅验证注册/派发契约）。
+
+**边界**：`lua-controller` 只生成**控制器侧**——不创建物种、模型/动作图、命中数据、任务出生或 `monsters[]` 批次。**原生 monster 仍不支持/需手写**：可玩自定义怪物需要自备 GU 资源（资源槽 0/4/30/32/33/34 等、动作库/命中/受击数据）与手写 `monsters[]` / `monster_overrides[]` 批次；`rmtool content` 不生成原生 monster 行，也没有原生 monster 内容构建器，且无头环境无法验证可玩怪物（见 `docs/RUNTIME-MODS-MONSTERS.md` 与下文「其它明确不在构建器范围」）。`lua-controller` 不是 `effect_presets`/`trait_presets` 的提供者，也不生成原生风格/武器内容。
+
+```sh
+python3 -B -m rmtool new my-ctrl --template lua-controller --dest runtime_mods --relink "$RELINK"
+python3 -B -m rmtool check runtime_mods/my-ctrl --relink "$RELINK"
+python3 -B -m rmtool preset show controller-v1-lua --var mod_id=my-ctrl
+```
+
+### English summary
+
+`templates` shows 17 starters: 14 upstream/example templates plus 3 local ones (`lua-provider`, `lua-consumer`, `lua-controller`) generated from `rmtool` itself (`sources: []`, `missing: []`, `available: true`; `--template` choices/help, `templates` output and `preset templates` all list them). `lua-provider` sets `[mod] provides = rm-example-lib` and publishes a small `rm.shared_set` record; `lua-consumer` requires `[dependencies] rm-example-lib = >=1.0.0` and reads it with `rm.shared_get` (polling `host.frame` for up to 60 frames). Aliases are a load-order/version contract, not a module loader; exact mod ids win; renaming means editing both sides (and `rm-example-lib` cannot be the mod id of either template). Real checks: provider alone 0/0; siblings both 0/0 with `deps`/`load-plan` resolving the alias and ordering provider → consumer; consumer alone is 0 errors / 1 expected warning from `rmod_check`, `deps` exits 1 (`missing-dependency`) and `load-plan` reports `required rm-example-lib >=1.0.0: missing`. `lua-controller` is a runnable independent general controller V1 (`rm.register_controller_v1(update, hud, monster_hook)`) with a commented optional `monster_overrides` subscription; it passes real `rmod_check` 0/0 and loads under a real Lua/LuaJIT mock host (callbacks register, HUD is skipped under `menu_open`, `TICK` counts, `nil` delegates). It is the controller side only: native monsters remain unsupported/hand-written (GU resources + `monsters[]`/`monster_overrides[]`, no headless playable-monster verification, no native monster content builder), and RM content template providers for `effect_presets`/`trait_presets` remain custom/hand-written. Native v17 uses the independent export `rm_native_register_controller_v1(api, &spec)` with `RmControllerV1` (`RmHostApi` v17 layout unchanged); WASM uses `rm_register_controller_v1(flags, exchange)`. Template/controller behavior is not verified in the real game.
+
 `templates --kind lua` filters the inventory. An available template has its source inputs. Native and WASM projects still need a compiler. In Workbench select Builder → Templates, enter an ID and choose the parent folder. Reload after changing SDKs.
 
 ## 批量构建 · Batch creation
@@ -216,9 +262,9 @@ python3 -B -m rmtool content batch demo-towns.json --out .work/tutorial/rmtool-o
 **其它明确不在构建器范围的能力**：
 
 - `town` 的进入/切换 UI 与 native 查询/请求导出：Lua 构建器只注册 `towns` 与私有资源路由；进入自定义村庄需 native 模组调用 `rm_native_town_request_v1`（参考上游 `sdk/runtime-mod/examples/town`），`content new --type town` 不生成 F1 菜单或 native 代码。原生 C/Android 风格构建器也不在范围内。
-- `controller`：不存在独立控制器行；后端拒绝未绑定控制器（`unbound controller`）。控制器只作为 `custom=true` 风格的 `controller`/`controller_input` 生成（`registered` 时同时提交 `controllers` 行）。
-- 原生 `monster`：见上节（需要物种资源、`template`/`behavior` 或动作图/控制器与资源文件，无法无头验证；只生成元数据）。可玩怪物请手写 `mhgu.native_rows`/原生批次（`docs/RUNTIME-MODS-MONSTERS.md`、`tests/forge_rows.lua`、`tests/lua_monster_mod.lua`）。
-- 模板**实现**（自定义效果/特性提供者）：构建器只生成预设引用；内置 `mhgu:*` 模板始终可用，其他模板需其他模组/原生代码提供。
+- `controller`：`content new` 不存在独立控制器行；后端拒绝未绑定控制器（`unbound controller`）。内容构建器里的控制器只作为 `custom=true` 风格的 `controller`/`controller_input` 生成（`registered` 时同时提交 `controllers` 行）。**独立控制器**（`rm.register_controller_v1(update, hud, monster_hook)`，无内容行）请用 `rmtool new --template lua-controller` 或 `rmtool preset show controller-v1-lua`（见上文「独立 controller 模板」）；它们只覆盖控制器侧，不生成原生 monster。
+- 原生 `monster`：见上节与「独立 controller 模板」边界（需要物种资源、`template`/`behavior` 或动作图/控制器与资源文件，无法无头验证；只生成元数据）。可玩怪物请手写 `mhgu.native_rows`/原生批次（`docs/RUNTIME-MODS-MONSTERS.md`、`tests/forge_rows.lua`、`tests/lua_monster_mod.lua`）；`lua-controller` 模板不会创建可玩怪物。
+- 模板**实现**（自定义效果/特性提供者）：构建器只生成预设引用；内置 `mhgu:*` 模板始终可用，其他模板需其他模组/原生代码提供。`lua-provider` / `lua-consumer` 模板只演示**依赖 `provides` 别名**与 `rm.shared_*` 记录，不提供 `effect_presets`/`trait_presets` 的模板实现。
 - `item` 原生行上的 `effects`/`traits`：后端 `JsonItemEntry` 无该字段且物品不是装备目标，构建器明确拒绝（见上节）；原生武器绑定已支持，但带绑定的武器是原始 `weapons` 行，不能作为 `mhgu.recipe` 原生配方目标（见上节）。
 - `gauge`/`commands`/Lua 回调/`weapon.smithy`/原生 `weapon_type` 独立类别/道具原生行细节：继续手写 `mhgu.*` 或参考 `rmtool preset show content-style-weapon` / `content-recipe-forge` / `examples/forge-bridge`。
 
