@@ -1,8 +1,8 @@
-# 贡献约定（私有仓库）
+# 贡献约定 / Contributing
 
-本仓库是 MHRelink 组织的私有开发仓库，面向组织成员与受邀贡献者。
+本仓库 `MHRelink/MHGUXX-RM-Tools` 是 **MHGUXX-Relink Runtime Mods（RM API）** 的公开模组开发工具仓库，欢迎 issue、讨论与 pull request。参与即表示同意遵守本仓库 [LICENSE](LICENSE)（Mulan PSL v2）与下述约定。
 
-## 范围
+## 范围 / Scope
 
 - 只做 **RM API 模组开发工具**（`runtime_mods/`、Lua/WASM/Native、内容注册/控制器/UI/事件/打包/审核/工作台）。
 - **不要引入 Forge/MHguSDK 依赖**、不要做 Forge NRO/插件打包；`forge-bridge` 等上游示例名不代表 Forge 集成。
@@ -25,10 +25,10 @@ python3 -m rmtool api rm.hook --relink ../MHGUXX-Relink
 python3 -m rmtool --ports ../MHGUXX-Monster-Ports ports list
 ```
 
-- Python 3.9+，**标准库优先**；新增第三方依赖需先讨论（CLI 核心保持零依赖；Monster-Ports 的 4G 重建依赖在其自身 requirements）。
+- Python 3.9+，**标准库优先**；新增第三方依赖需先讨论（CLI 核心保持零依赖；`cryptography` 仅签名/密钥相关可选命令需要；Monster-Ports 的 4G 重建依赖在其自身 requirements）。
 - 输出/错误信息清晰、可脚本化；需要机器读取的命令提供 `--json`。
 - 临时文件/日志放 `.work/`（已 gitignore）；不要往 `/tmp` 塞大文件/构建产物。
-- 新增/修改行为必须附测试（`tests/`；当前 **518 tests**）；测试不得依赖真实游戏 dump、真实上游仓库或网络。
+- 新增/修改行为必须附测试（`tests/`；当前 **727 tests**：默认 46 skipped，设置 `MHGUXX_RELINK` 时运行真实 SDK 可选测试）；测试不得依赖真实游戏 dump、真实上游仓库或网络。
 - 显式 `--relink`/`--ports` 路径应严格校验；自动发现只作为便利回退。
 - 代码风格：类型标注、`from __future__ import annotations`、无裸 `except`；用法/环境错误用退出码 2；透传上游退出码。
 
@@ -44,20 +44,22 @@ cmake --build build-workbench -j 8
 - C++17；Linux + Windows（MSVC/MinGW-w64）；跨平台 API（`std::filesystem`、`popen`/`CreateProcessW`）；UI 文案用 `tr("English", "中文")`，中文仅在成功加载系统/指定 CJK 字体时启用，否则回落英文（不出现缺字方块）。
 - 不写 `imgui.ini`、不执行 mod 代码。预览只读，写入必须来自显式操作。安装暂存于目标同盘，隔离测试写 `.work/`。
 - 第三方依赖固定版本并 vendor 在 `third_party/`（ImGui 1.92.8、nlohmann/json 3.11.3，均 MIT）；新增依赖/升级需先讨论并更新许可证与 README。
-- CI：`.github/workflows/workbench.yml`（Linux + Windows 构建 + `--self-test`）；改动后本地至少跑一次 `--self-test` 与（有显示时）`--screenshot` 冒烟。
+- CI：`.github/workflows/tests.yml`（Linux + Windows Python 矩阵）、`.github/workflows/workbench.yml`（Linux + Windows 构建 + `--self-test*`）；改动后本地至少跑一次 `make test`、`--self-test` 与（有显示时）`--screenshot` 冒烟。
 
-## 提交
+## 提交 / Pull request
 
 - 提交信息用祈使句/短说明，例如：`rmtool: add ports passthrough`、`docs: add M1 API catalog plan`。
-- 一个提交聚焦一件事；同时更新相关 README/ROADMAP/ARCHITECTURE。
+- 一个提交聚焦一件事；同时更新相关 README/ROADMAP/ARCHITECTURE/CHANGELOG。
 - 合并前本地跑 `make test`；涉及上游工具/文档变更时注明验证所用 Relink / Monster-Ports 提交或版本。
+- PR 请填写 `.github/pull_request_template.md` 的检查项；不要提交密钥、`ed25519.key`/`*.b64`、`config.ini`、存档或游戏数据。CI 会在 Linux + Windows 上运行测试与 Workbench 构建/自检。
 
 ## 文档
 
-- 用户文档：`README.md`；计划：`docs/ROADMAP.md`；设计：`docs/ARCHITECTURE.md`。
+- 用户文档：`README.md`；计划：`docs/ROADMAP.md`；设计：`docs/ARCHITECTURE.md`；变更：`CHANGELOG.md`。
 - 里程碑/验证记录放 `docs/evidence/`，注明使用的 Relink / Monster-Ports 版本、命令、结果与未验证项。
 
 ## 安全/信任
 
+- 漏洞与敏感问题请按 [SECURITY.md](SECURITY.md) 私下报告，不要在公开 issue 中贴密钥、存档、日志中的敏感路径或未公开漏洞细节。
 - RM mod 具有宿主 API 权限（可读写存档、钩子、内容注册等）；工具默认只做静态检查/打包，不执行不可信 WASM/Native 代码。
 - 未来“运行/测试”功能必须由用户显式触发，并提示只使用可信模组；不要自动执行下载来的 mod。

@@ -1122,7 +1122,7 @@ python3 -B -m rmtool ci init .work/tutorial/ci-nogit --mod-path . --out rm-mod.y
 
 ### 7.5 自动配置 CI 签名密钥与 secrets（`ci keys` / `ci secrets`）
 
-> 需要 Python `cryptography`（`ci keys` 与 `ci secrets set` 校验密钥对）和已登录、对目标仓库有 secrets 读写权限的 `gh`；`--dry-run` 不需要 `gh`。**不要把 `ed25519.key` 或 `*.key.b64` 提交到仓库**；临时测试仓库与密钥用完即删。下面命令在真实临时仓库 `MEKCCK/rm-ci-secrets-test`（已删除）上实测，`OWNER/REPO` 换成你的仓库即可。
+> 需要 Python `cryptography`（`ci keys` 与 `ci secrets set` 校验密钥对）和已登录、对目标仓库有 secrets 读写权限的 `gh`；`--dry-run` 不需要 `gh`。**不要把 `ed25519.key` 或 `*.key.b64` 提交到仓库**；临时测试仓库与密钥用完即删。下面命令在真实临时仓库 `OWNER/rm-ci-secrets-test`（已删除）上实测，`OWNER/REPO` 换成你的仓库即可。
 
 ```sh
 # 1) 生成 Ed25519 密钥对：ed25519.key/.pub + 单行 base64 的 ed25519.key.b64/.pub.b64
@@ -1148,21 +1148,21 @@ python3 -B -m rmtool ci secrets --repo OWNER/REPO --revoke
 $ python3 -B -m rmtool ci keys --out .work/tmp/real-secrets/keys --json
 {"ok": true, "mode": "keys", "fingerprint": "e3ec23c9dbbbbab1a6fb100e8ea029edd85c7a6cab1e7c962d4dba7eb31aaec8", ...}
 
-$ python3 -B -m rmtool ci secrets --repo MEKCCK/rm-ci-secrets-test --key-dir .work/tmp/real-secrets/keys --json
+$ python3 -B -m rmtool ci secrets --repo OWNER/rm-ci-secrets-test --key-dir .work/tmp/real-secrets/keys --json
 {"ok": true, "action": "set", "set": ["RM_SIGNING_KEY_B64", "RM_PUBLIC_KEY_B64"], "verified": true,
  "state": "configured", "present": ["RM_SIGNING_KEY_B64", "RM_PUBLIC_KEY_B64"], "missing": [], ...}
 
-$ python3 -B -m rmtool ci secrets --repo MEKCCK/rm-ci-secrets-test --status
-repository: MEKCCK/rm-ci-secrets-test
+$ python3 -B -m rmtool ci secrets --repo OWNER/rm-ci-secrets-test --status
+repository: OWNER/rm-ci-secrets-test
   RM_SIGNING_KEY_B64: present (updated 2026-12-30T13:23:47Z)
   RM_PUBLIC_KEY_B64: present (updated 2026-12-30T13:23:48Z)
   signing state: configured (both secrets are set; signed workflow runs sign and verify archives)
 
-$ python3 -B -m rmtool ci secrets --repo MEKCCK/rm-ci-secrets-test --key-dir .work/tmp/real-secrets/keys2 --json
+$ python3 -B -m rmtool ci secrets --repo OWNER/rm-ci-secrets-test --key-dir .work/tmp/real-secrets/keys2 --json
 {"ok": true, "action": "set", "fingerprint": "ab7fc53a653f4d5b55ea045d6267a34c21690316404e888861bbb7f4cd0e1865",
  "set": ["RM_SIGNING_KEY_B64", "RM_PUBLIC_KEY_B64"], "verified": true, "state": "configured", ...}
 
-$ python3 -B -m rmtool ci secrets --repo MEKCCK/rm-ci-secrets-test --revoke --json
+$ python3 -B -m rmtool ci secrets --repo OWNER/rm-ci-secrets-test --revoke --json
 {"ok": true, "action": "revoke", "deleted": ["RM_SIGNING_KEY_B64", "RM_PUBLIC_KEY_B64"], "failed": [],
  "already_absent": [], "verified": true, "state": "absent", "present": [], "warnings": ["existing signatures ... remain valid ..."], ...}
 ```

@@ -1,0 +1,28 @@
+# 变更记录 / Changelog
+
+本文件记录 `MHGUXX-RM-Tools` 的公开里程碑；详细证据见 `docs/evidence/`、完整功能见 `README.md`、计划见 `docs/ROADMAP.md`。
+
+## 0.1.0 — 2026-12-30/31（首个公开预览）
+
+**定位**：只服务 `MHGUXX-Relink` **Runtime Mods（RM API）** 的模组开发工具链（CLI + Workbench；不含 Forge/MHguSDK，不含资产/模型编辑器，不含游戏数据）。
+
+### 新增 / 完成
+
+- **CLI 核心**：`doctor/info/new/list/check/audit/pack/api/catalog/inspect/ports/explain/locale/content/preset`；`rmtool` 统一入口、`--json` 可脚本化输出、透传上游 SDK 工具；`pack keygen`/签名/验签/索引/安装/发行包装。
+- **依赖/加载计划**：`deps`/`load-plan`/`explain`/`presets` 对齐 Relink 六类依赖段（`dependencies`/`optional_dependencies`/`conflicts`/`recommends`/`suggests`/`soft_conflicts`）、`[mod] provides` 别名、多 provider、advisory 不失败、环参与者+边、`--dot` 导出。
+- **内容构建器**：`content new`/`batch` 支持 `item`/`armor`/`weapon`/静态与 `custom=true` 风格、`quest`/`map`/`monster`/`recipe` 元数据与原生 `map`/`quest`/`recipe`、`amulet` 原生 bundle、`effect_preset`/`trait_preset`、护甲/原生武器 `effects`/`traits` 绑定、`town` 自定义村庄（`towns` 批次 + 资源预检）。原生 `monster`/独立 `controller` 仍手写并记录阻塞。
+- **发布/签名/CI**：`release --with-index`/索引签名、`release --archive` 确定性归档 + `SHA256SUMS` + `--verify-archive`、`ci init --sign` 可执行 Ed25519 工作流、`ci keys`/`ci secrets`（set/status/revoke/dry-run/JSON，base64 仅 stdin、脱敏）、真实 GitHub Actions 三态/轮换/吊销验证。
+- **分发/共存**：`index`/`install`（路径/哈希/签名/安装后复检）、`coexist` 只读 Forge 产物/旧 SDK 提示、`rmod_*` 静态检查包装、示例与模板（14 模板 + 28 预设 + `examples/tiers-demo`）。
+- **RM Workbench**：C++17/ImGui 1.92.8/SDL3；15 标签（清单/检查/加载计划/审计/体检/源码/本地化/构建/打包/API 目录/移植工具/运行/诊断/发布/共存）、深/浅色设计系统、源码编辑（撤销重做/查找/跳行/复制/行号+语法高亮预览）、依赖图（环/别名/冲突/建议）、工作区总览、发布归档/校验、共存只读页、Builder 字段、Ports 表单、API Catalog、安全安装、Run/日志。
+- **安全/审计**：本地密钥/凭据不入库；CI 仅安装 `cryptography`；`--sign` 无 secret 回落 warning、单 secret fail-fast；`ci secrets` 输出去敏；`--verify-archive` 只保证内部完整性（身份仍靠 pin 公钥签名验证）。
+
+### 验证（公开前）
+
+- 单元测试：**727 tests**（Linux/Windows × Python 3.10/3.12/3.13；默认 46 skipped；`MHGUXX_RELINK` 下 727 OK）。
+- Workbench：Linux/Windows 构建 + `--self-test*`（含 `find=ok`/`graph=ok`/`editor=ok`/`archive=ok` 等）；Linux 离屏截图/QA 注入。
+- Relink 侧独立验证：`make ci`（`test-runtime-mod` 2650×2、native-ABI v17/992B、docs-links、license-bundle）与 `test-gu-content`。
+- 真实上游对照：Relink `090755ba`/`03aa086a`（20 examples、67 exports/195 WASM imports/193 lua API）；`rmod_check` 0/0、`mhgu.lua` mock host（Lua 5.5.1 & LuaJIT）；`ci` 真实临时仓库已删。
+
+### 已知限制
+
+见 `README.md`「后续计划」与 `docs/ROADMAP.md`「仍待做」：Windows/macOS 真机交互、`--with-index`/签名归档 UI、town native 旅行 UI/Workbench 表单、`item` 绑定（后端不支持）、模板 provider、原生 monster/独立 controller、真实游戏内验收等。

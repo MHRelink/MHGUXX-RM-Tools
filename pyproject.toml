@@ -9,7 +9,28 @@ description = "MHGUXX-Relink Runtime Mods (RM API) authoring tools"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MulanPSL-2.0" }
+authors = [{ name = "MHGUXX-Relink contributors" }]
+keywords = ["mhgu", "monster-hunter-generations-ultimate", "runtime-mods", "modding-tools", "mhgu-relink"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "License :: OSI Approved :: Mulan Permissive Software License v2 (MulanPSL-2.0)",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Build Tools",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/MHRelink/MHGUXX-Relink"
+Repository = "https://github.com/MHRelink/MHGUXX-RM-Tools"
+Issues = "https://github.com/MHRelink/MHGUXX-RM-Tools/issues"
+Changelog = "https://github.com/MHRelink/MHGUXX-RM-Tools/blob/main/CHANGELOG.md"
 
 [project.scripts]
 rmtool = "rmtool.cli:main"
