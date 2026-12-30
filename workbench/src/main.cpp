@@ -172,7 +172,8 @@ enum TabId : int {
     TabDiagnostics = 12,
     TabRelease = 13,
     TabCoexist = 14,
-    kTabCount = 15,
+    TabAgent = 15,
+    kTabCount = 16,
 };
 
 // Cross-mod workspace overview (Diagnostics > Workspace overview).  One row per
@@ -345,6 +346,28 @@ struct AppState {
     std::string coexist_output;
     std::string coexist_root;
     int coexist_exit_code = -1;
+    // Agent / MCP tab (TabAgent; read-only default; --allow-write opt-in).
+    bool agent_allow_write = false;
+    std::string agent_root;
+    std::string agent_note;
+    bool agent_manifest_loaded = false;
+    bool agent_manifest_ok = false;
+    int agent_manifest_code = -1;
+    std::string agent_manifest_error;
+    json agent_manifest_result;
+    bool agent_config_loaded = false;
+    bool agent_config_ok = false;
+    int agent_config_code = -1;
+    std::string agent_config_error;
+    std::string agent_config_text;
+    std::string agent_config_command;
+    json agent_config_result;
+    bool agent_probe_requested = false;
+    bool agent_probe_ran = false;
+    bool agent_probe_ok = false;
+    int agent_probe_code = -1;
+    std::string agent_probe_error;
+    json agent_probe_result;
     // Cross-mod overview (Diagnostics > Workspace overview) and sub-page state:
     // 0 = workspace overview, 1 = selected mod diagnostics.
     OverviewState overview;
@@ -1427,6 +1450,21 @@ void scan_mods(AppState& state) {
     state.coexist_output.clear();
     state.coexist_root.clear();
     state.coexist_exit_code = -1;
+    // Agent config/root follow the workspace; manifest is workspace-independent
+    // and stays cached. Probe result is tied to the selected workspace/root.
+    state.agent_root = state.workspace;
+    state.agent_config_loaded = false;
+    state.agent_config_ok = false;
+    state.agent_config_error.clear();
+    state.agent_config_text.clear();
+    state.agent_config_command.clear();
+    state.agent_config_result = json();
+    state.agent_probe_requested = false;
+    state.agent_probe_ran = false;
+    state.agent_probe_ok = false;
+    state.agent_probe_error.clear();
+    state.agent_probe_result = json();
+    state.agent_note.clear();
     state.overview = OverviewState{};
     state.mods.clear();
     state.selected = -1;
@@ -8383,6 +8421,350 @@ bool self_test_release_complete(AppState& state, const fs::path& selftest_dir) {
     return true;
 }
 
+
+// --------------------------------------------------------------------------- agent/MCP integration (Agent tab)
+
+std::string agent_effective_root(const AppState& state) {
+    const std::string field = trim_copy(state.agent_root);
+    return field.empty() ? state.workspace : field;
+}
+
+// Append-only helper: the `agent ...` commands receive --relink/--ports
+// explicitly as arguments; clear them from the bridge copy so `run_rmtool`
+// does not prepend a second global `--relink/--ports` pair.
+rmwb::BridgeOptions agent_plain_bridge(const AppState& state) {
+    rmwb::BridgeOptions plain = state.bridge;
+    plain.relink.clear();
+    plain.ports.clear();
+    return plain;
+}
+
+std::vector<std::string> build_agent_manifest_args() { return {"agent", "manifest", "--json"}; }
+
+std::vector<std::string> build_agent_config_args(const std::string& root, const std::string& relink, const std::string& ports,
+                                                 bool allow_write, const std::string& python) {
+    std::vector<std::string> args = {"agent", "config", "--root", trim_copy(root)};
+    const std::string clean_relink = trim_copy(relink);
+    if (!clean_relink.empty()) {
+        args.push_back("--relink");
+        args.push_back(clean_relink);
+    }
+    const std::string clean_ports = trim_copy(ports);
+    if (!clean_ports.empty()) {
+        args.push_back("--ports");
+        args.push_back(clean_ports);
+    }
+    if (allow_write) args.push_back("--allow-write");
+    const std::string clean_python = trim_copy(python);
+    if (!clean_python.empty()) {
+        args.push_back("--python");
+        args.push_back(clean_python);
+    }
+    return args;
+}
+
+std::vector<std::string> build_agent_probe_args(const std::string& root, const std::string& relink, const std::string& ports) {
+    std::vector<std::string> args = {"agent", "call", "presets", "--args", "{}", "--root", trim_copy(root)};
+    const std::string clean_relink = trim_copy(relink);
+    if (!clean_relink.empty()) {
+        args.push_back("--relink");
+        args.push_back(clean_relink);
+    }
+    const std::string clean_ports = trim_copy(ports);
+    if (!clean_ports.empty()) {
+        args.push_back("--ports");
+        args.push_back(clean_ports);
+    }
+    args.push_back("--json");
+    return args;
+}
+
+struct AgentManifestSummary {
+    bool valid = false;
+    int total = 0;
+    int read_only = 0;
+    int write = 0;
+    std::string error;
+};
+
+AgentManifestSummary summarize_agent_manifest(const json& manifest) {
+    AgentManifestSummary out;
+    if (!manifest.is_object()) {
+        out.error = "manifest is not a JSON object";
+        return out;
+    }
+    if (json_string(manifest, "schema", "").empty()) {
+        out.error = "manifest is missing schema";
+        return out;
+    }
+    const json& tools = json_array_field(manifest, "tools");
+    if (!tools.is_array()) {
+        out.error = "manifest tools is not an array";
+        return out;
+    }
+    for (const auto& tool : tools) {
+        if (!tool.is_object() || json_string(tool, "name", "").empty()) continue;
+        ++out.total;
+        bool is_write = json_bool(tool, "write", false);
+        const json& annotations = json_field(tool, "annotations");
+        if (annotations.is_object() && annotations.contains("readOnlyHint") && annotations["readOnlyHint"].is_boolean() &&
+            !annotations["readOnlyHint"].get<bool>())
+            is_write = true;
+        if (is_write) ++out.write;
+        else ++out.read_only;
+    }
+    out.valid = out.total > 0;
+    if (!out.valid) out.error = "manifest has no tools";
+    return out;
+}
+
+// Reconstruct the copyable `python -B -m rmtool mcp ...` command from the
+// `agent config` JSON (`mcpServers.<name>.{command,args}`).  Empty when the
+// config shape is unexpected.
+std::string agent_config_command_preview(const json& config) {
+    if (!config.is_object()) return {};
+    const json& servers = json_field(config, "mcpServers");
+    if (!servers.is_object() || servers.empty()) return {};
+    const json& server = servers.begin().value();
+    if (!server.is_object()) return {};
+    const std::string command = json_string(server, "command", "");
+    if (command.empty()) return {};
+    std::vector<std::string> argv = {command};
+    for (const auto& item : json_array_field(server, "args")) {
+        if (item.is_string()) argv.push_back(item.get<std::string>());
+    }
+    return format_command_line(argv);
+}
+
+bool run_agent_manifest(AppState& state) {
+    state.agent_manifest_loaded = true;
+    state.agent_manifest_ok = false;
+    state.agent_manifest_error.clear();
+    state.agent_manifest_code = -1;
+    state.agent_manifest_result = json();
+    json result;
+    int code = -1;
+    std::string error;
+    if (!rmwb::run_rmtool_json(agent_plain_bridge(state), build_agent_manifest_args(), result, code, error)) {
+        state.agent_manifest_error = error.empty() ? "agent manifest failed" : error;
+        state.status = "agent manifest failed";
+        append_log(state, "[agent] manifest failed: " + state.agent_manifest_error);
+        return false;
+    }
+    state.agent_manifest_code = code;
+    state.agent_manifest_result = result;
+    const AgentManifestSummary summary = summarize_agent_manifest(result);
+    state.agent_manifest_ok = code == 0 && summary.valid;
+    if (!state.agent_manifest_ok) {
+        state.agent_manifest_error = summary.error.empty() ? ("agent manifest exited " + std::to_string(code)) : summary.error;
+        state.status = "agent manifest failed";
+        append_log(state, "[agent] manifest failed: " + state.agent_manifest_error);
+        return false;
+    }
+    state.status = "agent manifest OK";
+    append_log(state, "[agent] manifest: " + std::to_string(summary.total) + " tools (" + std::to_string(summary.read_only) +
+                          " read-only, " + std::to_string(summary.write) + " write; write tools need --allow-write)");
+    return true;
+}
+
+bool run_agent_config(AppState& state) {
+    state.agent_config_loaded = true;
+    state.agent_config_ok = false;
+    state.agent_config_error.clear();
+    state.agent_config_code = -1;
+    state.agent_config_result = json();
+    state.agent_config_text.clear();
+    state.agent_config_command.clear();
+    const std::string root = agent_effective_root(state);
+    const std::string python = state.bridge.python.empty() ? rmwb::default_python() : state.bridge.python;
+    const std::vector<std::string> args =
+        build_agent_config_args(root, state.bridge.relink, state.bridge.ports, state.agent_allow_write, python);
+    json result;
+    int code = -1;
+    std::string error;
+    if (!rmwb::run_rmtool_json(agent_plain_bridge(state), args, result, code, error)) {
+        state.agent_config_error = error.empty() ? "agent config failed" : error;
+        state.status = "agent config failed";
+        append_log(state, "[agent] config failed: " + state.agent_config_error);
+        return false;
+    }
+    state.agent_config_code = code;
+    state.agent_config_result = result;
+    const json& servers = json_field(result, "mcpServers");
+    const std::string command = agent_config_command_preview(result);
+    state.agent_config_ok = code == 0 && servers.is_object() && !servers.empty() && !command.empty();
+    if (!state.agent_config_ok) {
+        state.agent_config_error = "agent config returned no mcpServers command";
+        if (!error.empty()) state.agent_config_error = error;
+        state.status = "agent config failed";
+        append_log(state, "[agent] config failed: " + state.agent_config_error);
+        return false;
+    }
+    state.agent_config_text = result.dump(2);
+    state.agent_config_command = command;
+    state.status = "agent config OK";
+    append_log(state, "[agent] config: root=" + root + (state.agent_allow_write ? " (write tools allowed)" : " (read-only)") +
+                          "\n[agent] command: " + command);
+    return true;
+}
+
+bool run_agent_probe(AppState& state) {
+    state.agent_probe_ran = true;
+    state.agent_probe_ok = false;
+    state.agent_probe_error.clear();
+    state.agent_probe_code = -1;
+    state.agent_probe_result = json();
+    const std::string root = agent_effective_root(state);
+    const std::vector<std::string> args = build_agent_probe_args(root, state.bridge.relink, state.bridge.ports);
+    json result;
+    int code = -1;
+    std::string error;
+    if (!rmwb::run_rmtool_json(agent_plain_bridge(state), args, result, code, error)) {
+        state.agent_probe_error = error.empty() ? "agent call probe failed" : error;
+        state.status = "agent probe failed";
+        append_log(state, "[agent] probe failed: " + state.agent_probe_error);
+        return false;
+    }
+    state.agent_probe_code = code;
+    state.agent_probe_result = result;
+    state.agent_probe_ok = code == 0 && result.is_object() && json_bool(result, "ok", false);
+    if (!state.agent_probe_ok) {
+        state.agent_probe_error = result.is_object() && result.contains("error") && result["error"].is_string()
+                                      ? result["error"].get<std::string>()
+                                      : ("agent call presets exited " + std::to_string(code));
+        state.status = "agent probe failed";
+        append_log(state, "[agent] probe failed: " + state.agent_probe_error);
+        return false;
+    }
+    state.status = "agent probe OK";
+    append_log(state, "[agent] probe: agent call presets OK (read-only, envelope ok)");
+    return true;
+}
+
+void copy_agent_config(AppState& state) {
+    if (!state.agent_config_ok || state.agent_config_text.empty()) {
+        state.agent_note = tr("Generate the MCP config first.", "请先生成 MCP 配置。");
+        append_log(state, "[agent] copy config skipped: no config yet");
+        return;
+    }
+    ImGui::SetClipboardText(state.agent_config_text.c_str());
+    state.agent_note = tr("MCP config copied to clipboard.", "已复制 MCP 配置到剪贴板。");
+    append_log(state, "[agent] copied MCP config");
+}
+
+void copy_agent_command(AppState& state) {
+    if (!state.agent_config_ok || state.agent_config_command.empty()) {
+        state.agent_note = tr("Generate the MCP config first.", "请先生成 MCP 配置。");
+        append_log(state, "[agent] copy command skipped: no config yet");
+        return;
+    }
+    ImGui::SetClipboardText(state.agent_config_command.c_str());
+    state.agent_note = tr("MCP command copied to clipboard.", "已复制 MCP 启动命令到剪贴板。");
+    append_log(state, "[agent] copied MCP command");
+}
+
+bool self_test_agent_pure() {
+    auto fail = [](const char* message) {
+        std::fprintf(stderr, "self-test: agent: %s\n", message);
+        return false;
+    };
+    const auto readonly_args = build_agent_config_args("/ws", "/relink", "/ports", false, "python3");
+    if (readonly_args.size() < 8 || readonly_args[0] != "agent" || readonly_args[1] != "config" || readonly_args[2] != "--root" ||
+        readonly_args[3] != "/ws" || std::find(readonly_args.begin(), readonly_args.end(), "--allow-write") != readonly_args.end() ||
+        std::find(readonly_args.begin(), readonly_args.end(), "--relink") == readonly_args.end() ||
+        std::find(readonly_args.begin(), readonly_args.end(), "--ports") == readonly_args.end() ||
+        readonly_args[readonly_args.size() - 2] != "--python" || readonly_args.back() != "python3")
+        return fail("config argv mismatch");
+    const auto write_args = build_agent_config_args("/ws", "", "", true, "python");
+    if (std::find(write_args.begin(), write_args.end(), "--allow-write") == write_args.end() ||
+        std::find(write_args.begin(), write_args.end(), "--relink") != write_args.end() ||
+        std::find(write_args.begin(), write_args.end(), "--ports") != write_args.end())
+        return fail("config argv --allow-write/empty relink mismatch");
+    const auto probe_args = build_agent_probe_args("/ws", "/relink", "");
+    if (probe_args.size() < 8 || probe_args[0] != "agent" || probe_args[1] != "call" || probe_args[2] != "presets" ||
+        probe_args[3] != "--args" || probe_args[4] != "{}" || std::find(probe_args.begin(), probe_args.end(), "--json") == probe_args.end())
+        return fail("probe argv mismatch");
+    const json config = json::parse(R"JSON({"mcpServers":{"mhgu-rm-tools":{"command":"python3","args":["-B","-m","rmtool","mcp","--root","/ws"]}}})JSON");
+    if (agent_config_command_preview(config) != "python3 -B -m rmtool mcp --root /ws") return fail("config command preview mismatch");
+    if (!agent_config_command_preview(json::object()).empty() ||
+        !agent_config_command_preview(json::parse(R"JSON({"mcpServers":{}})JSON")).empty())
+        return fail("empty config preview must be empty");
+    const json manifest = json::parse(R"JSON({"schema":"rmtool-agent-manifest/1","tools":[
+        {"name":"catalog","write":false,"annotations":{"readOnlyHint":true}},
+        {"name":"check","write":false},
+        {"name":"release","write":true,"annotations":{"readOnlyHint":false}},
+        {"name":"index","annotations":{"readOnlyHint":false}},
+        {"bad":true}]})JSON");
+    const AgentManifestSummary summary = summarize_agent_manifest(manifest);
+    if (!summary.valid || summary.total != 4 || summary.read_only != 2 || summary.write != 2) return fail("manifest summary mismatch");
+    if (summarize_agent_manifest(json::object()).valid) return fail("invalid manifest must not validate");
+    if (summarize_agent_manifest(json::parse(R"JSON({"schema":"x","tools":[]})JSON")).valid) return fail("empty tools must not validate");
+    return true;
+}
+
+bool self_test_agent(AppState& state, const fs::path& selftest_dir) {
+    if (!self_test_agent_pure()) return false;
+    auto fail = [](const char* message) {
+        std::fprintf(stderr, "self-test: agent: %s\n", message);
+        return false;
+    };
+    std::error_code ec;
+    fs::create_directories(selftest_dir, ec);
+    const std::string root = selftest_dir.u8string();
+    const std::string saved_root = state.agent_root;
+    const bool saved_allow = state.agent_allow_write;
+    const std::string saved_status = state.status;
+    state.agent_root = root;
+    state.agent_allow_write = false;
+    state.agent_manifest_loaded = false;
+    state.agent_config_loaded = false;
+    if (!run_agent_manifest(state)) return fail("manifest run failed");
+    const AgentManifestSummary summary = summarize_agent_manifest(state.agent_manifest_result);
+    if (!summary.valid || summary.total < 15 || summary.read_only < 10 || summary.write < 3) return fail("manifest tool counts unexpected");
+    bool has_catalog = false, has_check = false, has_release = false, has_index_verify = false;
+    for (const auto& tool : json_array_field(state.agent_manifest_result, "tools")) {
+        const std::string name = tool.is_object() ? json_string(tool, "name", "") : std::string();
+        if (name == "catalog") has_catalog = true;
+        if (name == "check") has_check = true;
+        if (name == "release") has_release = true;
+        if (name == "index_verify") has_index_verify = true;
+    }
+    if (!has_catalog || !has_check || !has_release || !has_index_verify) return fail("manifest missing expected tools");
+    if (!run_agent_config(state)) return fail("config run failed");
+    if (!state.agent_config_ok || state.agent_config_text.empty() || state.agent_config_command.find("mcp") == std::string::npos ||
+        state.agent_config_command.find("--allow-write") != std::string::npos || state.agent_config_command.find("--root") == std::string::npos)
+        return fail("read-only config mismatch");
+    if (!run_agent_probe(state)) return fail("read-only probe failed");
+    if (!state.agent_probe_ok || !state.agent_probe_result.is_object() || !json_bool(state.agent_probe_result, "ok", false))
+        return fail("probe envelope mismatch");
+    state.agent_allow_write = true;
+    state.agent_config_loaded = false;
+    if (!run_agent_config(state)) return fail("write config run failed");
+    if (!state.agent_config_ok || state.agent_config_command.find("--allow-write") == std::string::npos)
+        return fail("--allow-write missing from write config");
+    state.agent_allow_write = false;
+    state.agent_config_loaded = false;
+    if (!run_agent_config(state)) return fail("read-only config re-run failed");
+    // Write tools must be refused without --allow-write and must not create output.
+    const fs::path denied_dir = selftest_dir / "agent-denied";
+    const fs::path args_path = selftest_dir / "agent-denied-args.json";
+    const json deny_args = {{"mod_id", "agent-denied"}, {"dest", denied_dir.u8string()}};
+    if (!write_text_file(args_path, deny_args.dump())) return fail("cannot write agent deny args fixture");
+    std::string output;
+    int code = -1;
+    std::string error;
+    const std::vector<std::string> deny_argv = {"agent", "call", "new", "--args-file", args_path.u8string(), "--root", root, "--json"};
+    if (!rmwb::run_rmtool(agent_plain_bridge(state), deny_argv, output, code, error)) return fail("deny call did not run");
+    if (code != 2 || output.find("allow-write") == std::string::npos) return fail("write tool without --allow-write must be refused with exit 2");
+    if (fs::exists(denied_dir, ec)) return fail("refused write tool created output");
+    fs::remove(args_path, ec);
+    fs::remove_all(denied_dir, ec);
+    state.agent_root = saved_root;
+    state.agent_allow_write = saved_allow;
+    state.status = saved_status;
+    return true;
+}
+
 int self_test(AppState& state) {
     if (state.bridge.relink.empty() || !fs::is_directory(fs::u8path(state.bridge.relink))) {
         std::fprintf(stderr, "self-test: --relink must point at a MHGUXX-Relink checkout\n");
@@ -10553,12 +10935,18 @@ int self_test(AppState& state) {
     // `archive_sign=ok`; older tokens/order stay unchanged.
     if (!self_test_release_complete(state, selftest_dir)) return 1;
 
+    // Agent/MCP (external AI agent access): manifest/config/read-only probe +
+    // write-policy gate (`agent call new` refused without --allow-write).
+    // The new token `agent=ok` is appended after `index_verify=ok`; older
+    // tokens/order stay unchanged.
+    if (!self_test_agent(state, selftest_dir)) return 1;
+
     fs::remove_all(selftest_dir, ec);
     const std::string ports_suffix = state.bridge.ports.empty()
         ? std::string()
         : (" ports=" + std::to_string(ports_count) + " ports_check=ok ports_render=ok ports_cmd=ok");
     std::printf(
-        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok builder=ok api_matches=%zu explain=ok locale=ok %s %s %s%s %s builder_fields=ok coexist=ok overview=ok editor=ok highlight=ok graph=ok find=ok archive=ok archive_sign=ok release_pack=ok index_verify=ok\n",
+        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok builder=ok api_matches=%zu explain=ok locale=ok %s %s %s%s %s builder_fields=ok coexist=ok overview=ok editor=ok highlight=ok graph=ok find=ok archive=ok archive_sign=ok release_pack=ok index_verify=ok agent=ok\n",
         state.mods.size(),
         relative_label(state, state.mods[chosen]).c_str(),
         state.catalog["hooks"].size(),
@@ -17384,7 +17772,7 @@ void compute_tab_badges(const AppState& state, TabBadge out[kTabCount]) {
     }
 }
 
-// Custom pill tab strip: 15 tabs in visual order (== TabId == `--tab N`), with
+// Custom pill tab strip: 16 tabs in visual order (== TabId == `--tab N`), with
 // badges, hover/selected styling and automatic wrapping on narrow windows.
 // Returns the clicked tab index, or -1.  Layout advances below the bar.
 int draw_tab_strip(AppState& state) {
@@ -17392,7 +17780,7 @@ int draw_tab_strip(AppState& state) {
         tr("Manifest", "清单"), tr("Check", "检查"), tr("Load plan", "加载计划"), tr("Audit", "审计"),
         tr("Inspect", "体检"), tr("Files", "源码"), tr("Locales", "本地化"), tr("Builder", "构建"),
         tr("Pack", "打包"), tr("API Catalog", "API 目录"), tr("Ports", "移植工具"), tr("Run", "运行"),
-        tr("Diagnostics", "诊断"), tr("Release", "发布"), tr("Coexist", "共存")};
+        tr("Diagnostics", "诊断"), tr("Release", "发布"), tr("Coexist", "共存"), tr("Agent", "AI 接入")};
     TabBadge badges[kTabCount];
     compute_tab_badges(state, badges);
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -17459,6 +17847,210 @@ int draw_tab_strip(AppState& state) {
     ImGui::SetCursorScreenPos(start);
     ImGui::Dummy(ImVec2(avail, total_h));
     return clicked;
+}
+
+
+// Agent / AI integration page: MCP config + tool catalog + read-only probe.
+// The page only calls the CLI (`agent manifest/config/call`); it never starts
+// an MCP server itself (external clients launch `rmtool mcp` over stdio).
+void draw_agent_tab(AppState& state) {
+    if (!state.agent_manifest_loaded) run_agent_manifest(state);
+    if (!state.agent_config_loaded) run_agent_config(state);
+    if (state.agent_probe_requested && !state.agent_probe_ran) {
+        state.agent_probe_requested = false;
+        run_agent_probe(state);
+    }
+    ImGuiStyle& style = ImGui::GetStyle();
+    const float row_h = ImGui::GetFrameHeight();
+    const AgentManifestSummary summary = summarize_agent_manifest(state.agent_manifest_result);
+    const std::string root = agent_effective_root(state);
+
+    // Status row.
+    if (state.agent_manifest_ok) {
+        ui::pill(tr("MCP stdio", "MCP stdio"), ui::g_pal.ok);
+        ImGui::SameLine();
+        ui::pill(state.agent_allow_write ? tr("writes allowed (--allow-write)", "允许写操作（--allow-write）")
+                                         : tr("read-only (default)", "默认只读"),
+                 state.agent_allow_write ? ui::g_pal.warn : ui::g_pal.ok);
+        ImGui::SameLine();
+        ui::pill((std::to_string(summary.total) + tr(" tools", " 个工具")).c_str(), ui::g_pal.accent);
+        ImGui::SameLine();
+        ui::hint_after_pill((std::to_string(summary.read_only) + tr(" read-only / ", " 只读 / ") + std::to_string(summary.write) +
+                             tr(" write", " 写")).c_str());
+    } else {
+        ui::pill(tr("MCP unavailable", "MCP 不可用"), ui::g_pal.err);
+        ImGui::SameLine();
+        ui::hint_after_pill(state.agent_manifest_error.empty() ? tr("agent manifest failed", "agent manifest 失败")
+                                                               : state.agent_manifest_error.c_str());
+    }
+
+    // Toolbar row: refresh / copy buttons.
+    const char* refresh_label = tr("Refresh manifest & config", "刷新清单与配置");
+    const char* copy_cfg_label = tr("Copy MCP config", "复制 MCP 配置");
+    const char* copy_cmd_label = tr("Copy MCP command", "复制 MCP 启动命令");
+    if (ui::primary_button(refresh_label, ImVec2(ui::button_width(refresh_label), row_h))) {
+        state.agent_manifest_loaded = false;
+        state.agent_config_loaded = false;
+        run_agent_manifest(state);
+        run_agent_config(state);
+        state.agent_note.clear();
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", tr("Run `rmtool agent manifest --json` and `rmtool agent config` for the current root / Relink / write setting. Read-only.",
+                                   "按当前根目录 / Relink / 写权限重新运行 `rmtool agent manifest --json` 与 `rmtool agent config`。只读。"));
+    }
+    ImGui::SameLine();
+    if (ui::secondary_button(copy_cfg_label, ImVec2(ui::button_width(copy_cfg_label), row_h))) copy_agent_config(state);
+    ImGui::SameLine();
+    if (ui::secondary_button(copy_cmd_label, ImVec2(ui::button_width(copy_cmd_label), row_h))) copy_agent_command(state);
+    ImGui::SameLine();
+    if (ImGui::Checkbox(tr("Allow writes (--allow-write)", "允许写操作（--allow-write）"), &state.agent_allow_write)) {
+        state.agent_config_loaded = false;
+        state.agent_note = state.agent_allow_write
+                               ? tr("Write tools enabled in the generated config; restart the MCP client to apply.",
+                                    "生成的配置已启用写工具；请重启 MCP 客户端生效。")
+                               : tr("Back to read-only generated config.", "已恢复只读生成配置。");
+        run_agent_config(state);
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", tr("Default off: read-only tools only. When on, the generated MCP config passes --allow-write so write tools "
+                                   "(new/content_*/release/index/ci_init/pack/install) are enabled; paths must stay under --root and the client should ask for approval first.",
+                                   "默认关闭：仅只读工具。开启后生成的 MCP 配置带 --allow-write，写工具（new/content_*/release/index/ci_init/pack/install）才可用；路径必须在 --root 内，客户端应先征得确认。"));
+    }
+
+    // Root field row.
+    ui::path_caption("", tr("Authorized root (--root): ", "授权根目录（--root）: "));
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(520.0f);
+    ImGui::InputTextWithHint("##agent-root", tr("workspace (default): path every agent tool argument must stay inside", "默认工作区：Agent 工具的所有路径参数都必须位于其中"),
+                             &state.agent_root);
+    if (ImGui::IsItemDeactivatedAfterEdit()) {
+        state.agent_config_loaded = false;
+        run_agent_config(state);
+    }
+    ImGui::SameLine();
+    ui::hint_after_pill(tr("all file-path arguments are confined to this root; symlinks are resolved first", "所有文件路径参数限制在该根目录内；先解析符号链接"));
+    ui::toolbar_hint(tr("external AI agents connect over MCP stdio · read-only by default · --allow-write opt-in · no shell / no arbitrary file IO",
+                        "外部 AI Agent 通过 MCP stdio 接入 · 默认只读 · 写入需显式 --allow-write · 不执行 shell / 不提供任意文件 IO"));
+
+    // Config section.
+    ui::section(tr("MCP config (mcpServers JSON)", "MCP 配置（mcpServers JSON）"), "rmtool agent config");
+    if (!state.agent_config_ok) {
+        ui::card_begin("agent-config-error");
+        ImGui::PushStyleColor(ImGuiCol_Text, ui::g_pal.err);
+        const std::string message = state.agent_config_error.empty() ? tr("agent config failed; see log.", "agent config 失败；见日志。")
+                                                                     : state.agent_config_error;
+        ImGui::TextWrapped("%s: %s", tr("error", "错误"), message.c_str());
+        ImGui::PopStyleColor();
+        ui::card_end();
+    } else {
+        ascii_code_box("agent-config-json", state.agent_config_text, 128.0f);
+        if (!state.agent_config_command.empty()) {
+            ui::path_caption(state.agent_config_command, tr("Command: ", "启动命令: "));
+        }
+        if (!state.agent_note.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ui::g_pal.ok);
+            ImGui::TextUnformatted(state.agent_note.c_str());
+            ImGui::PopStyleColor();
+        }
+        ImGui::TextWrapped("%s",
+                           tr("Paste this JSON into an MCP client (Claude Desktop / Cursor / DeepSeek Harness / any MCP stdio client; key `mcpServers`), "
+                              "or run the command above manually. The Workbench only generates the config; an external agent starts `rmtool mcp` itself.",
+                              "把这段 JSON 粘贴到 MCP 客户端（Claude Desktop / Cursor / DeepSeek Harness / 任意 MCP stdio 客户端；键名 `mcpServers`），"
+                              "或手动运行上面的命令。Workbench 只生成配置；由外部 Agent 自行启动 `rmtool mcp`。"));
+    }
+
+    // Tools table.
+    ui::section(tr("Tools exposed to agents", "暴露给 Agent 的工具"), "rmtool agent manifest --json · read-only default");
+    if (!state.agent_manifest_ok) {
+        ui::card_begin("agent-tools-error");
+        ImGui::PushStyleColor(ImGuiCol_Text, ui::g_pal.err);
+        ImGui::TextWrapped("%s: %s", tr("error", "错误"),
+                           state.agent_manifest_error.empty() ? tr("agent manifest failed; see log.", "agent manifest 失败；见日志。")
+                                                              : state.agent_manifest_error.c_str());
+        ImGui::PopStyleColor();
+        ui::card_end();
+    } else {
+        if (ImGui::BeginTable("agent-tools", 3, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
+                                                      ImGuiTableFlags_SizingStretchProp, ImVec2(0.0f, 170.0f))) {
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableSetupColumn(tr("Tool", "工具"), ImGuiTableColumnFlags_WidthFixed, 150.0f);
+            ImGui::TableSetupColumn(tr("Access", "权限"), ImGuiTableColumnFlags_WidthFixed, 92.0f);
+            ImGui::TableSetupColumn(tr("Description", "说明"), ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableHeadersRow();
+            for (const auto& tool : json_array_field(state.agent_manifest_result, "tools")) {
+                if (!tool.is_object()) continue;
+                const std::string name = json_string(tool, "name", "");
+                if (name.empty()) continue;
+                bool is_write = json_bool(tool, "write", false);
+                const json& annotations = json_field(tool, "annotations");
+                if (annotations.is_object() && annotations.contains("readOnlyHint") && annotations["readOnlyHint"].is_boolean() &&
+                    !annotations["readOnlyHint"].get<bool>())
+                    is_write = true;
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(name.c_str());
+                ImGui::TableNextColumn();
+                ImGui::PushStyleColor(ImGuiCol_Text, is_write ? ui::g_pal.warn : ui::g_pal.ok);
+                ImGui::TextUnformatted(is_write ? tr("write*", "写*") : tr("read-only", "只读"));
+                ImGui::PopStyleColor();
+                ImGui::TableNextColumn();
+                ImGui::TextUnformatted(clip_output(json_string(tool, "description", ""), 160).c_str());
+            }
+            ImGui::EndTable();
+        }
+        ImGui::TextWrapped("%s", tr("* write tools require `--allow-write` in the MCP server config and a destination under `--root`; they are refused with a policy error otherwise.",
+                                   "* 写工具需要 MCP 服务启动参数 `--allow-write` 且目标位于 `--root` 内；否则以策略错误拒绝。"));
+    }
+
+    // Read-only probe.
+    ui::section(tr("Read-only probe", "只读探针"), "rmtool agent call presets --args '{}' --json");
+    const char* probe_label = tr("Run read-only probe (agent call presets)", "运行只读探针（agent call presets）");
+    if (ui::secondary_button(probe_label, ImVec2(ui::button_width(probe_label), row_h))) {
+        state.agent_probe_ran = false;
+        run_agent_probe(state);
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", tr("Send one read-only tool call through the same dispatcher external agents use (`agent call presets --args '{}' --json`). No files are written.",
+                                   "通过与外部 Agent 相同的分发器发送一次只读调用（`agent call presets --args '{}' --json`）。不写文件。"));
+    }
+    if (state.agent_probe_ran) {
+        ImGui::SameLine();
+        ui::pill(state.agent_probe_ok ? tr("probe OK", "探针 OK") : tr("probe failed", "探针失败"),
+                 state.agent_probe_ok ? ui::g_pal.ok : ui::g_pal.err);
+        ImGui::SameLine();
+        ui::hint_after_pill(("exit_code=" + std::to_string(state.agent_probe_code)).c_str());
+        if (state.agent_probe_ok) {
+            const std::string envelope = state.agent_probe_result.dump(2);
+            ascii_code_box("agent-probe-json", clip_output(envelope, 2400), 96.0f);
+        } else {
+            ImGui::PushStyleColor(ImGuiCol_Text, ui::g_pal.err);
+            ImGui::TextWrapped("%s: %s", tr("error", "错误"),
+                               state.agent_probe_error.empty() ? tr("probe failed; see log.", "探针失败；见日志。") : state.agent_probe_error.c_str());
+            ImGui::PopStyleColor();
+        }
+    } else {
+        ImGui::SameLine();
+        ui::hint_after_pill(tr("demonstrates the same read-only dispatcher an external agent calls; no writes", "演示外部 Agent 调用的同一只读分发器；不写文件"));
+    }
+
+    // Integration & safety notes.
+    ui::section(tr("Integration & safety", "接入说明与安全边界"), "AGENT.md · docs/AGENT-INTEGRATION.md");
+    ImGui::TextWrapped("%s",
+                       tr("1) Paste the mcpServers config into your MCP client (or hand `rmtool mcp` to a shell agent), 2) let the agent call the read-only "
+                          "tools first (catalog / templates / presets / api / explain / check / inspect / audit / deps / load_plan / locale_report / "
+                          "release_review / index_verify / coexist), 3) only enable --allow-write after reviewing the write tool set.",
+                          "1) 把 mcpServers 配置粘贴到 MCP 客户端（或把 `rmtool mcp` 交给 shell Agent）；2) 先让 Agent 调用只读工具（catalog / templates / presets / api / "
+                          "explain / check / inspect / audit / deps / load_plan / locale_report / release_review / index_verify / coexist）；3) 审阅写工具后再开启 --allow-write。"));
+    ImGui::TextWrapped("%s",
+                       tr("Boundaries: only paths under --root are accepted (symlinks resolved first); no shell, no arbitrary file read/write, no network tools; "
+                          "keys are passed as paths and never logged; write tools require --allow-write and destinations under --root; external clients must handle "
+                          "their own approval prompts. Docs: AGENT.md, docs/AGENT-INTEGRATION.md; demo client: `python3 examples/agent/mcp_client.py --self-check`.",
+                          "边界：仅接受 --root 下的路径（先解析符号链接）；不执行 shell、不提供任意文件读写、无网络工具；密钥仅传路径且不记录内容；"
+                          "写工具需要 --allow-write 且目标在 --root 内；外部客户端需自行处理审批提示。文档：AGENT.md、docs/AGENT-INTEGRATION.md；示例客户端：`python3 examples/agent/mcp_client.py --self-check`。"));
+    ui::path_caption(tr("Other clients: any MCP stdio client can launch `rmtool mcp --root <dir> [--relink <checkout>] [--allow-write]`; shell agents can call `rmtool agent call TOOL --args JSON --json` without MCP.",
+                        "其他客户端：任意 MCP stdio 客户端都可启动 `rmtool mcp --root <dir> [--relink <checkout>] [--allow-write]`；shell Agent 可不经 MCP 直接调用 `rmtool agent call TOOL --args JSON --json`。"),
+                   "");
 }
 
 // Tab body dispatch (identical order and behavior to the old BeginTabItem
@@ -17530,6 +18122,9 @@ void draw_detail_content(AppState& state) {
             break;
         case TabCoexist:
             draw_coexist_tab(state);
+            break;
+        case TabAgent:
+            draw_agent_tab(state);
             break;
         default:
             state.active_tab = TabManifest;
@@ -17711,9 +18306,10 @@ void print_usage() {
         "  --verify-index FILE  open Release, fill 校验索引签名 with FILE and run `rmtool index-verify FILE [--sig SIG] --pub PUB --json` on startup (read-only; no Relink checkout or mod needed; combine with --index-verify-sig/--index-verify-pub)\n"
         "  --index-verify-sig FILE  prefill the detached index signature (--sig) for 校验索引签名 (empty = default <index>.sig)\n"
         "  --index-verify-pub FILE  prefill the Ed25519 public key (--pub, required) for 校验索引签名\n"
-        "  --tab NAME|N         start on a detail tab; N is the visual position 0..14 (0 manifest, 1 check, 2 load-plan, 3 audit, 4 inspect, 5 files, 6 locales, 7 builder, 8 pack, 9 catalog, 10 ports, 11 run, 12 diagnostics, 13 release, 14 coexist)\n"
-        "                       NAME: manifest check load-plan audit inspect files locales builder pack catalog ports run diagnostics release coexist\n"
-        "  --self-test          headless check of catalog + snippet insertion + checks/audit/diagnostics + release review/archive/verify/index/sign/pack-only/index-verify + pack/install/launch/builder + ports forms + editor undo/redo + syntax tokenizer + find/jump/copy helpers (no window; for CI)\n"
+        "  --agent-probe        open the Agent (AI/MCP) tab and run one read-only `rmtool agent call presets --args '{}' --json` probe on startup (no writes; for screenshots/QA)\n"
+        "  --tab NAME|N         start on a detail tab; N is the visual position 0..15 (0 manifest, 1 check, 2 load-plan, 3 audit, 4 inspect, 5 files, 6 locales, 7 builder, 8 pack, 9 catalog, 10 ports, 11 run, 12 diagnostics, 13 release, 14 coexist, 15 agent)\n"
+        "                       NAME: manifest check load-plan audit inspect files locales builder pack catalog ports run diagnostics release coexist agent (aliases: ai, mcp)\n"
+        "  --self-test          headless check of catalog + snippet insertion + checks/audit/diagnostics + release review/archive/verify/index/sign/pack-only/index-verify + agent/MCP manifest/config/read-only-probe/write-gate + pack/install/launch/builder + ports forms + editor undo/redo + syntax tokenizer + find/jump/copy helpers (no window; for CI)\n"
         "  --self-test-authoring  read-only template and dependency checks; prints `authoring self-test OK: mods=... ready=... templates=... available=... edges=... problems=...`\n"
         "  --load-plan          check all scanned mods (alias: --deps-report)\n"
         "  --graph              start Load plan in the dependency-graph view (`rmtool deps --json <workspace>`; implies --tab load-plan)\n"
@@ -18192,6 +18788,7 @@ int main(int argc, char** argv) {
     bool release_use_pack_key_demo = false;
     std::string initial_verify_index;
     bool verify_index_flag = false;
+    bool agent_probe_flag = false;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         auto next = [&](std::string& target) {
@@ -18342,6 +18939,8 @@ int main(int argc, char** argv) {
             release_use_pack_key_demo = true;
             state.release_archive = true;
             state.release_pack_only = false;
+        } else if (arg == "--agent-probe") {
+            agent_probe_flag = true;
         } else if (arg == "--verify-index") {
             if (!next(initial_verify_index)) return 2;
             verify_index_flag = true;
@@ -18370,15 +18969,16 @@ int main(int argc, char** argv) {
             else if (key == "diagnostics" || key == "diag" || key == "诊断") index = TabDiagnostics;
             else if (key == "release" || key == "发布") index = TabRelease;
             else if (key == "coexist" || key == "共存") index = TabCoexist;
+            else if (key == "agent" || key == "ai" || key == "mcp" || key == "ai 接入" || key == "ai接入" || key == "agent 接入" || key == "agent接入") index = TabAgent;
             else if (!key.empty() && std::all_of(key.begin(), key.end(), [](unsigned char c) { return std::isdigit(c); })) {
                 const int parsed = std::atoi(key.c_str());
-                // Numeric indices are visual positions (0..14), identical to the
+                // Numeric indices are visual positions (0..15), identical to the
                 // TabId values and the rendered tab order.
                 if (parsed >= 0 && parsed < kTabCount) index = parsed;
             }
             if (index < 0) {
                 std::fprintf(stderr,
-                             "rmworkbench: --tab expects 0..14 (visual order) or manifest/check/load-plan/audit/inspect/files/locales/builder/pack/catalog/ports/run/diagnostics/release/coexist\n");
+                             "rmworkbench: --tab expects 0..15 (visual order) or manifest/check/load-plan/audit/inspect/files/locales/builder/pack/catalog/ports/run/diagnostics/release/coexist/agent\n");
                 return 2;
             }
             state.active_tab = index;
@@ -18419,6 +19019,10 @@ int main(int argc, char** argv) {
     if ((verify_archive_flag || release_archive_demo || release_pack_demo || verify_index_flag) && !explicit_tab) {
         state.active_tab = TabRelease;
         state.pending_tab = TabRelease;
+    }
+    if (agent_probe_flag && !explicit_tab) {
+        state.active_tab = TabAgent;
+        state.pending_tab = TabAgent;
     }
 
     if (test_install) return rmwb::test_install();
@@ -18582,6 +19186,7 @@ int main(int argc, char** argv) {
     if (release_archive_demo) run_release_archive(state);
     if (verify_index_flag) run_index_verify(state);
     if (verify_archive_flag) run_release_verify(state);
+    if (agent_probe_flag) state.agent_probe_requested = true;
 
     // --find / --jump-line / --copy-demo: screenshot/QA state on the active
     // editor context (Manifest tab -> mod.ini, otherwise the selected Files
