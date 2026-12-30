@@ -22,9 +22,9 @@
 目标：让作者在开始写代码前/写代码时就能查清「有哪些 API、怎么写、哪里错了」。
 
 **首版已落地**：
-- `rmtool catalog [--json] [SECTION...]`：从 Relink 权威源只读提取 hooks（`rm_host_point_register`，21）、events（host.* + 命名点，23）、exports（`tools/check_host_symbols.py` AST 字面量，60）、wasm_imports（`rmod_wasm.h` 的 `RM_IMPORT`，184）、lua_api（文档 `rm.*`，183）、manifest（`mod.ini.example` 注释/可选键，21；含 `provides`）、content_fields（API 文档根字段，15）；不执行上游 Python。
+- `rmtool catalog [--json] [SECTION...]`：从 Relink 权威源只读提取 hooks（`rm_host_point_register`，21）、events（host.* + 命名点，23）、exports（`tools/check_host_symbols.py` AST 字面量，**67** @ Relink `090755ba`）、wasm_imports（`rmod_wasm.h` 的 `RM_IMPORT`，**195**）、lua_api（文档 `rm.*`，**193**）、manifest（`mod.ini.example` 注释/可选键，21；含 `provides`）、content_fields（API 文档根字段，15）；不执行上游 Python。
 - `rmtool new --template`：`lua`/`lua-hello`、`native`/`native-c`、`wasm`/`wasm-c` 委托 `rmod_new.py`；`wasm-rust` 从上游示例生成并改写 `Cargo.toml`/`mod.ini`/预构建 wasm，附带跨平台 `build.py`（Linux/Windows 均可 `python build.py`）并自动跑 `rmod_check`；另有上游 Lua 示例模板 `lua-f1`、`lua-f1-page`、`lua-ui`、`lua-events`、`lua-hit-logger`、`lua-content`（regdemo）、`lua-weapon`（mod-weapon），复制后改写 `mod.ini`/README 并自动 `rmod_check`。
-- `rmtool inspect [--json]`：静态体检（不执行 mod）：`mod.ini`/Lua 入口；WASM 二进制 imports/exports 解析、要求导出 `rmod_init`、与 catalog 动态提取的已知导入（当前 184 个）交叉核对（未知导入 warning）；Native PE/ELF/Mach-O 识别 + 可选 `llvm-nm`/`nm` 检查 `rmod_init`；AOT 文件缺失 warning。
+- `rmtool inspect [--json]`：静态体检（不执行 mod）：`mod.ini`/Lua 入口；WASM 二进制 imports/exports 解析、要求导出 `rmod_init`、与 catalog 动态提取的已知导入（当前 195 个）交叉核对（未知导入 warning）；Native PE/ELF/Mach-O 识别 + 可选 `llvm-nm`/`nm` 检查 `rmod_init`；AOT 文件缺失 warning。
 - `rmtool check --json`：包装 `rmod_check.py` 文本输出为按目标分组的 `results[].errors/warnings` + `stdout/stderr`，保留退出码；有效/无效 mod 均已实测。
 - `rmtool ports list --json`：包装 Monster-Ports `registry.py list` 为结构化 modules（module/state/maintainer/species/quest_id/era/map/rem）。
 - 测试：**648 tests**（含 8 个模板、inspect WASM/Lua/Native、check JSON、ports list/doctor/check-json/build+menu+map-port preflight、content 扩展 + style、batch + batch style、load-plan + tiers/provides/advisory、deps + tiers/provides/advisory、presets、locale、explain、release + --with-index + 索引签名、index/install + 索引验签、ci、coexist、PR 评审修复）。
@@ -56,7 +56,7 @@
   - **Ports 自定义命令**：`Run command` 按 shell 风格引号拆分后透传 `ports build/menu/map-port/run ...`（首 token 白名单；输出页内显示）；**Run 日志自动刷新/高亮**（0.75s，错误红/警告黄）；**快捷键**：F5 重载、Ctrl+S 保存、Ctrl+Enter Check、Ctrl+Shift+Enter Inspect、Ctrl+Shift+A Audit。
   - `--self-test` 扩展：keygen + signed pack/verify（`pack=signed`）、假游戏根 install、detached launch/日志；带 `--ports` 时 ports list/check/render/custom `list`（`ports_check=ok ports_render=ok ports_cmd=ok`）。
   - 日志面板、Reload、Catalog 刷新；`--self-test`（无窗口，CI 用：catalog/inspect/check/audit/pack+verify，pack 写 `.work/` 后清理）、`--screenshot PATH`（截图/回归）；不写 `imgui.ini`、不写 `/tmp`、不执行 mod 代码。
-  - 已做：Linux 双路径（系统 SDL3 / FetchContent）构建、19 mods 自检、离屏/真实显示 GUI 冒烟、截图；Linux+Windows CI 构建+自检（见 `workbench.yml`）。
+  - 已做：Linux 双路径（系统 SDL3 / FetchContent）构建、19 mods 自检（Relink #79 后 examples 为 20，含需构建资源的 `examples/town`；`--self-test-authoring` 报 `mods=20 ready=19 problems=1`，仍 rc0；详见 `evidence/2026-12-30-relink-catalog-sync.md`）、离屏/真实显示 GUI 冒烟、截图；Linux+Windows CI 构建+自检（见 `workbench.yml`）。
 - **M2 后续（未完成）**：
 - 首期界面：
   - 项目树：打开本地整合工作区（RM mod 目录 + 可选的 Monster-Ports 配方/构建输出）；显示 `mod.ini`、Lua/WASM/Native 源文件、`content.json`、资源/示例。
