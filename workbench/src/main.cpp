@@ -51,6 +51,7 @@
 #include "imgui_internal.h"  // ImGui::GetInputTextState() for reloading the editor buffer after undo/redo
 #include "undo_stack.h"
 #include "syntax_highlight.h"
+#include "editor_find.h"
 #include "dep_graph.h"
 
 namespace fs = std::filesystem;
@@ -427,6 +428,14 @@ struct AppState {
     bool manifest_highlight_view = false;
     bool manifest_active = false;
     ImGuiID manifest_id = 0;
+    // Find / jump-to-line / copy state for the Files and Manifest editors
+    // (editor_find.h). Each pane owns one; reset on file/reload/mod switches.
+    editor::FindState file_find;
+    editor::FindState manifest_find;
+    // True while a find/jump input in the Files / Manifest controls row is
+    // focused (refreshed each frame), so Ctrl+Z/Y are not hijacked from them.
+    bool file_controls_active = false;
+    bool manifest_controls_active = false;
     rmwb::LocalePanel locale;
     bool open_locale = false;
     rmwb::DepsPanel deps;
@@ -936,11 +945,181 @@ void reload_active_manifest_input(AppState& state) {
     if (ImGuiInputTextState* input = ImGui::GetInputTextState(state.manifest_id)) input->ReloadUserBufAndMoveToEnd();
 }
 
+// --------------------------------------------------------------------------- find / jump / copy state helpers
+
+// Text searched by find: the editable buffer, or the preview text for
+// read-only text files (>96KB, includes the synthetic truncation notice);
+// empty for binary/unreadable files (their placeholder must not be searched).
+const std::string& file_find_text(const AppState& state) {
+    if (state.file_editable) return state.file_edit;
+    if (file_preview_is_text(state)) return state.file_preview;
+    static const std::string kEmpty;
+    return kEmpty;
+}
+
+// Copyable content for "复制全部": the editable buffer, or the loaded bytes of
+// a read-only text file WITHOUT the synthetic truncation notice; empty for
+// binary/unreadable files (so hidden NUL/binary content can never be copied).
+const std::string& file_copy_text(const AppState& state) {
+    if (state.file_editable || file_preview_is_text(state)) return state.file_edit;
+    static const std::string kEmpty;
+    return kEmpty;
+}
+
+const std::string& manifest_find_text(const AppState& state) { return state.manifest_text; }
+const std::string& manifest_copy_text(const AppState& state) { return state.manifest_text; }
+
+// Open the find bar (Ctrl+F / toolbar button), refresh matches for `text` and
+// mirror the result in the topbar status. Keeps an existing query/current
+// match so Ctrl+F resumes the previous search; the preview scrolls to the
+// current match.
+void open_editor_find(AppState& state, editor::FindState& find, const std::string& text, const std::string& label) {
+    editor::open_find(find);
+    const std::size_t total = editor::refresh_find(find, text);
+    if (total == 0) {
+        state.status = find.query.empty() ? "find 0/0" : "find 0/0: " + find.query;
+    } else {
+        state.status = "find " + std::to_string(std::max(find.current, 0) + 1) + "/" + std::to_string(total) +
+                       (find.query.empty() ? "" : ": " + find.query);
+    }
+    append_log(state, "[find] opened in " + label + (find.query.empty() ? std::string() : " (query '" + find.query + "')"));
+}
+
+// Close the find bar (Esc / close button), clearing highlights and jump
+// feedback while keeping the query for the next Ctrl+F.
+void close_editor_find(AppState& state, editor::FindState& find, const std::string& label) {
+    editor::close_find(find);
+    state.status = "find closed";
+    append_log(state, "[find] closed (" + label + ")");
+}
+
+// Apply Enter / Shift+Enter / 上一个 / 下一个: move the current match and update
+// status + log. In a preview body the overlay scrolls/highlights; in the
+// editable editor the selection request is kept for apply_pending_editor_selection().
+void apply_find_step(AppState& state, editor::FindState& find, const std::string& text, const std::string& label, int delta,
+                     bool editor_visible) {
+    find.copy_notice.clear();
+    find.copy_notice_error = false;
+    if (find.query.empty()) {
+        state.status = "find 0/0";
+        return;
+    }
+    const bool moved = editor::step_find(find, text, delta);
+    const std::size_t total = find.matches.size();
+    if (!moved || total == 0) {
+        find.jump_message = tr("no matches", "无匹配");
+        find.jump_level = 2;
+        find.select_start = -1;
+        find.select_end = -1;
+        state.status = "find 0/0: " + find.query;
+        append_log(state, "[find] no matches for '" + find.query + "' in " + label);
+        return;
+    }
+    const int current = std::max(find.current, 0);
+    state.status = "find " + std::to_string(current + 1) + "/" + std::to_string(total) + ": " + find.query;
+    append_log(state, "[find] " + std::to_string(current + 1) + "/" + std::to_string(total) + " '" + find.query + "' in " + label);
+    if (!editor_visible) {
+        // Preview overlay consumes the scroll request; no InputText selection.
+        find.select_start = -1;
+        find.select_end = -1;
+    }
+}
+
+// Apply the jump-to-line input (Go / Enter): jump, clamp or reject with a
+// localized feedback message; mirror the result in status + log. Works with
+// or without an open find bar (the query/matches are kept, the current match
+// selection is cleared on success).
+void apply_jump_line(AppState& state, editor::FindState& find, const std::string& text, const std::string& label, bool editor_visible) {
+    const editor::LineJump jump = editor::jump_find(find, text, find.jump_input);
+    find.copy_notice.clear();
+    find.copy_notice_error = false;
+    switch (jump.status) {
+        case editor::JumpStatus::Empty:
+            find.jump_message = tr("enter a line number", "请输入行号");
+            find.jump_level = 2;
+            state.status = "jump invalid";
+            break;
+        case editor::JumpStatus::Invalid:
+            find.jump_message = tr("invalid line (1-", "行号无效（1–") + std::to_string(jump.total) + tr(")", "）");
+            find.jump_level = 2;
+            state.status = "jump invalid";
+            append_log(state, "[jump] invalid line input '" + find.jump_input + "'");
+            break;
+        case editor::JumpStatus::Ok:
+            find.jump_message = tr("jumped to line ", "已定位到第 ") + std::to_string(jump.line + 1) + tr("", " 行");
+            find.jump_level = 0;
+            state.status = "jump line " + std::to_string(jump.line + 1);
+            append_log(state, "[jump] line " + std::to_string(jump.line + 1) + " in " + label);
+            break;
+        case editor::JumpStatus::Clamped:
+            find.jump_message = tr("out of range; clamped to last line (", "超出范围，已定位到最后一行（第 ") + std::to_string(jump.line + 1) + tr(")", " 行）");
+            find.jump_level = 1;
+            state.status = "jump clamped " + std::to_string(jump.line + 1);
+            append_log(state, "[jump] line " + std::to_string(jump.requested) + " out of range (" + std::to_string(jump.total) + " lines), clamped to " +
+                                   std::to_string(jump.line + 1));
+            break;
+    }
+    if (!editor_visible || jump.status == editor::JumpStatus::Empty || jump.status == editor::JumpStatus::Invalid) {
+        find.select_start = -1;
+        find.select_end = -1;
+    }
+}
+
+// "复制全部": copy the full content (editable buffer / loaded read-only bytes /
+// mod.ini buffer) to the clipboard. plan_copy() refuses empty content and any
+// content with embedded NUL/binary (clipboard is never touched in that case).
+void copy_content_action(AppState& state, editor::FindState& find, const std::string& content, const std::string& label) {
+    const editor::CopyPlan plan = editor::plan_copy(content);
+    find.jump_message.clear();
+    find.jump_level = 0;
+    if (plan.status == editor::CopyStatus::Empty) {
+        find.copy_notice = tr("nothing to copy", "没有可复制的内容");
+        find.copy_notice_error = true;
+        state.status = "nothing to copy";
+        append_log(state, "[copy] nothing to copy (" + label + ")");
+        return;
+    }
+    if (plan.status == editor::CopyStatus::RefusedBinary) {
+        find.copy_notice = tr("binary/NUL content not copied", "含二进制/NUL，未复制");
+        find.copy_notice_error = true;
+        state.status = "copy refused (binary/NUL)";
+        append_log(state, "[copy] refused binary/NUL content in " + label);
+        return;
+    }
+    ImGui::SetClipboardText(content.c_str());
+    find.copy_notice = std::string(tr("copied all", "已复制全部")) + " · " + std::to_string(plan.bytes) + tr(" bytes", " 字节");
+    find.copy_notice_error = false;
+    state.status = "file content copied";
+    append_log(state, "[copy] copied " + label + " (" + std::to_string(plan.bytes) + " bytes)");
+}
+
+// "复制路径": copy the absolute file path to the clipboard (same guard; NUL is
+// impossible in a filesystem path, empty is rejected).
+void copy_path_action(AppState& state, editor::FindState& find, const std::string& path, const std::string& label) {
+    const editor::CopyPlan plan = editor::plan_copy(path);
+    find.jump_message.clear();
+    find.jump_level = 0;
+    if (plan.status != editor::CopyStatus::Ok) {
+        const bool refused = plan.status == editor::CopyStatus::RefusedBinary;
+        find.copy_notice = refused ? tr("binary/NUL content not copied", "含二进制/NUL，未复制") : tr("nothing to copy", "没有可复制的内容");
+        find.copy_notice_error = true;
+        state.status = refused ? "copy refused (binary/NUL)" : "nothing to copy";
+        append_log(state, "[copy] path not copied (" + label + ")");
+        return;
+    }
+    ImGui::SetClipboardText(path.c_str());
+    find.copy_notice = tr("path copied", "已复制路径");
+    find.copy_notice_error = false;
+    state.status = "file path copied";
+    append_log(state, "[copy] copied path " + path);
+}
+
 void load_file_preview(AppState& state) {
     state.file_preview.clear();
     state.file_history.clear();
     state.file_modified = false;
     state.file_highlight_view = false;
+    editor::reset_find(state.file_find);
     if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size()) || state.selected_file.empty()) return;
     fs::path path = fs::u8path(state.mods[state.selected]) / fs::u8path(state.selected_file);
     std::ifstream in(path, std::ios::binary);
@@ -1050,6 +1229,7 @@ void scan_mod_files(AppState& state, bool preserve_selection) {
         state.file_modified = false;
         state.file_history.clear();
         state.file_highlight_view = false;
+        editor::reset_find(state.file_find);
     }
     if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) return;
     const fs::path root = fs::u8path(state.mods[state.selected]);
@@ -1101,6 +1281,7 @@ void load_manifest(AppState& state) {
     // mode; load_file_preview() below does the same for the Files tab.
     state.manifest_history.clear();
     state.manifest_highlight_view = false;
+    editor::reset_find(state.manifest_find);
     state.inspect_ran = false;
     state.check_ran = false;
     state.audit_ran = false;
@@ -1122,6 +1303,7 @@ void load_manifest(AppState& state) {
         state.file_modified = false;
         state.file_history.clear();
         state.file_highlight_view = false;
+        editor::reset_find(state.file_find);
         state.mod_files.clear();
         return;
     }
@@ -4420,6 +4602,241 @@ bool self_test_highlight_pure() {
     return true;
 }
 
+// Pure find / jump-to-line / copy-plan contract (editor_find.h): line offsets,
+// non-overlapping ASCII case-insensitive matches with UTF-8 safety, tab
+// expansion mapping, line-number parsing/clamping, copy guard and the shared
+// FindState transitions (open/close/refresh/step/jump).
+bool self_test_find_pure() {
+    // ---- line offsets / line_of_offset ----
+    {
+        const auto empty = editor::line_offsets("");
+        SELF_TEST_CHECK("find", empty.size() == 1 && empty[0] == 0, "empty text should be one line at offset 0");
+        const auto plain = editor::line_offsets("abc");
+        SELF_TEST_CHECK("find", plain.size() == 1 && plain[0] == 0, "single line without newline");
+        const auto trailing = editor::line_offsets("a\n");
+        SELF_TEST_CHECK("find", trailing.size() == 2 && trailing[0] == 0 && trailing[1] == 2, "trailing newline yields final empty line");
+        const auto two = editor::line_offsets("a\nb");
+        SELF_TEST_CHECK("find", two.size() == 2 && two[1] == 2, "two lines");
+        const auto nls = editor::line_offsets("\n\n");
+        SELF_TEST_CHECK("find", nls.size() == 3 && nls[0] == 0 && nls[1] == 1 && nls[2] == 2, "consecutive newlines");
+        const auto crlf = editor::line_offsets("a\r\nb\r\n");
+        SELF_TEST_CHECK("find", crlf.size() == 3 && crlf[1] == 3 && crlf[2] == 6, "CRLF line offsets include the CR byte");
+        SELF_TEST_CHECK("find", editor::line_count("a\nb\nc\n") == 4 && editor::line_count("") == 1, "line_count");
+        const char* texts[] = {"", "a", "a\n", "a\nb", "\n", "\n\n", "a\r\nb\r\n", "a\n\nb\n", "x\ny\nz"};
+        for (const char* t : texts) {
+            const auto offs = editor::line_offsets(t);
+            SELF_TEST_CHECK("find", offs.size() == editor::split_lines(t).size(), "line_offsets / split_lines count mismatch for '%s'", t);
+            SELF_TEST_CHECK("find", offs.front() == 0 && offs.back() <= std::string(t).size(), "line_offsets bounds for '%s'", t);
+        }
+        const auto offs = editor::line_offsets("a\nb\nc");
+        SELF_TEST_CHECK("find", editor::line_of_offset(offs, 0) == 0 && editor::line_of_offset(offs, 1) == 0 && editor::line_of_offset(offs, 2) == 1 &&
+                                editor::line_of_offset(offs, 3) == 1 && editor::line_of_offset(offs, 4) == 2 && editor::line_of_offset(offs, 999) == 2,
+                        "line_of_offset mapping/clamp");
+        SELF_TEST_CHECK("find", editor::line_of_offset({}, 7) == 0, "empty offsets map to line 0");
+    }
+
+    // ---- find_matches: empty / overlap / ASCII case folding / UTF-8 / lines ----
+    {
+        const std::string text = "local a = 1\nlocal b = 2\nlocal c = 3\n";
+        const auto matches = editor::find_matches(text, "local", true);
+        SELF_TEST_CHECK("find", matches.size() == 3, "three local matches");
+        SELF_TEST_CHECK("find", matches[0].start == 0 && matches[0].length == 5 && matches[0].line == 0, "match 0");
+        SELF_TEST_CHECK("find", matches[1].start == 12 && matches[1].line == 1, "match 1");
+        SELF_TEST_CHECK("find", matches[2].start == 24 && matches[2].line == 2, "match 2");
+        SELF_TEST_CHECK("find", editor::find_matches(text, "", true).empty() && editor::find_matches(text, "local local local local", true).empty(),
+                        "empty query / oversized query -> no matches");
+        SELF_TEST_CHECK("find", editor::find_matches("aaa", "aa", true).size() == 1, "non-overlapping matches (aaa / aa)");
+        const auto aa = editor::find_matches("aaaa", "aa", true);
+        SELF_TEST_CHECK("find", aa.size() == 2 && aa[0].start == 0 && aa[1].start == 2, "aaaa / aa -> 0,2");
+        const std::string mixed = "Greet greet GREET";
+        const auto sensitive = editor::find_matches(mixed, "greet", true);
+        const auto insensitive = editor::find_matches(mixed, "greet", false);
+        SELF_TEST_CHECK("find", sensitive.size() == 1 && sensitive[0].start == 6, "case-sensitive single match");
+        SELF_TEST_CHECK("find", insensitive.size() == 3 && insensitive[0].start == 0 && insensitive[1].start == 6 && insensitive[2].start == 12,
+                        "case-insensitive three matches");
+        SELF_TEST_CHECK("find", editor::find_matches("ABC abc", "aBc", true).empty(), "case-sensitive rejects folded");
+        SELF_TEST_CHECK("find", editor::find_matches("ABC abc", "aBc", false).size() == 2, "case-insensitive folds both ways");
+        const std::string cjk = "a中文b中文";
+        const auto cjk_m = editor::find_matches(cjk, "中文", false);
+        SELF_TEST_CHECK("find", cjk_m.size() == 2 && cjk_m[0].start == 1 && cjk_m[0].length == 6 && cjk_m[1].start == 8, "CJK byte offsets");
+        SELF_TEST_CHECK("find", editor::find_matches("中文", "中", false).size() == 1, "single CJK char match");
+        const auto umlaut = editor::find_matches("Ää", "ä", false);
+        SELF_TEST_CHECK("find", umlaut.size() == 1 && umlaut[0].start == 2, "non-ASCII letters compare byte-exact (no Unicode folding)");
+        SELF_TEST_CHECK("find", editor::find_matches("Ää", "Ä", true).size() == 1, "non-ASCII byte-exact match");
+        const std::string sentence = "第一行： greet 中文\n第二行 no match\n第三行 greet again\n";
+        const auto lines_m = editor::find_matches(sentence, "greet", false);
+        SELF_TEST_CHECK("find", lines_m.size() == 2 && lines_m[0].line == 0 && lines_m[1].line == 2, "match line numbers across CJK lines");
+        SELF_TEST_CHECK("find", sentence.substr(lines_m[0].start, lines_m[0].length) == "greet", "match spans the ASCII bytes inside a CJK line");
+        const auto cross = editor::find_matches("x\na\nb", "\nb", true);
+        SELF_TEST_CHECK("find", cross.size() == 1 && cross[0].start == 3 && cross[0].line == 1, "cross-line query");
+        const auto crlf_m = editor::find_matches("local a\r\nlocal b", "local", true);
+        SELF_TEST_CHECK("find", crlf_m.size() == 2 && crlf_m[0].start == 0 && crlf_m[1].start == 9 && crlf_m[1].line == 1, "CRLF match offsets");
+    }
+
+    // ---- expand_tabs_mapped (preview raw -> display mapping) ----
+    {
+        std::vector<std::size_t> map;
+        std::string expanded = editor::expand_tabs_mapped("a\tb", 4, map);
+        SELF_TEST_CHECK("find", expanded == "a   b" && map.size() == 4 && map[0] == 0 && map[1] == 1 && map[2] == 4 && map[3] == 5,
+                        "raw->display map for a\\tb");
+        expanded = editor::expand_tabs_mapped("\t\tx", 4, map);
+        SELF_TEST_CHECK("find", expanded == "        x" && map.size() == 4 && map[0] == 0 && map[1] == 4 && map[2] == 8 && map[3] == 9,
+                        "raw->display map for consecutive tabs");
+        expanded = editor::expand_tabs_mapped("ab\tc", 4, map);
+        SELF_TEST_CHECK("find", expanded == "ab  c" && map[3] == 4 && map[4] == 5, "raw->display map for a tab at column 2");
+        expanded = editor::expand_tabs_mapped("中\tx", 4, map);
+        SELF_TEST_CHECK("find", expanded == "中   x" && map.size() == 6 && map[0] == 0 && map[1] == 0 && map[2] == 0 && map[3] == 3 &&
+                                    map[4] == 6 && map[5] == 7,
+                        "raw->display map for a CJK line with a tab");
+        const char* tab_samples[] = {"", "plain", "\tx", "a\tb\tc", "中\tx", "  \t  "};
+        for (const char* line : tab_samples) {
+            std::vector<std::size_t> m;
+            const std::string mapped = editor::expand_tabs_mapped(line, 4, m);
+            SELF_TEST_CHECK("find", mapped == editor::expand_tabs(line, 4), "mapped expansion differs from expand_tabs for '%s'", line);
+            SELF_TEST_CHECK("find", m.size() == std::string(line).size() + 1 && m.front() == 0 && m.back() == mapped.size(), "map bounds for '%s'",
+                            line);
+            for (std::size_t k = 1; k < m.size(); ++k) SELF_TEST_CHECK("find", m[k] >= m[k - 1], "map must be monotonic for '%s'", line);
+        }
+    }
+
+    // ---- resolve_jump_line: :N shorthand / spaces / clamp / errors ----
+    {
+        const std::string text = "a\nb\nc\n";  // 4 lines: a, b, c, empty
+        SELF_TEST_CHECK("find", editor::line_count(text) == 4, "jump total lines");
+        auto j = editor::resolve_jump_line(text, "1");
+        SELF_TEST_CHECK("find", j.status == editor::JumpStatus::Ok && j.line == 0 && j.requested == 1 && j.total == 4, "jump 1");
+        j = editor::resolve_jump_line(text, " 3 ");
+        SELF_TEST_CHECK("find", j.status == editor::JumpStatus::Ok && j.line == 2 && j.requested == 3, "jump ' 3 '");
+        j = editor::resolve_jump_line(text, ":2");
+        SELF_TEST_CHECK("find", j.status == editor::JumpStatus::Ok && j.line == 1, "jump ':2' shorthand");
+        j = editor::resolve_jump_line(text, " : 4 ");
+        SELF_TEST_CHECK("find", j.status == editor::JumpStatus::Ok && j.line == 3, "jump ' : 4 '");
+        j = editor::resolve_jump_line(text, "5");
+        SELF_TEST_CHECK("find", j.status == editor::JumpStatus::Clamped && j.line == 3 && j.requested == 5 && j.total == 4, "jump 5 clamps to last line");
+        j = editor::resolve_jump_line(text, ":999");
+        SELF_TEST_CHECK("find", j.status == editor::JumpStatus::Clamped && j.line == 3 && j.requested == 999, "jump :999 clamps");
+        j = editor::resolve_jump_line(text, "999999999999999999999999999999999999999");
+        SELF_TEST_CHECK("find", j.status == editor::JumpStatus::Clamped && j.line == 3 && j.requested == 5, "overflow clamps with saturated marker");
+        for (const char* bad : {"0", ":0", "-1", "abc", "12x", "1 2", ":", ":  ", "+3", "3.5"}) {
+            j = editor::resolve_jump_line(text, bad);
+            SELF_TEST_CHECK("find", j.status == editor::JumpStatus::Invalid, "invalid line input '%s'", bad);
+        }
+        for (const char* blank : {"", "   ", "\t "}) {
+            j = editor::resolve_jump_line(text, blank);
+            SELF_TEST_CHECK("find", j.status == editor::JumpStatus::Empty, "empty line input '%s'", blank);
+        }
+        const auto empty_ok = editor::resolve_jump_line("", "1");
+        SELF_TEST_CHECK("find", empty_ok.status == editor::JumpStatus::Ok && empty_ok.line == 0 && empty_ok.total == 1, "jump 1 on empty text");
+        const auto empty_clamp = editor::resolve_jump_line("", "2");
+        SELF_TEST_CHECK("find", empty_clamp.status == editor::JumpStatus::Clamped && empty_clamp.line == 0, "jump 2 on empty text clamps to line 0");
+    }
+
+    // ---- FindState transitions (open/close/refresh/step/jump/reset) ----
+    {
+        const std::string text = "alpha one\nalpha two\nalpha three\n";
+        editor::FindState find;
+        SELF_TEST_CHECK("find", !find.open && find.current == -1 && find.matches.empty() && find.highlight_line == -1 && find.scroll_line == -1 &&
+                                    find.select_start == -1 && find.select_end == -1 && find.jump_level == 0,
+                        "default FindState");
+        editor::open_find(find);
+        SELF_TEST_CHECK("find", find.open && find.focus_query && find.highlight_line == -1 && !find.scroll_to_match, "open_find with empty query");
+        find.query = "alpha";
+        std::size_t total = editor::refresh_find(find, text);
+        SELF_TEST_CHECK("find", total == 3 && find.current == 0 && find.matches[0].line == 0 && find.matches[2].line == 2,
+                        "refresh after query change selects the first match");
+        SELF_TEST_CHECK("find", editor::count_label(find) == "1/3", "count label 1/3");
+        SELF_TEST_CHECK("find", find.scroll_to_match && find.highlight_line == -1 && find.select_start == -1, "query change requests overlay scroll only");
+        SELF_TEST_CHECK("find", editor::refresh_find(find, text) == 3 && find.current == 0, "refresh without changes keeps current");
+        SELF_TEST_CHECK("find", editor::step_find(find, text, 1) && find.current == 1 && find.scroll_to_match && find.highlight_line == -1, "step next");
+        SELF_TEST_CHECK("find", editor::count_label(find) == "2/3", "count label 2/3");
+        SELF_TEST_CHECK("find", find.select_start == static_cast<long>(find.matches[1].start) &&
+                                    find.select_end == static_cast<long>(find.matches[1].start + find.matches[1].length),
+                        "step next queues the editor selection for the match");
+        SELF_TEST_CHECK("find", editor::step_find(find, text, 1) && find.current == 2, "step next 2");
+        SELF_TEST_CHECK("find", editor::step_find(find, text, 1) && find.current == 0, "step next wraps to first");
+        SELF_TEST_CHECK("find", editor::step_find(find, text, -1) && find.current == 2, "step prev wraps to last");
+        SELF_TEST_CHECK("find", editor::step_find(find, text, -1) && find.current == 1, "step prev");
+        const std::string edited = "alpha zero\nalpha one\nalpha two\nalpha three\n";
+        SELF_TEST_CHECK("find", editor::refresh_find(find, edited) == 4 && find.current == 1, "text edit keeps the current match index");
+        find.current = 3;
+        SELF_TEST_CHECK("find", editor::refresh_find(find, "alpha zero\n") == 1 && find.current == 0, "out-of-range current clamps to 0");
+        find.current = 2;
+        find.query = "ALPHA";
+        find.case_sensitive = true;
+        SELF_TEST_CHECK("find", editor::refresh_find(find, text) == 0 && find.current == -1, "case-sensitive uppercase query -> no matches");
+        find.case_sensitive = false;
+        SELF_TEST_CHECK("find", editor::refresh_find(find, text) == 3 && find.current == 0, "case-insensitive query resets to first match");
+        find.query = "zzz";
+        SELF_TEST_CHECK("find", editor::refresh_find(find, text) == 0 && find.current == -1, "no matches -> current -1");
+        SELF_TEST_CHECK("find", editor::count_label(find) == "0/0", "count label 0/0 when no matches");
+        SELF_TEST_CHECK("find", !editor::step_find(find, text, 1) && find.current == -1, "step with no matches fails");
+        find.query = "alpha";
+        editor::refresh_find(find, text);
+        find.current = 2;
+        auto jump = editor::jump_find(find, text, "2");
+        SELF_TEST_CHECK("find", jump.status == editor::JumpStatus::Ok && jump.line == 1, "jump_find ok");
+        SELF_TEST_CHECK("find", find.highlight_line == 1 && find.scroll_line == 1 && !find.scroll_to_match && find.current == -1,
+                        "jump sets highlight/scroll and clears the current match");
+        SELF_TEST_CHECK("find", editor::count_label(find) == "0/3", "count label 0/3 after jump cleared the current match");
+        SELF_TEST_CHECK("find", find.matches.size() == 3 && find.query == "alpha", "jump keeps query and matches");
+        SELF_TEST_CHECK("find", find.select_start == 10 && find.select_end == 10, "jump queues the editor caret at line start");
+        SELF_TEST_CHECK("find", editor::refresh_find(find, text) == 3 && find.current == -1 && find.highlight_line == 1,
+                        "refresh after jump keeps the cleared current + highlight");
+        SELF_TEST_CHECK("find", editor::step_find(find, text, 1) && find.current == 0 && find.highlight_line == -1 && find.scroll_line == -1 &&
+                                    find.scroll_to_match,
+                        "step after jump starts at first match and clears the jump overlay");
+        SELF_TEST_CHECK("find", find.select_start == 0 && find.select_end == 5, "step after jump queues match selection");
+        jump = editor::jump_find(find, text, ":999");
+        SELF_TEST_CHECK("find", jump.status == editor::JumpStatus::Clamped && jump.line == 3 && find.highlight_line == 3 && find.scroll_line == 3 &&
+                                    find.current == -1,
+                        "clamped jump targets the last line");
+        SELF_TEST_CHECK("find", find.select_start == 32 && find.select_end == 32, "clamped jump queues the last-line caret");
+        jump = editor::jump_find(find, text, "abc");
+        SELF_TEST_CHECK("find", jump.status == editor::JumpStatus::Invalid && find.highlight_line == 3 && find.current == -1 && find.select_start == -1,
+                        "invalid jump leaves highlight/current untouched");
+        jump = editor::jump_find(find, text, "  ");
+        SELF_TEST_CHECK("find", jump.status == editor::JumpStatus::Empty && find.highlight_line == 3 && find.jump_input == "  ",
+                        "empty jump leaves the highlight, records input");
+        SELF_TEST_CHECK("find", editor::step_find(find, text, -1) && find.current == 2, "previous from cleared current picks the last match");
+        SELF_TEST_CHECK("find", editor::step_find(find, text, 1) && find.current == 0, "next after wrap");
+        SELF_TEST_CHECK("find", editor::step_find(find, text, 1) && find.current == 1, "current = 1 before close");
+        find.jump_message = "x";
+        find.jump_level = 2;
+        find.copy_notice = "copied";
+        editor::close_find(find);
+        SELF_TEST_CHECK("find", !find.open && !find.focus_query && find.highlight_line == -1 && find.scroll_line == -1 && !find.scroll_to_match &&
+                                    find.jump_message.empty() && find.jump_level == 0 && find.copy_notice == "copied" && find.query == "alpha" &&
+                                    find.current == 1,
+                        "close_find clears overlay/feedback, keeps query/current/copy notice");
+        editor::open_find(find);
+        SELF_TEST_CHECK("find", find.open && find.focus_query && find.scroll_to_match && find.current == 1 && find.query == "alpha" &&
+                                    find.copy_notice == "copied",
+                        "open_find resumes query/current and requests scroll");
+        editor::reset_find(find);
+        SELF_TEST_CHECK("find", !find.open && find.query.empty() && find.current == -1 && find.matches.empty() && find.highlight_line == -1 &&
+                                    find.jump_input.empty() && find.copy_notice.empty() && find.select_start == -1 && find.jump_level == 0,
+                        "reset_find clears all state");
+    }
+
+    // ---- copy guard: empty / NUL / text / UTF-8 ----
+    {
+        auto plan = editor::plan_copy("");
+        SELF_TEST_CHECK("find", plan.status == editor::CopyStatus::Empty && plan.bytes == 0, "empty content is not copied");
+        std::string with_nul = "abc";
+        with_nul.push_back('\0');
+        with_nul += "def";
+        plan = editor::plan_copy(with_nul);
+        SELF_TEST_CHECK("find", plan.status == editor::CopyStatus::RefusedBinary && plan.bytes == 0, "NUL content is refused");
+        plan = editor::plan_copy("hello");
+        SELF_TEST_CHECK("find", plan.status == editor::CopyStatus::Ok && plan.bytes == 5, "plain text copy plan");
+        plan = editor::plan_copy("中文");
+        SELF_TEST_CHECK("find", plan.status == editor::CopyStatus::Ok && plan.bytes == 6, "UTF-8 text copy plan");
+        plan = editor::plan_copy("a\nb\n");
+        SELF_TEST_CHECK("find", plan.status == editor::CopyStatus::Ok && plan.bytes == 4, "multiline text copy plan");
+    }
+    return true;
+}
+
 // State-level editor integration on a scratch fixture under
 // .work/workbench-selftest/editor-mod: history reset on load/reload/file
 // switch, dirty vs saved baseline, Save keeping history, snippet insert
@@ -4665,6 +5082,214 @@ bool self_test_editor(AppState& state, const fs::path& selftest_dir) {
     if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) state.selected = state.mods.empty() ? -1 : 0;
     state.catalog_selected = saved_catalog_selected;
     state.catalog_selected_section = saved_catalog_section;
+    load_manifest(state);
+    return true;
+}
+
+// State-level find / jump / copy-guard integration on .work/workbench-selftest/
+// find-mod: editable Lua buffer (find + preview/editor step + jump selection
+// requests), read-only >96KB preview (finds in the preview text, copies the
+// loaded bytes without the synthetic truncation notice), binary (no searchable
+// or copyable text), empty file, Manifest mod.ini find/jump and a NUL mod.ini
+// copy refusal. Cleans up and restores the real examples selection.
+bool self_test_find_state(AppState& state, const fs::path& selftest_dir) {
+    std::error_code ec;
+    const fs::path find_mod = selftest_dir / "find-mod";
+    fs::remove_all(find_mod, ec);
+    fs::create_directories(find_mod, ec);
+    const std::string mod_ini =
+        "[mod]\nid = find-mod\nname = Find Test\nversion = 1.0.0\napi = 1\ngame = 1.4.0\nkind = lua\nlua = main.lua\n\n[dependencies]\nfind-lib = >=1.0.0\n";
+    const std::string main_lua =
+        "-- find self-test fixture\nlocal alpha = 1\nlocal beta = 2\nlocal alpha = 3\nlocal 中文 = \"中文 alpha\"\n";
+    std::string big;
+    big.reserve(100 * 1024);
+    for (int i = 0; i < 4300; ++i) {
+        big += "-- big find fixture line ";
+        big += std::to_string(i);
+        big += "\n";
+    }
+    std::string binary = "-- binary find fixture\n";
+    binary.push_back('\0');
+    binary += "alpha hidden";
+    write_text_file(find_mod / "mod.ini", mod_ini);
+    write_text_file(find_mod / "main.lua", main_lua);
+    write_text_file(find_mod / "big.lua", big);
+    write_text_file(find_mod / "blob.lua", binary);
+    write_text_file(find_mod / "empty.lua", "");
+
+    const std::vector<std::string> saved_mods = state.mods;
+    const int saved_selected = state.selected;
+    const std::string saved_file = state.selected_file;
+    const std::string saved_status = state.status;
+    state.mods.push_back(find_mod.u8string());
+    state.selected = static_cast<int>(state.mods.size()) - 1;
+    state.selected_file = "mod.ini";
+    load_manifest(state);
+    SELF_TEST_CHECK("find", state.manifest_text == mod_ini && state.selected_file == "mod.ini", "find fixture manifest loaded");
+
+    // ---- Manifest (mod.ini): find in editor/preview mode, jump, reload reset ----
+    state.manifest_find.query = "find-";
+    open_editor_find(state, state.manifest_find, manifest_find_text(state), "mod.ini");
+    SELF_TEST_CHECK("find", state.manifest_find.open && state.manifest_find.focus_query && state.manifest_find.matches.size() == 2 &&
+                                state.manifest_find.current == 0 && state.manifest_find.scroll_to_match,
+                    "manifest find opens with 2 matches");
+    SELF_TEST_CHECK("find", state.manifest_find.matches[0].line == 1 && state.manifest_find.matches[1].line == 10, "manifest match lines");
+    SELF_TEST_CHECK("find", state.status == "find 1/2: find-", "manifest find status");
+    apply_find_step(state, state.manifest_find, manifest_find_text(state), "mod.ini", 1, false);
+    SELF_TEST_CHECK("find", state.manifest_find.current == 1 && state.manifest_find.select_start == -1 && state.manifest_find.scroll_to_match &&
+                                state.status == "find 2/2: find-",
+                    "manifest preview-mode step clears selection, requests scroll");
+    apply_find_step(state, state.manifest_find, manifest_find_text(state), "mod.ini", 1, true);
+    SELF_TEST_CHECK("find", state.manifest_find.current == 0 &&
+                                state.manifest_find.select_start == static_cast<long>(state.manifest_find.matches[0].start) &&
+                                state.manifest_find.select_end ==
+                                    static_cast<long>(state.manifest_find.matches[0].start + state.manifest_find.matches[0].length),
+                    "manifest editor-mode step queues selection for match 0");
+    state.manifest_find.jump_input = "3";
+    apply_jump_line(state, state.manifest_find, manifest_find_text(state), "mod.ini", true);
+    SELF_TEST_CHECK("find", state.manifest_find.highlight_line == 2 && state.manifest_find.scroll_line == 2 && state.manifest_find.current == -1 &&
+                                state.manifest_find.matches.size() == 2 && state.status == "jump line 3" &&
+                                state.manifest_find.select_start == static_cast<long>(editor::line_offsets(state.manifest_text)[2]) &&
+                                state.manifest_find.select_end == state.manifest_find.select_start,
+                    "manifest jump keeps matches, clears current, queues line-start caret");
+    state.manifest_find.jump_input = "999";
+    apply_jump_line(state, state.manifest_find, manifest_find_text(state), "mod.ini", true);
+    const long manifest_last = static_cast<long>(editor::line_count(state.manifest_text) - 1);
+    SELF_TEST_CHECK("find", state.manifest_find.highlight_line == manifest_last && state.manifest_find.scroll_line == manifest_last &&
+                                state.status == "jump clamped " + std::to_string(manifest_last + 1) && state.manifest_find.jump_level == 1 &&
+                                state.manifest_find.select_start == static_cast<long>(editor::line_offsets(state.manifest_text).back()),
+                    "manifest out-of-range jump clamps to the last line");
+    state.manifest_find.jump_input = "abc";
+    apply_jump_line(state, state.manifest_find, manifest_find_text(state), "mod.ini", true);
+    SELF_TEST_CHECK("find", state.manifest_find.highlight_line == manifest_last && state.manifest_find.jump_level == 2 && state.status == "jump invalid" &&
+                                state.manifest_find.select_start == -1 && !state.manifest_find.jump_message.empty(),
+                    "manifest invalid jump reports error, keeps highlight, clears pending selection");
+    SELF_TEST_CHECK("find", state.manifest_find.matches.size() == 2 && state.manifest_find.query == "find-", "jump keeps query/matches");
+    load_manifest(state);
+    SELF_TEST_CHECK("find", !state.manifest_find.open && state.manifest_find.query.empty() && state.manifest_find.matches.empty() &&
+                                state.manifest_find.highlight_line == -1 && state.manifest_find.jump_message.empty() &&
+                                state.manifest_find.copy_notice.empty(),
+                    "manifest reload resets find/jump state");
+
+    // ---- Files editable (main.lua): buffer search + edit/preview selection + jump ----
+    state.selected_file = "main.lua";
+    load_file_preview(state);
+    SELF_TEST_CHECK("find", state.file_editable && !state.file_find.open && state.file_find.query.empty() && file_find_text(state) == main_lua &&
+                                file_copy_text(state) == main_lua,
+                    "file load resets find state; editable buffer is searched and copyable");
+    state.file_find.query = "alpha";
+    open_editor_find(state, state.file_find, file_find_text(state), "main.lua");
+    SELF_TEST_CHECK("find", state.file_find.matches.size() == 3 && state.file_find.current == 0 && state.file_find.scroll_to_match &&
+                                state.file_find.highlight_line == -1 && state.status == "find 1/3: alpha",
+                    "editable Lua find: 3 alpha matches, first selected");
+    apply_find_step(state, state.file_find, file_find_text(state), "main.lua", 1, false);
+    SELF_TEST_CHECK("find", state.file_find.current == 1 && state.file_find.select_start == -1 && state.status == "find 2/3: alpha" &&
+                                state.file_find.scroll_to_match,
+                    "file preview-mode step requests scroll only");
+    apply_find_step(state, state.file_find, file_find_text(state), "main.lua", 1, true);
+    SELF_TEST_CHECK("find", state.file_find.current == 2 &&
+                                state.file_find.select_start == static_cast<long>(state.file_find.matches[2].start) &&
+                                state.file_find.select_end == static_cast<long>(state.file_find.matches[2].start + state.file_find.matches[2].length) &&
+                                state.status == "find 3/3: alpha",
+                    "file editor-mode step queues match selection");
+    state.file_find.jump_input = ":4";
+    apply_jump_line(state, state.file_find, file_find_text(state), "main.lua", true);
+    SELF_TEST_CHECK("find", state.file_find.highlight_line == 3 && state.file_find.scroll_line == 3 && state.file_find.current == -1 &&
+                                state.file_find.matches.size() == 3 && state.status == "jump line 4" &&
+                                state.file_find.select_start == static_cast<long>(editor::line_offsets(main_lua)[3]) &&
+                                state.file_find.select_end == state.file_find.select_start,
+                    "file jump ':4' keeps matches, clears current, queues line-start caret");
+    state.file_find.jump_input = "999";
+    apply_jump_line(state, state.file_find, file_find_text(state), "main.lua", true);
+    const long file_last = static_cast<long>(editor::line_count(main_lua) - 1);
+    SELF_TEST_CHECK("find", state.file_find.highlight_line == file_last && state.status == "jump clamped " + std::to_string(file_last + 1) &&
+                                state.file_find.jump_level == 1,
+                    "file out-of-range jump clamps to the last line");
+    state.file_find.jump_input = "";
+    apply_jump_line(state, state.file_find, file_find_text(state), "main.lua", true);
+    SELF_TEST_CHECK("find", state.file_find.jump_level == 2 && state.status == "jump invalid" && state.file_find.highlight_line == file_last,
+                    "empty jump reports an error without moving");
+    load_file_preview(state);
+    SELF_TEST_CHECK("find", !state.file_find.open && state.file_find.query.empty() && state.file_find.matches.empty() &&
+                                state.file_find.highlight_line == -1 && state.file_find.jump_input.empty() &&
+                                state.file_find.jump_message.empty(),
+                    "file reload resets find/jump state");
+
+    // ---- Read-only text (>96KB): preview text searched, loaded bytes copied ----
+    state.selected_file = "big.lua";
+    load_file_preview(state);
+    SELF_TEST_CHECK("find", !state.file_editable && file_preview_is_text(state) && state.file_highlight_view, "big file is a read-only text preview");
+    SELF_TEST_CHECK("find", file_find_text(state).size() > 96 * 1024 && file_find_text(state) == state.file_preview &&
+                                file_find_text(state) != file_copy_text(state) && file_copy_text(state) == state.file_edit &&
+                                file_copy_text(state).size() <= 96 * 1024 && file_copy_text(state).size() > 64 * 1024,
+                    "read-only find text includes the notice; copy text is the loaded bytes without the notice");
+    state.file_find.query = "big find";
+    open_editor_find(state, state.file_find, file_find_text(state), "big.lua");
+    SELF_TEST_CHECK("find", state.file_find.matches.size() > 100 && state.file_find.current == 0 && state.file_find.scroll_to_match,
+                    "read-only preview find finds matches in the preview text");
+    apply_find_step(state, state.file_find, file_find_text(state), "big.lua", 1, false);
+    SELF_TEST_CHECK("find", state.file_find.current == 1 && state.file_find.select_start == -1 &&
+                                state.status == "find 2/" + std::to_string(state.file_find.matches.size()) + ": big find",
+                    "read-only preview step");
+    state.file_find.jump_input = ":99999";
+    apply_jump_line(state, state.file_find, file_find_text(state), "big.lua", false);
+    SELF_TEST_CHECK("find", state.file_find.highlight_line == static_cast<long>(editor::line_count(file_find_text(state)) - 1) &&
+                                state.file_find.scroll_line == state.file_find.highlight_line && state.status.rfind("jump clamped ", 0) == 0 &&
+                                state.file_find.current == -1 && state.file_find.matches.size() > 100,
+                    "read-only clamped jump targets the last preview line, keeps matches");
+    const editor::CopyPlan big_plan = editor::plan_copy(file_copy_text(state));
+    SELF_TEST_CHECK("find", big_plan.status == editor::CopyStatus::Ok && big_plan.bytes == file_copy_text(state).size(),
+                    "read-only loaded bytes are copy-safe");
+    load_file_preview(state);
+
+    // ---- Binary (embedded NUL): placeholder neither searched nor copied ----
+    state.selected_file = "blob.lua";
+    load_file_preview(state);
+    SELF_TEST_CHECK("find", !state.file_editable && !file_preview_is_text(state) && !state.file_highlight_view && file_find_text(state).empty() &&
+                                file_copy_text(state).empty() && state.file_preview.find("binary file") != std::string::npos,
+                    "binary file has no find text / copy text (placeholder never searched or copied)");
+    SELF_TEST_CHECK("find", editor::plan_copy(file_copy_text(state)).status == editor::CopyStatus::Empty, "binary copy plan is empty");
+
+    // ---- Empty editable file: searchable (0 matches), nothing to copy ----
+    state.selected_file = "empty.lua";
+    load_file_preview(state);
+    SELF_TEST_CHECK("find", state.file_editable && file_find_text(state).empty() && file_copy_text(state).empty(),
+                    "empty file is editable but has nothing to copy");
+    state.file_find.query = "";
+    open_editor_find(state, state.file_find, file_find_text(state), "empty.lua");
+    SELF_TEST_CHECK("find", state.file_find.open && state.file_find.matches.empty() && state.file_find.current == -1 && state.status == "find 0/0",
+                    "empty query on empty file -> 0/0");
+    state.file_find.query = "x";
+    editor::refresh_find(state.file_find, file_find_text(state));
+    SELF_TEST_CHECK("find", state.file_find.matches.empty() && state.file_find.current == -1, "no matches on empty file");
+    apply_find_step(state, state.file_find, file_find_text(state), "empty.lua", 1, true);
+    SELF_TEST_CHECK("find", state.status == "find 0/0: x" && state.file_find.jump_level == 2 && state.file_find.select_start == -1,
+                    "step with no matches reports 0/0 and clears selection");
+    state.file_find.jump_input = "1";
+    apply_jump_line(state, state.file_find, file_find_text(state), "empty.lua", true);
+    SELF_TEST_CHECK("find", state.file_find.highlight_line == 0 && state.file_find.scroll_line == 0 && state.status == "jump line 1" &&
+                                state.file_find.select_start == 0 && state.file_find.select_end == 0,
+                    "jump to line 1 on an empty file targets the single empty line");
+
+    // ---- mod.ini with an embedded NUL: the copy guard refuses it ----
+    std::string nul_ini = mod_ini;
+    nul_ini.push_back('\0');
+    nul_ini += "hidden";
+    write_text_file(find_mod / "mod.ini", nul_ini);
+    state.selected_file = "mod.ini";
+    load_manifest(state);
+    SELF_TEST_CHECK("find", state.manifest_text == nul_ini, "NUL mod.ini loaded as-is for the guard check");
+    SELF_TEST_CHECK("find", editor::plan_copy(manifest_copy_text(state)).status == editor::CopyStatus::RefusedBinary,
+                    "mod.ini with NUL is refused by the copy guard");
+    write_text_file(find_mod / "mod.ini", mod_ini);
+
+    // Cleanup + restore the real examples selection.
+    fs::remove_all(find_mod, ec);
+    state.mods = saved_mods;
+    state.selected = saved_selected;
+    if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) state.selected = state.mods.empty() ? -1 : 0;
+    state.selected_file = saved_file;
+    state.status = saved_status;
     load_manifest(state);
     return true;
 }
@@ -6800,12 +7425,20 @@ int self_test(AppState& state) {
         }
     }
 
+    // Find / jump-to-line / copy helpers: pure match/line/jump/copy-plan/
+    // FindState assertions + state-level fixture on
+    // .work/workbench-selftest/find-mod (editable/read-only/binary/empty Files
+    // files, Manifest mod.ini, NUL copy guard). The new token `find=ok` is
+    // appended after `graph=ok`; all older tokens/order stay unchanged.
+    if (!self_test_find_pure()) return 1;
+    if (!self_test_find_state(state, selftest_dir)) return 1;
+
     fs::remove_all(selftest_dir, ec);
     const std::string ports_suffix = state.bridge.ports.empty()
         ? std::string()
         : (" ports=" + std::to_string(ports_count) + " ports_check=ok ports_render=ok ports_cmd=ok");
     std::printf(
-        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok builder=ok api_matches=%zu explain=ok locale=ok %s %s %s%s %s builder_fields=ok coexist=ok overview=ok editor=ok highlight=ok graph=ok\n",
+        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok builder=ok api_matches=%zu explain=ok locale=ok %s %s %s%s %s builder_fields=ok coexist=ok overview=ok editor=ok highlight=ok graph=ok find=ok\n",
         state.mods.size(),
         relative_label(state, state.mods[chosen]).c_str(),
         state.catalog["hooks"].size(),
@@ -6857,13 +7490,14 @@ ImVec4 status_color(const std::string& status) {
     const std::string s = lower(status);
     auto has = [&](const char* needle) { return s.find(needle) != std::string::npos; };
     if (has("fail") || has("error") || has("invalid") || has("reject") || has("required") || has("not found") || has("not set") ||
-        has("unavailable") || has("missing") || has("parse error") || has("no mod selected") || has("nothing to copy") || has("unmatched"))
+        has("unavailable") || has("missing") || has("parse error") || has("no mod selected") || has("nothing to copy") || has("unmatched") ||
+        has("refused"))
         return ui::g_pal.err;
-    if (has("issue") || has("warning") || has("pending") || has("cancelled") || has("empty") || has("partial"))
+    if (has("issue") || has("warning") || has("pending") || has("cancelled") || has("empty") || has("partial") || has("clamped"))
         return ui::g_pal.warn;
     if (has("ok") || has("ready") || has("complete") || has("loaded") || has("saved") || has("scanned") || has("copied") || has("inserted") ||
         has("filled") || has("written") || has("launched") || has("opened") || has("refreshed") || has("selected") || has("modules") ||
-        has("command"))
+        has("command") || has("jump"))
         return ui::g_pal.ok;
     return ui::g_pal.info;
 }
@@ -6927,6 +7561,13 @@ std::string status_label(const std::string& status) {
         {"graph issues", "依赖图发现问题"},
         {"graph failed", "依赖图加载失败"},
         {"graph unavailable", "依赖图不可用"},
+        {"file content copied", "文件内容已复制"},
+        {"file path copied", "文件路径已复制"},
+        {"nothing to copy", "没有可复制的内容"},
+        {"copy refused (binary/NUL)", "含二进制/NUL，已拒绝复制"},
+        {"find unavailable", "当前文件不可搜索（二进制或不可读）"},
+        {"find closed", "已关闭查找"},
+        {"jump invalid", "行号无效"},
     };
     for (const auto& [en, zh] : kExact) {
         if (status == en) return zh;
@@ -6941,6 +7582,9 @@ std::string status_label(const std::string& status) {
     if (status.rfind("saved ", 0) == 0) return "已保存 " + status.substr(6);
     if (status.rfind("undo ", 0) == 0) return "已撤销 " + status.substr(5);
     if (status.rfind("redo ", 0) == 0) return "已重做 " + status.substr(5);
+    if (status.rfind("find ", 0) == 0) return "查找 " + status.substr(5);
+    if (status.rfind("jump line ", 0) == 0) return "已定位到第 " + status.substr(10) + " 行";
+    if (status.rfind("jump clamped ", 0) == 0) return "行号超出范围，已定位到最后一行（第 " + status.substr(13) + " 行）";
     if (status.rfind("opened ", 0) == 0) return "已打开 " + status.substr(7);
     if (status.rfind("inserted into ", 0) == 0) return "已插入 " + status.substr(14);
     if (status.rfind("build command filled", 0) == 0) return "已生成构建命令";
@@ -7013,18 +7657,45 @@ ImVec4 highlight_color(editor::TokenKind kind) {
     }
 }
 
+// Overlay state for the custom previews: `find` is the cached state of the
+// active Files/Manifest pane (matches refreshed before the preview draws);
+// nullptr = no overlay. `plain` renders the read-only "源码文本" view: no line
+// number gutter and no syntax colors, all text in the body color, but the
+// same match/jump highlights and scrolling.
+struct PreviewOverlay {
+    const editor::FindState* find = nullptr;
+    bool plain = false;
+};
+
+// Find / jump highlight in display coordinates of one tab-expanded, clipped row.
+struct PreviewMark {
+    std::size_t start = 0;
+    std::size_t end = 0;
+    bool current = false;
+};
+
 // Custom read-only code view: fixed line-number gutter + syntax-highlighted
 // tokens for Lua / JSON / INI (plain fallback for other extensions), vertical
 // and horizontal scrolling, CJK-safe (lines containing non-ASCII bytes render
 // with the full-CJK body font; ASCII lines use the mono font), tab expansion to
 // 4 columns and a per-line render cap for pathological single-line files.
 //
-// Copy/selection is intentionally not implemented in this custom view (the
-// plain "源码文本" toggle / plain read-only box / editor views remain available;
-// note that the plain box is also draw-only); see workbench/README.md limits.
-void draw_highlighted_preview(const char* id, const std::string& text, const std::string& path, float height) {
+// Find overlay: every match is tinted amber, the current match is stronger and
+// outlined; a jump target line gets a full-row accent band (+ gutter tint).
+// One-shot scroll requests (`scroll_line` / `scroll_to_match`) move the view to
+// the jump target or current match (vertically; horizontally when the match is
+// outside the visible code area). Plain mode (`overlay.plain`) is the
+// read-only "源码文本" toggle without gutter/token colors, sharing the same
+// overlay. Text selection/copy inside this custom view is not implemented
+// (draw-only; use 复制全部 / the editable InputText's native Ctrl+C); see
+// workbench/README.md limits.
+void draw_highlighted_preview(const char* id, const std::string& text, const std::string& path, float height,
+                              const PreviewOverlay& overlay = PreviewOverlay()) {
     const editor::Lang lang = editor::detect_language(path);
     const std::vector<std::string> lines = editor::split_lines(text);
+    const std::vector<std::size_t> offsets = editor::line_offsets(text);
+    const bool plain = overlay.plain;
+    const editor::FindState* find = overlay.find;
     constexpr std::size_t kMaxLineBytes = 2048;  // rendered prefix cap per line; avoids huge single-line draws
     ImFont* mono = ui::mono_font();
     ImFont* body = ui::body_font();
@@ -7036,7 +7707,8 @@ void draw_highlighted_preview(const char* id, const std::string& text, const std
     const float pad_right = 12.0f;
     const float num_pad_right = 9.0f;
     const float digit_w = ui::text_width("0", mono);
-    const float gutter_w = std::max(34.0f, 10.0f + static_cast<float>(std::to_string(lines.size()).size()) * digit_w + num_pad_right + 2.0f);
+    const float gutter_w = plain ? 0.0f
+                                 : std::max(34.0f, 10.0f + static_cast<float>(std::to_string(lines.size()).size()) * digit_w + num_pad_right + 2.0f);
     const float ellipsis_w = mono->CalcTextSizeA(mono_fs, FLT_MAX, 0.0f, " …").x;
     const float ellipsis_body_w = body->CalcTextSizeA(body_fs, FLT_MAX, 0.0f, " …").x;
 
@@ -7044,16 +7716,35 @@ void draw_highlighted_preview(const char* id, const std::string& text, const std
         std::string display;  // tab-expanded, UTF-8-safe capped line text
         bool clipped = false;
         bool non_ascii = false;
+        std::vector<PreviewMark> marks;  // match highlights mapped to display bytes
     };
     std::vector<Row> rows;
     rows.reserve(lines.size());
     float max_text_w = 0.0f;
-    for (const std::string& raw : lines) {
+    const bool show_marks = find && find->open && !find->matches.empty();
+    for (std::size_t line_index = 0; line_index < lines.size(); ++line_index) {
+        const std::string& raw = lines[line_index];
         Row row;
-        const std::string expanded = editor::expand_tabs(raw, 4);
+        std::vector<std::size_t> map;
+        const std::string expanded = editor::expand_tabs_mapped(raw, 4, map);
         row.display = editor::clip_utf8_prefix(expanded, kMaxLineBytes);
         row.clipped = row.display.size() < expanded.size();
         row.non_ascii = editor::has_non_ascii(raw);
+        if (show_marks) {
+            const std::size_t raw_start = line_index < offsets.size() ? offsets[line_index] : 0;
+            const std::size_t raw_end = raw_start + raw.size();
+            for (std::size_t k = 0; k < find->matches.size(); ++k) {
+                const editor::Match& m = find->matches[k];
+                if (m.start >= raw_end || m.start + m.length <= raw_start) continue;
+                const std::size_t a = std::max(m.start, raw_start) - raw_start;
+                const std::size_t b = std::min(m.start + m.length, raw_end) - raw_start;
+                if (a >= raw.size() || b <= a || b > raw.size()) continue;
+                const std::size_t da = map[a];
+                const std::size_t db = std::min(map[b], row.display.size());
+                if (da >= row.display.size() || db <= da) continue;
+                row.marks.push_back(PreviewMark{da, db, static_cast<int>(k) == find->current});
+            }
+        }
         ImFont* font = row.non_ascii ? body : mono;
         const float fs = row.non_ascii ? body_fs : mono_fs;
         float w = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, row.display.c_str()).x;
@@ -7074,49 +7765,130 @@ void draw_highlighted_preview(const char* id, const std::string& text, const std
         const ImVec2 clip_max = dl->GetClipRectMax();
         const float content_w = gutter_w + pad_x + max_text_w + pad_right;
         const float total_h = pad_y * 2.0f + static_cast<float>(rows.size()) * line_h;
+        const float view_h = std::max(1.0f, clip_max.y - clip_min.y);
+        const float view_w = std::max(1.0f, clip_max.x - clip_min.x);
+        const float max_scroll_y = std::max(0.0f, total_h - view_h);
+        const float max_scroll_x = std::max(0.0f, content_w - view_w);
+
+        // One-shot scroll target: jump line, or current match (line + column).
+        if (find) {
+            int target_line = -1;
+            float match_content_x = -1.0f;
+            if (find->scroll_line >= 0 && !rows.empty()) {
+                target_line = static_cast<int>(std::clamp<long>(find->scroll_line, 0, static_cast<long>(rows.size()) - 1));
+            } else if (find->scroll_to_match && find->open && find->current >= 0 && static_cast<std::size_t>(find->current) < find->matches.size() &&
+                       !rows.empty()) {
+                const editor::Match& m = find->matches[static_cast<std::size_t>(find->current)];
+                target_line = static_cast<int>(std::clamp<std::size_t>(m.line, 0, rows.size() - 1));
+                const Row& row = rows[static_cast<std::size_t>(target_line)];
+                const std::string& raw = lines[static_cast<std::size_t>(target_line)];
+                const std::size_t raw_start = static_cast<std::size_t>(target_line) < offsets.size() ? offsets[static_cast<std::size_t>(target_line)] : 0;
+                std::vector<std::size_t> map;
+                editor::expand_tabs_mapped(raw, 4, map);
+                const std::size_t raw_off = std::min(m.start > raw_start ? m.start - raw_start : 0, raw.size());
+                const std::size_t disp_off = std::min(map[raw_off], row.display.size());
+                ImFont* font = row.non_ascii ? body : mono;
+                const float fs = row.non_ascii ? body_fs : mono_fs;
+                match_content_x = gutter_w + pad_x + font->CalcTextSizeA(fs, FLT_MAX, 0.0f, row.display.c_str(), row.display.c_str() + disp_off).x;
+            }
+            if (target_line >= 0) {
+                const float ty = pad_y + static_cast<float>(target_line) * line_h;
+                const float cur_y = ImGui::GetScrollY();
+                const bool visible = ty >= cur_y + 2.0f && ty + line_h <= cur_y + view_h - 2.0f;
+                if (!visible) ImGui::SetScrollY(std::clamp(ty - (view_h - line_h) * 0.5f, 0.0f, max_scroll_y));
+            }
+            if (match_content_x >= 0.0f) {
+                const float cur_x = ImGui::GetScrollX();
+                if (match_content_x < cur_x + gutter_w + 14.0f || match_content_x > cur_x + view_w - 72.0f) {
+                    ImGui::SetScrollX(std::clamp(match_content_x - gutter_w - 40.0f, 0.0f, max_scroll_x));
+                }
+            }
+        }
+
         ImGui::Dummy(ImVec2(content_w, total_h));
 
         // Gutter background is fixed horizontally (line numbers stay visible
         // while the code scrolls under it) and spans the visible height.
         const float gutter_left = clip_min.x;
         const float code_left = gutter_left + gutter_w;
-        dl->AddRectFilled(ImVec2(gutter_left, clip_min.y), ImVec2(code_left, clip_max.y), ImGui::GetColorU32(ui::g_pal.panel_alt), 7.0f,
-                          ImDrawFlags_RoundCornersLeft);
+        const float code_text_x = origin.x + gutter_w + pad_x;
         const ImU32 gutter_text = ImGui::GetColorU32(ui::g_pal.muted);
         const ImU32 gutter_border = ImGui::GetColorU32(ui::g_pal.border);
-
         const float y0 = origin.y + pad_y;
         int first = static_cast<int>(std::floor((clip_min.y - y0) / line_h));
         int last = static_cast<int>(std::ceil((clip_max.y - y0) / line_h)) + 1;
         first = std::clamp(first, 0, static_cast<int>(rows.size()));
         last = std::clamp(last, 0, static_cast<int>(rows.size()));
+        const long jump_line = (find && find->highlight_line >= 0 && !rows.empty())
+                                   ? std::clamp<long>(find->highlight_line, 0, static_cast<long>(rows.size()) - 1)
+                                   : -1;
 
-        // Line numbers (drawn after the code pass so they sit above the gutter edge).
-        for (int i = first; i < last; ++i) {
-            const std::string num = std::to_string(static_cast<std::size_t>(i) + 1);
-            const float nw = ui::text_width(num.c_str(), mono);
-            const float ty = y0 + static_cast<float>(i) * line_h + (line_h - mono_fs) * 0.5f;
-            dl->AddText(mono, mono_fs, ImVec2(code_left - num_pad_right - nw, ty), gutter_text, num.c_str(), num.c_str() + num.size());
+        if (!plain) {
+            dl->AddRectFilled(ImVec2(gutter_left, clip_min.y), ImVec2(code_left, clip_max.y), ImGui::GetColorU32(ui::g_pal.panel_alt), 7.0f,
+                              ImDrawFlags_RoundCornersLeft);
+        }
+        // Jump-target row band (behind the gutter numbers and the code).
+        if (jump_line >= first && jump_line < last) {
+            const float ry = y0 + static_cast<float>(jump_line) * line_h;
+            const ImU32 row_bg = ImGui::GetColorU32(ui::alpha(ui::g_pal.accent, ui::g_dark ? 0.17f : 0.11f));
+            const ImU32 gutter_bg = ImGui::GetColorU32(ui::alpha(ui::g_pal.accent, ui::g_dark ? 0.34f : 0.22f));
+            if (!plain) dl->AddRectFilled(ImVec2(gutter_left, ry), ImVec2(code_left, ry + line_h), gutter_bg);
+            dl->AddRectFilled(ImVec2(plain ? clip_min.x : code_left, ry), ImVec2(clip_max.x, ry + line_h), row_bg);
+            dl->AddRectFilled(ImVec2(gutter_left, ry), ImVec2(gutter_left + 3.0f, ry + line_h), ImGui::GetColorU32(ui::g_pal.accent));
+        }
+
+        // Line numbers (gutter fixed; jump line number gets full text color).
+        if (!plain) {
+            for (int i = first; i < last; ++i) {
+                const std::string num = std::to_string(static_cast<std::size_t>(i) + 1);
+                const float nw = ui::text_width(num.c_str(), mono);
+                const float ty = y0 + static_cast<float>(i) * line_h + (line_h - mono_fs) * 0.5f;
+                const ImU32 color = i == jump_line ? ImGui::GetColorU32(ui::g_pal.text) : gutter_text;
+                dl->AddText(mono, mono_fs, ImVec2(code_left - num_pad_right - nw, ty), color, num.c_str(), num.c_str() + num.size());
+            }
         }
 
         // Code area: clipped on the left at the gutter edge so scrolled text
         // slides under the fixed gutter instead of over it.
+        const ImU32 match_bg = ImGui::GetColorU32(ui::alpha(ui::g_pal.warn, ui::g_dark ? 0.16f : 0.15f));
+        const ImU32 current_bg = ImGui::GetColorU32(ui::alpha(ui::g_pal.warn, ui::g_dark ? 0.46f : 0.40f));
+        const ImU32 current_edge = ImGui::GetColorU32(ui::g_pal.warn);
         dl->PushClipRect(ImVec2(code_left, clip_min.y), ImVec2(clip_max.x, clip_max.y), false);
         for (int i = first; i < last; ++i) {
             const Row& row = rows[static_cast<std::size_t>(i)];
-            if (row.display.empty()) continue;
             ImFont* font = row.non_ascii ? body : mono;
             const float fs = row.non_ascii ? body_fs : mono_fs;
             const float ty = y0 + static_cast<float>(i) * line_h + (line_h - fs) * 0.5f;
-            float x = origin.x + gutter_w + pad_x;
-            const std::vector<editor::TokenSpan> spans = editor::tokenize_line(lang, row.display);
-            const char* base = row.display.c_str();
-            for (const editor::TokenSpan& span : spans) {
-                if (span.length == 0) continue;
-                const char* begin = base + span.start;
-                const char* end = begin + span.length;
-                dl->AddText(font, fs, ImVec2(x, ty), ImGui::GetColorU32(highlight_color(span.kind)), begin, end);
-                x += font->CalcTextSizeA(fs, FLT_MAX, 0.0f, begin, end).x;
+            const float row_top = y0 + static_cast<float>(i) * line_h;
+            // Match highlights behind the text (current = stronger + outlined).
+            for (const PreviewMark& mark : row.marks) {
+                const char* base = row.display.c_str();
+                const float x0 = code_text_x + font->CalcTextSizeA(fs, FLT_MAX, 0.0f, base, base + mark.start).x;
+                const float x1 = code_text_x + font->CalcTextSizeA(fs, FLT_MAX, 0.0f, base, base + mark.end).x;
+                if (x1 <= code_left || x0 >= clip_max.x) continue;
+                const ImVec2 a(std::max(x0, code_left), row_top + 2.0f);
+                const ImVec2 b(std::max(x1, x0 + 2.0f), row_top + line_h - 1.0f);
+                if (mark.current) {
+                    dl->AddRectFilled(a, b, current_bg, 2.0f);
+                    dl->AddRect(a, b, current_edge, 2.0f, 0, 1.5f);
+                } else {
+                    dl->AddRectFilled(a, b, match_bg, 2.0f);
+                }
+            }
+            if (row.display.empty()) continue;
+            float x = code_text_x;
+            if (plain) {
+                dl->AddText(font, fs, ImVec2(x, ty), ImGui::GetColorU32(ui::g_pal.text), row.display.c_str(), row.display.c_str() + row.display.size());
+            } else {
+                const std::vector<editor::TokenSpan> spans = editor::tokenize_line(lang, row.display);
+                const char* base = row.display.c_str();
+                for (const editor::TokenSpan& span : spans) {
+                    if (span.length == 0) continue;
+                    const char* begin = base + span.start;
+                    const char* end = begin + span.length;
+                    dl->AddText(font, fs, ImVec2(x, ty), ImGui::GetColorU32(highlight_color(span.kind)), begin, end);
+                    x += font->CalcTextSizeA(fs, FLT_MAX, 0.0f, begin, end).x;
+                }
             }
             if (row.clipped) {
                 dl->AddText(font, fs, ImVec2(x, ty), ImGui::GetColorU32(ui::g_pal.muted), " …");
@@ -7124,7 +7896,7 @@ void draw_highlighted_preview(const char* id, const std::string& text, const std
         }
         dl->PopClipRect();
         // Vertical separator between the gutter and the code.
-        dl->AddLine(ImVec2(code_left, clip_min.y), ImVec2(code_left, clip_max.y), gutter_border, 1.0f);
+        if (!plain) dl->AddLine(ImVec2(code_left, clip_min.y), ImVec2(code_left, clip_max.y), gutter_border, 1.0f);
     }
     ImGui::EndChild();
     ImGui::PopStyleVar(3);
@@ -7839,6 +8611,230 @@ void draw_ports_tab(AppState& state) {
 
 
 
+// --------------------------------------------------------------------------- editor find / jump / copy controls
+
+// Apply a pending selection request to the editable InputText: select the
+// current match (or place the caret at the jump line start), let ImGui scroll
+// to the caret (`CursorFollow`) and clear the request. No-op while the editor
+// is not the active InputText (the caller first focuses it with
+// SetKeyboardFocusHere when a request is pending).
+void apply_pending_editor_selection(editor::FindState& find, bool editor_active, ImGuiID editor_id) {
+    if (find.select_start < 0 || find.select_end < 0) return;
+    if (!editor_active || editor_id == 0) return;
+    ImGuiInputTextState* input = ImGui::GetInputTextState(editor_id);
+    if (!input) return;
+    const int len = input->TextLen;
+    int start = static_cast<int>(std::clamp<long>(find.select_start, 0, len));
+    int end = static_cast<int>(std::clamp<long>(find.select_end, 0, len));
+    if (start > end) std::swap(start, end);
+    input->SetSelection(start, end);
+    input->CursorFollow = true;
+    input->CursorAnimReset();
+    find.select_start = -1;
+    find.select_end = -1;
+}
+
+// Shared "Find | Line jump | Copy" control rows for the Files / Manifest panes.
+//   `id`             stable widget ID prefix ("file" / "manifest")
+//   `label`          file name used in statuses/logs ("main.lua" / "mod.ini")
+//   `text`           what find searches (editable buffer / preview text / mod.ini)
+//   `copy_text`      content for 复制全部 (empty -> disabled: binary/unreadable or empty)
+//   `copy_path`      absolute file path for 复制路径 (empty -> disabled)
+//   `editor_visible` true while the editable InputTextMultiline is the body:
+//                    find/jump queue a selection for it instead of only driving
+//                    the preview overlay
+//   `searchable`     false for binary/unreadable Files previews (find/jump disabled)
+// Draws the always-visible tools row and, when find.open, the inline find bar
+// below it. `refresh_find` runs on query/case edits; Enter / Shift+Enter step
+// matches; the preview consumes match/jump overlay state when the body draws.
+void draw_editor_find_controls(AppState& state, editor::FindState& find, const char* id, const std::string& label, const std::string& text,
+                               const std::string& copy_text, const std::string& copy_path, bool editor_visible, bool searchable,
+                               bool* controls_active = nullptr) {
+    ImGui::PushID(id);
+    ImGuiStyle& style = ImGui::GetStyle();
+    const float row_h = ImGui::GetFrameHeight();
+    const float gap = 8.0f;
+    bool jump_active = false;
+    bool query_active = false;
+
+    // ---- Row 1: Find | Line [input] Go | Copy all | Copy path | feedback ----
+    const char* find_label = tr("Find", "查找");
+    const char* line_label = tr("Line", "行号");
+    const char* go_label = tr("Go", "跳转");
+    const char* copy_all_label = tr("Copy all", "复制全部");
+    const char* copy_path_label = tr("Copy path", "复制路径");
+    const float find_w = ui::button_width(find_label);
+    const float go_w = ui::button_width(go_label);
+    const float copy_w = ui::button_width(copy_all_label);
+    const float path_w = ui::button_width(copy_path_label);
+    const float jump_w = 108.0f;
+
+    ImGui::BeginDisabled(!searchable);
+    if (ui::secondary_button(find_label, ImVec2(find_w, row_h))) open_editor_find(state, find, text, label);
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("%s", searchable ? tr("Open the find bar and focus the query (Ctrl+F); Enter / Shift+Enter step matches",
+                                                "打开查找栏并聚焦关键词输入（Ctrl+F）；Enter / Shift+Enter 切换匹配")
+                                          : tr("No searchable text (binary or unreadable file)", "当前文件不可搜索（二进制或不可读）"));
+    }
+    ImGui::SameLine(0.0f, gap);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("%s", line_label);
+    ImGui::SameLine(0.0f, 6.0f);
+    ImGui::BeginDisabled(!searchable);
+    ImGui::SetNextItemWidth(jump_w);
+    const bool jump_enter = ImGui::InputTextWithHint("##jump", tr(":123 / 123", ":123 / 123"), &find.jump_input, ImGuiInputTextFlags_EnterReturnsTrue);
+    jump_active = ImGui::IsItemActive();
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", tr("Line number (1-based; :123 shorthand accepted). Press Enter or Go; values past the end clamp to the last line.",
+                                   "行号（从 1 开始，支持 :123 简写）。按 Enter 或「跳转」；超出范围会定位到最后一行并提示。"));
+    }
+    ImGui::SameLine(0.0f, gap);
+    if (ui::secondary_button(go_label, ImVec2(go_w, row_h)) || jump_enter) apply_jump_line(state, find, text, label, editor_visible);
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("%s", searchable ? tr("Jump to the line in the Line box (also Enter in that box)", "跳转到「行号」输入框指定的行（在该框按 Enter 同样生效）")
+                                          : tr("No searchable text (binary or unreadable file)", "当前文件不可搜索（二进制或不可读）"));
+    }
+
+    ImGui::SameLine(0.0f, gap);
+    ImGui::BeginDisabled(copy_text.empty());
+    if (ui::secondary_button(copy_all_label, ImVec2(copy_w, row_h))) copy_content_action(state, find, copy_text, label);
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("%s", copy_text.empty()
+                                  ? tr("Nothing to copy (binary/unreadable file or empty buffer)", "没有可复制的内容（二进制/不可读文件或空缓冲区）")
+                                  : tr("Copy the full buffer/content to the clipboard (editable buffer incl. unsaved edits, or the loaded read-only bytes; binary/NUL is never copied)",
+                                       "复制完整缓冲区/内容到剪贴板（含未保存修改的可编辑缓冲区，或已读取的只读字节；二进制/NUL 永不复制）"));
+    }
+    ImGui::SameLine(0.0f, gap);
+    ImGui::BeginDisabled(copy_path.empty());
+    if (ui::secondary_button(copy_path_label, ImVec2(path_w, row_h))) copy_path_action(state, find, copy_path, label);
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("%s", copy_path.empty() ? tr("No file path available", "没有可复制的文件路径")
+                                                  : tr("Copy the absolute file path to the clipboard", "复制文件绝对路径到剪贴板"));
+    }
+    if (!find.copy_notice.empty() || !find.jump_message.empty()) {
+        ImGui::SameLine(0.0f, 12.0f);
+        const float sfs = ui::font_size(ui::small_font());
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + std::max(0.0f, (row_h - sfs) * 0.5f));
+        ui::push_font(ui::small_font());
+        if (!find.copy_notice.empty()) {
+            ImGui::TextColored(find.copy_notice_error ? ui::g_pal.err : ui::g_pal.ok, "%s", find.copy_notice.c_str());
+        } else {
+            const ImVec4 color = find.jump_level >= 2 ? ui::g_pal.err : (find.jump_level == 1 ? ui::g_pal.warn : ui::g_pal.ok);
+            ImGui::TextColored(color, "%s", find.jump_message.c_str());
+        }
+        ui::pop_font(ui::small_font());
+    }
+
+    // ---- Row 2 (when open): query | n/m | Prev | Next | Match case | hint ----
+    if (find.open) {
+        const float avail = ImGui::GetContentRegionAvail().x;
+        const char* prev_label = tr("Prev", "上一个");
+        const char* next_label = tr("Next", "下一个");
+        const char* case_label = tr("Match case", "区分大小写");
+        const float prev_w = ui::button_width(prev_label);
+        const float next_w = ui::button_width(next_label);
+        const float count_w = ui::pill_size("00/00", false).x;
+        const float case_w = row_h + 6.0f + ui::text_width(case_label, ui::body_font());
+        const char* normal_hint = tr("Enter next · Shift+Enter prev · Esc close", "Enter 下一个 · Shift+Enter 上一个 · Esc 关闭");
+        const char* zero_hint = tr("no matches · Esc close", "无匹配 · Esc 关闭");
+        ui::push_font(ui::small_font());
+        const float normal_hint_w = ui::text_width(normal_hint, ui::small_font());
+        const float zero_hint_w = ui::text_width(zero_hint, ui::small_font());
+        ui::pop_font(ui::small_font());
+        const float others = count_w + prev_w + next_w + case_w + gap * 5.0f;
+        const float min_query = 150.0f;
+        const bool show_normal_hint = normal_hint_w <= avail - min_query - others - 8.0f;
+        const bool show_zero_hint = zero_hint_w <= avail - min_query - others - 8.0f;
+        const float fixed = others + (show_normal_hint ? normal_hint_w + gap : 0.0f);
+        const float query_w = std::clamp(avail - fixed - 4.0f, 120.0f, 300.0f);
+
+        if (find.focus_query) ImGui::SetKeyboardFocusHere();
+        ImGui::SetNextItemWidth(query_w);
+        // AutoSelectAll + the manual SelectAll below (for an already-focused
+        // query) make Ctrl+F / the Find button select the previous query so
+        // typing replaces it; a click into the box also selects all.
+        const bool query_enter = ImGui::InputTextWithHint("##query", tr("Search text...", "查找关键词…"), &find.query,
+                                                          ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
+        query_active = ImGui::IsItemActive();
+        if (find.focus_query && query_active) {
+            if (ImGuiInputTextState* input = ImGui::GetInputTextState(ImGui::GetItemID())) input->SelectAll();
+            find.focus_query = false;
+        }
+        const bool query_edited = ImGui::IsItemEdited();
+        bool query_changed = false;
+        if (query_edited) {
+            editor::refresh_find(find, text);
+            query_changed = true;
+        }
+        const std::size_t total = find.matches.size();
+        const std::string count_text = editor::count_label(find);
+        const bool no_matches = !find.query.empty() && total == 0;
+        const ImVec4 count_color = total > 0 ? ui::g_pal.ok : (no_matches ? ui::g_pal.warn : ui::g_pal.muted);
+        const char* count_tip = total > 0
+            ? (find.current < 0 ? tr("No current match (jump cleared the selection) / total matches", "未选中当前匹配（跳转已清除选区）/ 总匹配数")
+                                : tr("Current match / total matches", "当前匹配 / 总匹配数"))
+            : (no_matches ? tr("No matches for the current query", "当前关键词没有匹配") : tr("Type a query to search", "输入关键词开始查找"));
+        ImGui::SameLine(0.0f, gap);
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (row_h - ui::pill_size(count_text.c_str(), false).y) * 0.5f);
+        ui::pill(count_text.c_str(), count_color, false, count_tip);
+
+        bool go_prev = false;
+        bool go_next = false;
+        ImGui::SameLine(0.0f, gap);
+        ImGui::BeginDisabled(total == 0);
+        if (ui::secondary_button(prev_label, ImVec2(prev_w, row_h))) go_prev = true;
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("%s", total == 0 ? tr("No matches to step through", "没有可切换的匹配") : tr("Previous match (Shift+Enter)", "上一个匹配（Shift+Enter）"));
+        }
+        ImGui::SameLine(0.0f, gap);
+        ImGui::BeginDisabled(total == 0);
+        if (ui::secondary_button(next_label, ImVec2(next_w, row_h))) go_next = true;
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("%s", total == 0 ? tr("No matches to step through", "没有可切换的匹配") : tr("Next match (Enter)", "下一个匹配（Enter）"));
+        }
+        ImGui::SameLine(0.0f, gap);
+        if (ImGui::Checkbox(case_label, &find.case_sensitive)) {
+            editor::refresh_find(find, text);
+            query_changed = true;
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s", tr("ASCII case-sensitive matching (non-ASCII bytes always compare exactly)",
+                                       "区分 ASCII 字母大小写（非 ASCII 字节始终按原样比较）"));
+        }
+        if (query_changed) {
+            const std::size_t t = find.matches.size();
+            if (t == 0) state.status = find.query.empty() ? "find 0/0" : "find 0/0: " + find.query;
+            else state.status = "find " + std::to_string(std::max(find.current, 0) + 1) + "/" + std::to_string(t) + ": " + find.query;
+        }
+        if (query_enter) {
+            if (find.query.empty()) state.status = "find 0/0";
+            else apply_find_step(state, find, text, label, ImGui::GetIO().KeyShift ? -1 : 1, editor_visible);
+        } else if (go_next) {
+            apply_find_step(state, find, text, label, 1, editor_visible);
+        } else if (go_prev) {
+            apply_find_step(state, find, text, label, -1, editor_visible);
+        }
+        const bool zero_state = !find.query.empty() && find.matches.empty();
+        if (zero_state ? show_zero_hint : show_normal_hint) {
+            ImGui::SameLine(0.0f, gap);
+            const float sfs = ui::font_size(ui::small_font());
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + std::max(0.0f, (row_h - sfs) * 0.5f));
+            ui::push_font(ui::small_font());
+            if (zero_state) ImGui::TextColored(ui::g_pal.warn, "%s", zero_hint);
+            else ImGui::TextDisabled("%s", normal_hint);
+            ui::pop_font(ui::small_font());
+        }
+    }
+    if (controls_active) *controls_active = (find.open && query_active) || jump_active;
+    ImGui::PopID();
+}
+
 void draw_files_tab(AppState& state) {
     if (state.selected < 0) {
         ui::empty_state(tr("Select a mod first", "请先选择模组"), tr("Pick a mod in the left panel to browse and edit its files.", "请先在左侧选择一个模组，再浏览和编辑其文件。"));
@@ -8068,11 +9064,22 @@ void draw_files_tab(AppState& state) {
                           "只读预览（二进制或不可读文件）；如需修改请用外部编辑器打开"));
         }
     }
+    // Find / jump-to-line / copy controls (always-visible tools row + inline
+    // find bar). The editor body starts below; `editor_visible` tells the bar
+    // whether a selection request belongs to the editable InputText.
+    const bool text_preview = file_preview_is_text(state);
+    const bool editor_visible = state.file_editable && !state.file_highlight_view;
+    const bool searchable = state.file_editable || text_preview;
+    const std::string file_abs = (fs::u8path(state.mods[state.selected]) / fs::u8path(state.selected_file)).u8string();
+    draw_editor_find_controls(state, state.file_find, "file", state.selected_file, file_find_text(state), file_copy_text(state), file_abs,
+                              editor_visible, searchable, &state.file_controls_active);
     const ImVec2 avail = ImGui::GetContentRegionAvail();
     const float body_h = std::max(80.0f, avail.y - 2.0f);
-    const bool text_preview = file_preview_is_text(state);
-    if (state.file_editable && !state.file_highlight_view) {
+    if (editor_visible) {
         ImFont* edit_font = state.file_edit.empty() || text_is_ascii(state.file_edit) ? ui::mono_font() : ui::body_font();
+        // A pending find/jump selection re-focuses the editor first; the
+        // selection is applied through ImGuiInputTextState right below.
+        if (state.file_find.select_start >= 0 && !state.file_edit_active) ImGui::SetKeyboardFocusHere();
         ui::push_font(edit_font);
         // The snapshot UndoStack owns undo/redo: ImGui's built-in InputText undo
         // is disabled so Ctrl+Z / Ctrl+Y never act twice (see draw_ui()).
@@ -8081,9 +9088,21 @@ void draw_files_tab(AppState& state) {
         state.file_edit_id = ImGui::GetItemID();
         ui::pop_font(edit_font);
         if (changed) file_commit_edit(state);
+        apply_pending_editor_selection(state.file_find, state.file_edit_active, state.file_edit_id);
     } else if (state.file_editable || text_preview) {
         state.file_edit_active = false;
-        draw_highlighted_preview("file-highlight", state.file_editable ? state.file_edit : state.file_preview, state.selected_file, body_h);
+        PreviewOverlay overlay;
+        overlay.find = &state.file_find;
+        // Read-only "源码文本" toggle: plain mode (no gutter / no token colors)
+        // shares the match/jump overlay; editable highlight preview keeps tokens.
+        overlay.plain = !state.file_editable && !state.file_highlight_view;
+        draw_highlighted_preview("file-highlight", state.file_editable ? state.file_edit : state.file_preview, state.selected_file, body_h, overlay);
+        // Preview consumed the one-shot scroll requests; the selection request
+        // belongs to the editable InputText only.
+        state.file_find.scroll_line = -1;
+        state.file_find.scroll_to_match = false;
+        state.file_find.select_start = -1;
+        state.file_find.select_end = -1;
     } else {
         state.file_edit_active = false;
         ascii_code_box("file-preview-box", state.file_preview, body_h);
@@ -8192,13 +9211,26 @@ void draw_manifest_tab(AppState& state) {
     ImGui::SetCursorScreenPos(ImVec2(row_x, row_y + row_h + style.ItemSpacing.y));
     small_hint(tr("Edit mod.ini · Ctrl+S save · Ctrl+Z undo / Ctrl+Y or Ctrl+Shift+Z redo · F5 reload · Ctrl+Enter check · Ctrl+Shift+Enter inspect · Ctrl+Shift+A audit",
                   "编辑 mod.ini · Ctrl+S 保存 · Ctrl+Z 撤销 / Ctrl+Y 或 Ctrl+Shift+Z 重做 · F5 重载 · Ctrl+Enter 检查 · Ctrl+Shift+Enter 体检 · Ctrl+Shift+A 审计"));
+    // Same find / jump / copy controls as the Files pane (always-visible tools
+    // row + inline find bar); `editor_visible` = plain mod.ini editor shown.
+    const bool manifest_editor_visible = !state.manifest_highlight_view;
+    draw_editor_find_controls(state, state.manifest_find, "manifest", "mod.ini", manifest_find_text(state), manifest_copy_text(state), mod_ini,
+                              manifest_editor_visible, true, &state.manifest_controls_active);
     const ImVec2 avail = ImGui::GetContentRegionAvail();
     const float body_h = std::max(120.0f, avail.y - 4.0f);
     if (state.manifest_highlight_view) {
         state.manifest_active = false;
-        draw_highlighted_preview("manifest-highlight", state.manifest_text, "mod.ini", body_h);
+        PreviewOverlay overlay;
+        overlay.find = &state.manifest_find;
+        draw_highlighted_preview("manifest-highlight", state.manifest_text, "mod.ini", body_h, overlay);
+        state.manifest_find.scroll_line = -1;
+        state.manifest_find.scroll_to_match = false;
+        state.manifest_find.select_start = -1;
+        state.manifest_find.select_end = -1;
     } else {
         ImFont* edit_font = state.manifest_text.empty() || text_is_ascii(state.manifest_text) ? ui::mono_font() : ui::body_font();
+        // Pending find/jump selection: focus the editor first (see Files pane).
+        if (state.manifest_find.select_start >= 0 && !state.manifest_active) ImGui::SetKeyboardFocusHere();
         ui::push_font(edit_font);
         // Same snapshot undo/redo contract as the Files editor (built-in ImGui
         // undo disabled; edits are committed below after the widget writes back).
@@ -8207,6 +9239,7 @@ void draw_manifest_tab(AppState& state) {
         state.manifest_id = ImGui::GetItemID();
         ui::pop_font(edit_font);
         if (changed) manifest_commit_edit(state);
+        apply_pending_editor_selection(state.manifest_find, state.manifest_active, state.manifest_id);
     }
 }
 
@@ -12586,8 +13619,12 @@ void draw_ui(AppState& state) {
     if (state.active_tab != TabFiles) {
         state.files_path_active = false;
         state.file_edit_active = false;
+        state.file_controls_active = false;
     }
-    if (state.active_tab != TabManifest) state.manifest_active = false;
+    if (state.active_tab != TabManifest) {
+        state.manifest_active = false;
+        state.manifest_controls_active = false;
+    }
 
     if (state.path_edit == 0) {
         if (ImGui::IsKeyPressed(ImGuiKey_F5, false)) {
@@ -12608,19 +13645,21 @@ void draw_ui(AppState& state) {
         // here, before the widget draws. When the editor is focused its live
         // in-widget text state is reloaded from the restored snapshot (otherwise
         // the active InputText would overwrite the buffer again). Ctrl+Z in the
-        // external-editor path field is NOT intercepted: Files keeps ImGui's own
-        // single-line undo there. Ctrl+S above is unaffected and still saves.
+        // external-editor path field / find query / jump line inputs are NOT
+        // intercepted: they keep ImGui's own single-line undo. Ctrl+S above is
+        // unaffected and still saves.
         if (io.KeyCtrl && !io.KeyAlt) {
             const bool undo_pressed = !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Z, true);
             const bool redo_pressed = ImGui::IsKeyPressed(ImGuiKey_Y, true) || (io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Z, true));
             if (undo_pressed || redo_pressed) {
-                if (state.active_tab == TabFiles && state.selected >= 0 && state.file_editable && !state.files_path_active) {
+                if (state.active_tab == TabFiles && state.selected >= 0 && state.file_editable && !state.files_path_active &&
+                    !state.file_controls_active) {
                     const bool changed = undo_pressed ? file_undo_state(state) : file_redo_state(state);
                     if (changed) {
                         reload_active_file_input(state);
                         state.status = std::string(undo_pressed ? "undo " : "redo ") + state.selected_file;
                     }
-                } else if (state.active_tab == TabManifest && state.selected >= 0) {
+                } else if (state.active_tab == TabManifest && state.selected >= 0 && !state.manifest_controls_active) {
                     const bool changed = undo_pressed ? manifest_undo_state(state) : manifest_redo_state(state);
                     if (changed) {
                         reload_active_manifest_input(state);
@@ -12628,6 +13667,37 @@ void draw_ui(AppState& state) {
                     }
                 }
             }
+        }
+        // Ctrl+F: open/focus the find bar of the active Files/Manifest pane only.
+        // Other tabs, the external-editor path field and open popups are left
+        // alone (no global Ctrl+F hijack).
+        const bool popup_open = ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+        if (io.KeyCtrl && !io.KeyShift && !io.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_F, false) && !popup_open) {
+            if (state.active_tab == TabFiles && state.selected >= 0 && !state.selected_file.empty() && !state.files_path_active) {
+                if (state.file_editable || file_preview_is_text(state)) {
+                    open_editor_find(state, state.file_find, file_find_text(state), state.selected_file);
+                } else {
+                    state.status = "find unavailable";
+                }
+            } else if (state.active_tab == TabManifest && state.selected >= 0) {
+                open_editor_find(state, state.manifest_find, manifest_find_text(state), "mod.ini");
+            }
+        }
+        // Esc closes the open find bar of the active pane and clears its
+        // overlay. The Escape key is then locked for the rest of the frame so
+        // the focused editor InputText does not also treat it as a cancel/revert
+        // (and the query/jump inputs keep their text). The external-editor path
+        // field is not touched: Esc keeps its native behavior there.
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && !popup_open) {
+            bool closed = false;
+            if (state.active_tab == TabFiles && state.file_find.open && !state.files_path_active) {
+                close_editor_find(state, state.file_find, state.selected_file);
+                closed = true;
+            } else if (state.active_tab == TabManifest && state.manifest_find.open) {
+                close_editor_find(state, state.manifest_find, "mod.ini");
+                closed = true;
+            }
+            if (closed) ImGui::SetKeyOwner(ImGuiKey_Escape, ImGuiKeyOwner_Any, ImGuiInputFlags_LockThisFrame);
         }
         if (io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Enter, false) && state.selected >= 0) run_check(state);
         if (io.KeyCtrl && io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Enter, false) && state.selected >= 0) run_inspect(state);
@@ -12686,9 +13756,12 @@ void print_usage() {
         "  --file PATH          preselect a file in the Files tab (relative to the selected mod; implies --tab files unless --tab is given)\n"
         "  --file-preview       start with the highlighted read-only preview (Files selected file / Manifest mod.ini)\n"
         "  --editor-demo        simulate an unsaved demo edit + undo/redo history on the Files/Manifest editor (never writes; for screenshots/QA)\n"
+        "  --find QUERY         open the Files/Manifest find bar with QUERY (first match selected; preview highlights all + current; never writes)\n"
+        "  --jump-line N|:N     jump to line N in the active editor context (preview scroll/highlight, or editor caret; clamps out-of-range)\n"
+        "  --copy-demo          copy the active editor content to the clipboard and show the copied feedback (never writes files; for screenshots/QA)\n"
         "  --tab NAME|N         start on a detail tab; N is the visual position 0..14 (0 manifest, 1 check, 2 load-plan, 3 audit, 4 inspect, 5 files, 6 locales, 7 builder, 8 pack, 9 catalog, 10 ports, 11 run, 12 diagnostics, 13 release, 14 coexist)\n"
         "                       NAME: manifest check load-plan audit inspect files locales builder pack catalog ports run diagnostics release coexist\n"
-        "  --self-test          headless check of catalog + snippet insertion + checks/audit/diagnostics + release review + pack/install/launch/builder + ports forms + editor undo/redo + syntax tokenizer (no window; for CI)\n"
+        "  --self-test          headless check of catalog + snippet insertion + checks/audit/diagnostics + release review + pack/install/launch/builder + ports forms + editor undo/redo + syntax tokenizer + find/jump/copy helpers (no window; for CI)\n"
         "  --self-test-authoring  read-only template and dependency checks; prints `authoring self-test OK: mods=... ready=... templates=... available=... edges=... problems=...`\n"
         "  --load-plan          check all scanned mods (alias: --deps-report)\n"
         "  --graph              start Load plan in the dependency-graph view (`rmtool deps --json <workspace>`; implies --tab load-plan)\n"
@@ -12836,6 +13909,263 @@ void inject_graph_script(SDL_Window* window, int frame) {
     }
 }
 
+// ---- RM_WB_QA=find/editfind/editjump/editesc/manifestfind/jumpcopy ----
+// QA-only state dump: find bar / overlay / jump / copy feedback / status plus
+// the live editable InputText selection (from ImGuiInputTextState) so the
+// offscreen interaction runs can assert real state, not just pixels.
+void qa_dump_find(const char* tag, const AppState& state, bool manifest) {
+    const editor::FindState& find = manifest ? state.manifest_find : state.file_find;
+    const bool editor_active = manifest ? state.manifest_active : state.file_edit_active;
+    const ImGuiID editor_id = manifest ? state.manifest_id : state.file_edit_id;
+    int cursor = -1;
+    int sel_start = -1;
+    int sel_end = -1;
+    if (editor_active && editor_id != 0) {
+        if (ImGuiInputTextState* input = ImGui::GetInputTextState(editor_id)) {
+            cursor = input->GetCursorPos();
+            sel_start = input->GetSelectionStart();
+            sel_end = input->GetSelectionEnd();
+        }
+    }
+    const std::string log = state.log;
+    auto has_log = [&](const char* needle) { return log.find(needle) != std::string::npos; };
+    std::fprintf(stderr,
+                 "qa[%s] file=%s open=%d query='%s' case=%d current=%d matches=%zu count=%s highlight=%ld scroll_line=%ld scroll_to_match=%d "
+                 "editor_active=%d cursor=%d sel=%d..%d select_pending=%ld..%ld status='%s' copy='%s' jump='%s' level=%d "
+                 "log_opened=%d log_closed=%d log_jump=%d log_copy_all=%d log_copy_path=%d log_no_match=%d\n",
+                 tag, manifest ? "mod.ini" : state.selected_file.c_str(), find.open ? 1 : 0, find.query.c_str(), find.case_sensitive ? 1 : 0,
+                 find.current, find.matches.size(), editor::count_label(find).c_str(), find.highlight_line, find.scroll_line,
+                 find.scroll_to_match ? 1 : 0, editor_active ? 1 : 0, cursor, sel_start, sel_end, find.select_start, find.select_end,
+                 state.status.c_str(), find.copy_notice.c_str(), find.jump_message.c_str(), find.jump_level, has_log("[find] opened") ? 1 : 0,
+                 has_log("[find] closed") ? 1 : 0, has_log("[jump]") ? 1 : 0, has_log("[copy] copied ") ? 1 : 0, has_log("[copy] copied path") ? 1 : 0,
+                 has_log("[find] no matches") ? 1 : 0);
+}
+
+// QA-only clipboard verification: compare SDL's clipboard against the expected
+// buffer content / absolute file path and print lengths + a short head.
+void qa_dump_clipboard(const char* tag, const AppState& state, bool expect_path) {
+    char* raw = SDL_GetClipboardText();
+    const std::string clip = raw ? raw : "";
+    if (raw) SDL_free(raw);
+    std::string expected;
+    if (expect_path) {
+        if (state.selected >= 0 && !state.selected_file.empty())
+            expected = (fs::u8path(state.mods[state.selected]) / fs::u8path(state.selected_file)).u8string();
+    } else {
+        expected = state.file_edit;
+    }
+    const bool matches = !clip.empty() && clip == expected;
+    std::fprintf(stderr, "qa[%s] clipboard_bytes=%zu expected_bytes=%zu match=%d head='%.32s'\n", tag, clip.size(), expected.size(), matches ? 1 : 0,
+                 clip.c_str());
+}
+
+// QA-only SDL event script for the find / jump / copy flows. Coordinates are
+// for the fixed 1360x860 offscreen window; the mode is selected by RM_WB_QA and
+// matches the evidence commands in docs/evidence/2026-12-30-workbench-find.md.
+void inject_find_script(SDL_Window* window, AppState& state, int frame) {
+    const char* script = std::getenv("RM_WB_QA");
+    if (!script) return;
+    // Files pane (Files list 232px + preview; tools row y=282, find bar y=318;
+    // rectangles calibrated from the 1360x860 offscreen screenshots).
+    const float f_tools_y = 282.0f;
+    const float f_find_y = 318.0f;
+    const float f_jump_x = 719.0f;
+    const float f_go_x = 803.0f;
+    const float f_copy_all_x = 866.0f;
+    const float f_copy_path_x = 941.0f;
+    const float f_prev_x = 906.0f;
+    const float f_next_x = 970.0f;
+    const float f_case_x = 1019.0f;
+    // Manifest pane (no files list; tools row y=220, find bar y=258).
+    const float m_jump_x = 467.0f;
+    const float m_next_x = 772.0f;
+    const float m_tools_y = 221.0f;
+    const float m_find_y = 259.0f;
+    auto click = [&](float x, float y, int down_frame) {
+        if (frame == down_frame - 1) push_move(window, x, y);
+        else if (frame == down_frame) push_button(window, x, y, true);
+        else if (frame == down_frame + 1) push_button(window, x, y, false);
+    };
+
+    // RM_WB_QA=find (Files preview): Ctrl+F -> type greet -> Enter (2/7) ->
+    // Shift+Enter (1/7) -> Enter -> Enter (3/7) -> Esc (closed, query kept) ->
+    // Ctrl+F (resumed 3/7) -> case on (1/6) -> case off (1/7) -> Next -> Next (3/7).
+    if (std::strcmp(script, "find") == 0) {
+        switch (frame) {
+            case 3: push_chord(window, SDLK_F, SDL_SCANCODE_F, true, false, true); break;
+            case 4: push_chord(window, SDLK_F, SDL_SCANCODE_F, true, false, false); break;
+            case 6: push_text(window, "greet"); break;
+            case 8: push_chord(window, SDLK_RETURN, SDL_SCANCODE_RETURN, false, false, true); break;
+            case 9: push_chord(window, SDLK_RETURN, SDL_SCANCODE_RETURN, false, false, false); break;
+            case 11: push_chord(window, SDLK_RETURN, SDL_SCANCODE_RETURN, false, true, true); break;
+            case 12: push_chord(window, SDLK_RETURN, SDL_SCANCODE_RETURN, false, true, false); break;
+            case 14: push_chord(window, SDLK_RETURN, SDL_SCANCODE_RETURN, false, false, true); break;
+            case 15: push_chord(window, SDLK_RETURN, SDL_SCANCODE_RETURN, false, false, false); break;
+            case 17: push_chord(window, SDLK_RETURN, SDL_SCANCODE_RETURN, false, false, true); break;
+            case 18: push_chord(window, SDLK_RETURN, SDL_SCANCODE_RETURN, false, false, false); break;
+            case 20: qa_dump_find("find-after-enter", state, false); break;
+            case 22: push_chord(window, SDLK_ESCAPE, SDL_SCANCODE_ESCAPE, false, false, true); break;
+            case 23: push_chord(window, SDLK_ESCAPE, SDL_SCANCODE_ESCAPE, false, false, false); break;
+            case 25: qa_dump_find("find-after-esc", state, false); break;
+            case 27: push_chord(window, SDLK_F, SDL_SCANCODE_F, true, false, true); break;
+            case 28: push_chord(window, SDLK_F, SDL_SCANCODE_F, true, false, false); break;
+            case 30: qa_dump_find("find-resumed", state, false); break;
+            case 32: click(f_case_x, f_find_y, 33); break;
+            case 33: click(f_case_x, f_find_y, 33); break;
+            case 34: click(f_case_x, f_find_y, 33); break;
+            case 36: qa_dump_find("find-case-on", state, false); break;
+            case 38: click(f_case_x, f_find_y, 39); break;
+            case 39: click(f_case_x, f_find_y, 39); break;
+            case 40: click(f_case_x, f_find_y, 39); break;
+            case 42: qa_dump_find("find-case-off", state, false); break;
+            case 44: click(f_next_x, f_find_y, 45); break;
+            case 45: click(f_next_x, f_find_y, 45); break;
+            case 46: click(f_next_x, f_find_y, 45); break;
+            case 48: qa_dump_find("find-next-1", state, false); break;
+            case 50: click(f_next_x, f_find_y, 51); break;
+            case 51: click(f_next_x, f_find_y, 51); break;
+            case 52: click(f_next_x, f_find_y, 51); break;
+            case 54: qa_dump_find("find-final", state, false); push_move(window, 1310.0f, 500.0f); break;
+            default: break;
+        }
+        return;
+    }
+
+    // RM_WB_QA=jumpcopy (Files preview): click Line -> 34 -> Enter (jump 34);
+    // :999 -> Enter (clamp to 43); abc -> Enter (invalid, keep target); 34 ->
+    // Enter (jump 34); Copy all (clipboard = buffer); Copy path (clipboard =
+    // absolute path).
+    if (std::strcmp(script, "jumpcopy") == 0) {
+        switch (frame) {
+            case 2: push_move(window, f_jump_x, f_tools_y); break;
+            case 3: push_button(window, f_jump_x, f_tools_y, true); break;
+            case 4: push_button(window, f_jump_x, f_tools_y, false); break;
+            case 6: push_text(window, "34"); break;
+            case 8: push_chord(window, SDLK_RETURN, SDL_SCANCODE_RETURN, false, false, true); break;
+            case 9: push_chord(window, SDLK_RETURN, SDL_SCANCODE_RETURN, false, false, false); break;
+            case 11: qa_dump_find("jump-ok", state, false); break;
+            case 13: push_button(window, f_jump_x, f_tools_y, true); break;
+            case 14: push_button(window, f_jump_x, f_tools_y, false); break;
+            case 16: push_chord(window, SDLK_A, SDL_SCANCODE_A, true, false, true); break;
+            case 17: push_chord(window, SDLK_A, SDL_SCANCODE_A, true, false, false); break;
+            case 19: push_text(window, ":999"); break;
+            case 21: push_chord(window, SDLK_RETURN, SDL_SCANCODE_RETURN, false, false, true); break;
+            case 22: push_chord(window, SDLK_RETURN, SDL_SCANCODE_RETURN, false, false, false); break;
+            case 24: qa_dump_find("jump-clamped", state, false); break;
+            case 26: push_button(window, f_jump_x, f_tools_y, true); break;
+            case 27: push_button(window, f_jump_x, f_tools_y, false); break;
+            case 29: push_chord(window, SDLK_A, SDL_SCANCODE_A, true, false, true); break;
+            case 30: push_chord(window, SDLK_A, SDL_SCANCODE_A, true, false, false); break;
+            case 32: push_text(window, "abc"); break;
+            case 34: push_chord(window, SDLK_RETURN, SDL_SCANCODE_RETURN, false, false, true); break;
+            case 35: push_chord(window, SDLK_RETURN, SDL_SCANCODE_RETURN, false, false, false); break;
+            case 37: qa_dump_find("jump-invalid", state, false); break;
+            case 39: push_button(window, f_jump_x, f_tools_y, true); break;
+            case 40: push_button(window, f_jump_x, f_tools_y, false); break;
+            case 42: push_chord(window, SDLK_A, SDL_SCANCODE_A, true, false, true); break;
+            case 43: push_chord(window, SDLK_A, SDL_SCANCODE_A, true, false, false); break;
+            case 45: push_text(window, "34"); break;
+            case 47: push_chord(window, SDLK_RETURN, SDL_SCANCODE_RETURN, false, false, true); break;
+            case 48: push_chord(window, SDLK_RETURN, SDL_SCANCODE_RETURN, false, false, false); break;
+            case 50: qa_dump_find("jump-ok-2", state, false); break;
+            case 52: click(f_copy_all_x, f_tools_y, 53); break;
+            case 53: click(f_copy_all_x, f_tools_y, 53); break;
+            case 54: click(f_copy_all_x, f_tools_y, 53); break;
+            case 56: qa_dump_find("copy-all", state, false); qa_dump_clipboard("copy-all", state, false); break;
+            case 58: click(f_copy_path_x, f_tools_y, 59); break;
+            case 59: click(f_copy_path_x, f_tools_y, 59); break;
+            case 60: click(f_copy_path_x, f_tools_y, 59); break;
+            case 62: qa_dump_find("copy-path", state, false); qa_dump_clipboard("copy-path", state, true); break;
+            case 64: push_move(window, 1310.0f, 500.0f); break;
+            default: break;
+        }
+        return;
+    }
+
+    // RM_WB_QA=editfind (Files editable editor): Ctrl+F -> greet -> Enter moves
+    // focus to the editor, selects match 2/7 (line 6) and scrolls to it; clicking
+    // Next selects match 3/7 (line 7) in the editor.
+    if (std::strcmp(script, "editfind") == 0) {
+        switch (frame) {
+            case 3: push_chord(window, SDLK_F, SDL_SCANCODE_F, true, false, true); break;
+            case 4: push_chord(window, SDLK_F, SDL_SCANCODE_F, true, false, false); break;
+            case 6: push_text(window, "greet"); break;
+            case 8: push_chord(window, SDLK_RETURN, SDL_SCANCODE_RETURN, false, false, true); break;
+            case 9: push_chord(window, SDLK_RETURN, SDL_SCANCODE_RETURN, false, false, false); break;
+            case 11: qa_dump_find("edit-after-enter", state, false); break;
+            case 13: click(f_next_x, f_find_y, 14); break;
+            case 14: click(f_next_x, f_find_y, 14); break;
+            case 15: click(f_next_x, f_find_y, 14); break;
+            case 17: qa_dump_find("edit-after-next", state, false); break;
+            case 19: push_move(window, 1310.0f, 500.0f); break;
+            default: break;
+        }
+        return;
+    }
+
+    // RM_WB_QA=editjump (Files editable editor): click Line -> 34 -> Enter
+    // focuses the editor at the start of line 34 and scrolls to the caret.
+    if (std::strcmp(script, "editjump") == 0) {
+        switch (frame) {
+            case 2: push_move(window, f_jump_x, f_tools_y); break;
+            case 3: push_button(window, f_jump_x, f_tools_y, true); break;
+            case 4: push_button(window, f_jump_x, f_tools_y, false); break;
+            case 6: push_text(window, "34"); break;
+            case 8: push_chord(window, SDLK_RETURN, SDL_SCANCODE_RETURN, false, false, true); break;
+            case 9: push_chord(window, SDLK_RETURN, SDL_SCANCODE_RETURN, false, false, false); break;
+            case 11: qa_dump_find("editjump", state, false); break;
+            case 13: push_move(window, 1310.0f, 500.0f); break;
+            default: break;
+        }
+        return;
+    }
+
+    // RM_WB_QA=editesc (Files editable editor): after Enter selected match 2/7
+    // in the focused editor, Esc closes the find bar but must NOT cancel /
+    // deactivate the editor (Escape is locked for the frame); query, current
+    // match and the editor selection stay intact.
+    if (std::strcmp(script, "editesc") == 0) {
+        switch (frame) {
+            case 3: push_chord(window, SDLK_F, SDL_SCANCODE_F, true, false, true); break;
+            case 4: push_chord(window, SDLK_F, SDL_SCANCODE_F, true, false, false); break;
+            case 6: push_text(window, "greet"); break;
+            case 8: push_chord(window, SDLK_RETURN, SDL_SCANCODE_RETURN, false, false, true); break;
+            case 9: push_chord(window, SDLK_RETURN, SDL_SCANCODE_RETURN, false, false, false); break;
+            case 11: qa_dump_find("editesc-before", state, false); break;
+            case 13: push_chord(window, SDLK_ESCAPE, SDL_SCANCODE_ESCAPE, false, false, true); break;
+            case 14: push_chord(window, SDLK_ESCAPE, SDL_SCANCODE_ESCAPE, false, false, false); break;
+            case 16: qa_dump_find("editesc-after", state, false); break;
+            default: break;
+        }
+        return;
+    }
+
+    // RM_WB_QA=manifestfind (Manifest editor, --tab manifest --select hello-f1):
+    // Ctrl+F -> type 1 (4 matches) -> Enter selects match 2/4 (line 4 "1.0.0")
+    // in the mod.ini editor; clicking Next selects match 3/4 (line 6 "api = 1").
+    if (std::strcmp(script, "manifestfind") == 0) {
+        switch (frame) {
+            case 3: push_chord(window, SDLK_F, SDL_SCANCODE_F, true, false, true); break;
+            case 4: push_chord(window, SDLK_F, SDL_SCANCODE_F, true, false, false); break;
+            case 6: push_text(window, "1"); break;
+            case 8: push_chord(window, SDLK_RETURN, SDL_SCANCODE_RETURN, false, false, true); break;
+            case 9: push_chord(window, SDLK_RETURN, SDL_SCANCODE_RETURN, false, false, false); break;
+            case 11: qa_dump_find("manifest-enter", state, true); break;
+            case 13: click(m_next_x, m_find_y, 14); break;
+            case 14: click(m_next_x, m_find_y, 14); break;
+            case 15: click(m_next_x, m_find_y, 14); break;
+            case 17: qa_dump_find("manifest-next", state, true); break;
+            case 19: push_move(window, 1310.0f, 500.0f); break;
+            default: break;
+        }
+        return;
+    }
+    (void)m_jump_x;
+    (void)m_tools_y;
+    (void)f_prev_x;
+    (void)f_go_x;
+}
+
 }  // namespace qa
 #endif
 
@@ -12879,6 +14209,11 @@ int main(int argc, char** argv) {
     std::string initial_file;
     bool file_preview_flag = false;
     bool editor_demo_flag = false;
+    std::string initial_find;
+    std::string initial_jump;
+    bool find_flag = false;
+    bool jump_flag = false;
+    bool copy_demo_flag = false;
     bool explicit_tab = false;
     bool graph_flag = false;
     for (int i = 1; i < argc; ++i) {
@@ -12972,6 +14307,14 @@ int main(int argc, char** argv) {
             file_preview_flag = true;
         } else if (arg == "--editor-demo") {
             editor_demo_flag = true;
+        } else if (arg == "--find") {
+            if (!next(initial_find)) return 2;
+            find_flag = true;
+        } else if (arg == "--jump-line") {
+            if (!next(initial_jump)) return 2;
+            jump_flag = true;
+        } else if (arg == "--copy-demo") {
+            copy_demo_flag = true;
         } else if (arg == "--tab") {
             std::string value;
             if (!next(value)) return 2;
@@ -13182,12 +14525,57 @@ int main(int argc, char** argv) {
         if (fs::is_directory(fs::u8path(state.bridge.ports), ec)) run_ports_list(state);
     }
 
+    // --find / --jump-line / --copy-demo: screenshot/QA state on the active
+    // editor context (Manifest tab -> mod.ini, otherwise the selected Files
+    // file). Applied after catalog/ports so the topbar status shows the
+    // find/jump/copy result; never writes files (copy only touches the
+    // clipboard, find/jump only move UI state/selection).
+    if (find_flag || jump_flag || copy_demo_flag) {
+        const bool manifest_context = state.active_tab == TabManifest;
+        editor::FindState& find = manifest_context ? state.manifest_find : state.file_find;
+        const std::string& text = manifest_context ? manifest_find_text(state) : file_find_text(state);
+        const std::string& copy_text = manifest_context ? manifest_copy_text(state) : file_copy_text(state);
+        const std::string label = manifest_context ? std::string("mod.ini") : state.selected_file;
+        const std::string full_path = manifest_context
+            ? (state.selected >= 0 ? (fs::u8path(state.mods[state.selected]) / "mod.ini").u8string() : std::string())
+            : (state.selected >= 0 && !state.selected_file.empty()
+                   ? (fs::u8path(state.mods[state.selected]) / fs::u8path(state.selected_file)).u8string()
+                   : std::string());
+        const bool searchable = manifest_context ? state.selected >= 0 : (state.selected >= 0 && (state.file_editable || file_preview_is_text(state)));
+        const bool editor_visible =
+            manifest_context ? (state.selected >= 0 && !state.manifest_highlight_view) : (state.selected >= 0 && state.file_editable && !state.file_highlight_view);
+        if (find_flag) {
+            if (searchable) {
+                find.query = initial_find;
+                open_editor_find(state, find, text, label);
+            } else {
+                std::fprintf(stderr, "rmworkbench: --find ignored: no searchable file/mod selected\n");
+            }
+        }
+        if (jump_flag) {
+            if (searchable) {
+                find.jump_input = initial_jump;
+                apply_jump_line(state, find, text, label, editor_visible);
+            } else {
+                std::fprintf(stderr, "rmworkbench: --jump-line ignored: no searchable file/mod selected\n");
+            }
+        }
+        if (copy_demo_flag) {
+            if (state.selected >= 0 && !full_path.empty() && (manifest_context || state.file_editable || file_preview_is_text(state))) {
+                copy_content_action(state, find, copy_text, label);
+            } else {
+                std::fprintf(stderr, "rmworkbench: --copy-demo ignored: no copyable file/mod selected\n");
+            }
+        }
+    }
+
     bool done = false;
     int frame = 0;
     while (!done) {
 #ifdef RM_WB_QA
         qa::inject_editor_script(window, frame);
         qa::inject_graph_script(window, frame);
+        qa::inject_find_script(window, state, frame);
 #endif
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
