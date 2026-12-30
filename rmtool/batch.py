@@ -1,4 +1,9 @@
-"""Build one Lua mod from a JSON list of item/armor/weapon/style declarations, publishing only on SDK success."""
+"""Build one Lua mod from a JSON list of content declarations, publishing only on SDK success.
+
+Supports item/armor/weapon, static/custom style, metadata-only
+quest/map/monster/recipe and native quest/map/recipe rows (batch-only for
+native recipes: they need a native weapon in the same batch).
+"""
 
 from __future__ import annotations
 
@@ -21,7 +26,10 @@ _COMMON = {"type", "id", "name", "description", "name_locales", "description_loc
 # Style entries have no native integer ID; ``_style_entry`` resolves their content key before
 # validating the remaining fields.  ``_STYLE_ALLOWED`` is what remains after ``id``/``key`` are
 # consumed (``key`` is a style-only alias for ``content_key``).
-_STYLE_FIELDS = {"base", "kinds", "art_slots", "arts", "style_id"}
+_STYLE_FIELDS = {
+    "base", "kinds", "art_slots", "arts", "style_id",
+    "custom", "controller", "controller_input", "moves", "hunter_arts", "motion_banks", "sync",
+}
 _STYLE_ALLOWED = (_COMMON - {"id"}) | _STYLE_FIELDS
 # A style ``id`` slug is lowercased into ``<mod-id-lower>:style/<slug>``; it never contains ':'.
 _STYLE_SLUG_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,47}")
@@ -34,6 +42,33 @@ _FIELDS = {
     "item": {"icon_type", "rarity", "sell_price", "max_carry"},
     "armor": {"part", "model_id", "price", "defense", "shop"},
     "weapon": {"weapon_kind", "model_id", "price", "rarity"} | set(_LEVEL_FIELDS),
+}
+
+# New metadata/native declaration types (no legacy native integer ID; map/quest/recipe
+# accept a native row under ``native``).
+_NEW_COMMON = {"type", "name", "description", "name_locales", "description_locales", "content_key", "key"}
+_NEW_META_COMMON = set(content.META_NUM_RANGES) | set(content.META_STR_FIELDS) | {"content_id"}
+_NEW_META_RECIPE = _NEW_META_COMMON | {"target", "item", "materials"}
+_NEW_NATIVE_KEYS = {
+    "map": set(content.NATIVE_MAP_FIELDS),
+    "quest": set(content.NATIVE_QUEST_FIELDS),
+    "recipe": set(content.NATIVE_RECIPE_FIELDS),
+    "monster": set(),
+}
+_NEW_FIELD_TYPES = {
+    "content_id": "int",
+    "target": "str",
+    "item": "item",
+    "materials": "list",
+    "group": "list",
+    "names": "list",
+    "unlock": "dict",
+    "prowler": "bool",
+    "required_species": "species",
+    "required_map": "int",
+    "player_start_area": "int",
+    "to": "str",
+    "level": "int",
 }
 
 
@@ -50,12 +85,21 @@ def add_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentParse
             "Style fields: "
             "name/name_locales, description/description_locales, base (name or 0..5), kinds (alias, 7..21 or array), "
             "art_slots (0..3), arts (ID or array, 0..65535), style_id (10..65535); base/kinds default to guild/gs "
-            '(pass null, "" or [] to omit them); optional fields accept null to omit.'
+            '(pass null, "" or [] to omit them); optional fields accept null to omit. '
+            "Custom styles add custom (true), controller (stock|swap_x_a|registered), controller_input "
+            "(stock|swap_x_a, only with registered), moves/hunter_arts (arrays), motion_banks (array of "
+            "player\\mot\\ paths), sync (1..3); custom styles require style_id, art_slots and exactly one kind. "
+            "Additional entry types: quest, map, monster, recipe. They are metadata-only unless a native row is given "
+            'under "native": map {id, areas, names?}; quest {quest_id, category, star, group, ...}; recipe '
+            "{kind, target, materials, level?, to?} (recipe native needs a native weapon entry in the same batch). "
+            "Monster native rows are not supported (metadata-only). Metadata fields: content_id (0x100..0xffff), "
+            "category/slot/size/kind, base_id/rarity/price/slots/level/defense/attack/duration/count/grade/rank/stack; "
+            "metadata recipe requires kind (shop|forge|upgrade|derive) plus optional target/item/price/materials."
         ),
     )
     parser.add_argument(
         "spec", metavar="SPEC",
-        help="UTF-8 JSON file with mod_id and a nonempty entries array (item/armor/weapon/style)",
+        help="UTF-8 JSON file with mod_id and a nonempty entries array (item/armor/weapon/style); also quest/map/monster/recipe",
     )
     parser.add_argument("--out", required=True, metavar="DIR", help="parent directory of the new mod")
     parser.add_argument("--json", action="store_true", help="emit one JSON report including SDK diagnostics")
@@ -131,6 +175,25 @@ def _validate_style_value(key: str, value: Any) -> None:
             raise ContentError(f"arts must be a Hunter Art ID 0..65535, an array of those, or null: {value!r}")
         if isinstance(value, list) and any(type(item) is not int for item in value):
             raise ContentError(f"arts array values must be integers 0..65535: {value!r}")
+    elif key == "custom":
+        if not isinstance(value, bool):
+            raise ContentError(f"custom must be a boolean or null: {value!r}")
+    elif key in {"controller", "controller_input"}:
+        if not isinstance(value, str):
+            raise ContentError(f"{key} must be a string or null: {value!r}")
+    elif key == "sync":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ContentError(f"sync must be an integer 1..3 or null: {value!r}")
+    elif key == "motion_banks":
+        if isinstance(value, str):
+            return
+        if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+            raise ContentError(f"motion_banks must be an array of resource path strings or null: {value!r}")
+    elif key in {"moves", "hunter_arts"}:
+        if not isinstance(value, list):
+            raise ContentError(f"{key} must be an array of objects or null: {value!r}")
+        if any(not isinstance(item, dict) for item in value):
+            raise ContentError(f"{key} entries must be JSON objects: {value!r}")
     elif isinstance(value, bool) or not isinstance(value, int):
         # art_slots / style_id
         limit = "0..3" if key == "art_slots" else "10..65535"
@@ -138,7 +201,7 @@ def _validate_style_value(key: str, value: Any) -> None:
 
 
 def _style_entry(mod_id: str, row: dict[str, Any], style_index: int) -> Declaration:
-    """Build one static ``mhgu.style`` declaration from a batch entry.
+    """Build one ``mhgu.style`` declaration (static or ``custom=true``) from a batch entry.
 
     Styles have no native integer row ID.  A style key comes from exactly one of:
 
@@ -184,16 +247,156 @@ def _style_entry(mod_id: str, row: dict[str, Any], style_index: int) -> Declarat
             mod_id, f"style/{slug}" if slug is not None else f"style/{style_index}"
         )
     row.pop("type")
+    if "custom" in row and row["custom"] is None:
+        row.pop("custom")
     return content.declaration(mod_id, ctype=content.STYLE_TYPE, native_id=None, **row)
 
 
-def _entry(mod_id: str, raw: Any, style_index: int = 1) -> Declaration:
+def _validate_new_top_value(kind: str, key: str, value: Any) -> None:
+    """Type-check a top-level metadata field for the new declaration types."""
+    if key in {"name", "description", "content_key"}:
+        if not isinstance(value, str) or "\x00" in value:
+            raise ContentError(f"{key} must be a string without NUL")
+        value.encode("utf-8")
+    elif key in {"name_locales", "description_locales"}:
+        if not isinstance(value, dict):
+            raise ContentError(f"{key} must be an object mapping language codes to strings")
+        for text in value.values():
+            if not isinstance(text, str) or "\x00" in text:
+                raise ContentError(f"{key} values must be strings without NUL")
+            text.encode("utf-8")
+    elif key in content.META_NUM_RANGES:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ContentError(f"{key} must be an integer: {value!r}")
+    elif key in content.META_STR_FIELDS:
+        if not isinstance(value, str) or not value or "\x00" in value:
+            raise ContentError(f"{key} must be a non-empty string without NUL: {value!r}")
+    elif key == "content_id":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ContentError(f"content_id must be an integer 0x100..0xffff: {value!r}")
+    elif key == "target":
+        if not isinstance(value, str) or "\x00" in value:
+            raise ContentError(f"target must be a content key string without NUL: {value!r}")
+    elif key == "item":
+        if isinstance(value, bool) or not isinstance(value, (str, int)):
+            raise ContentError(f"item must be a namespaced item key or numeric item ID: {value!r}")
+    elif key == "materials":
+        if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
+            raise ContentError(f"materials must be an array of {{item, qty}} objects: {value!r}")
+
+
+def _validate_new_native_types(kind: str, native: dict[str, Any]) -> None:
+    """Type-check native row fields before content.declaration validates ranges."""
+    for field, value in native.items():
+        if value is None:
+            continue
+        if field in {"id", "areas", "quest_id", "star", "required_map", "player_start_area", "level", "qty"}:
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ContentError(f"{kind}.native.{field} must be an integer: {value!r}")
+        elif field in {"kind", "category", "target", "to"}:
+            if not isinstance(value, str):
+                raise ContentError(f"{kind}.native.{field} must be a string: {value!r}")
+        elif field in {"names", "group", "materials"}:
+            if not isinstance(value, list):
+                raise ContentError(f"{kind}.native.{field} must be an array: {value!r}")
+            if field == "materials" and any(not isinstance(item, dict) for item in value):
+                raise ContentError(f"{kind}.native.materials entries must be objects: {value!r}")
+            if field == "names" and any(not isinstance(item, str) for item in value):
+                raise ContentError(f"{kind}.native.names entries must be strings: {value!r}")
+            if field == "group" and any(isinstance(item, bool) or not isinstance(item, int) for item in value):
+                raise ContentError(f"{kind}.native.group entries must be integers 0..255: {value!r}")
+        elif field == "prowler":
+            if not isinstance(value, bool):
+                raise ContentError(f"{kind}.native.prowler must be a boolean: {value!r}")
+        elif field == "unlock":
+            if not isinstance(value, dict):
+                raise ContentError(f"{kind}.native.unlock must be an object {{kind, quest_id?}}: {value!r}")
+        elif field == "required_species":
+            if isinstance(value, bool) or not isinstance(value, (int, list)):
+                raise ContentError(f"{kind}.native.required_species must be an integer or array of integers: {value!r}")
+            if isinstance(value, list) and any(isinstance(item, bool) or not isinstance(item, int) for item in value):
+                raise ContentError(f"{kind}.native.required_species entries must be integers 0..65535: {value!r}")
+
+
+def _new_entry(mod_id: str, row: dict[str, Any], index: int) -> Declaration:
+    """Build one metadata-only/native quest/map/monster/recipe declaration from a batch entry."""
+    kind = row["type"]
+    row = row.copy()
+    if "id" in row:
+        raise ContentError(
+            f"{kind} entries have no native integer id field; use content_key/key for the content key, "
+            f"native {{...}} for native row IDs, or content_id for catalog IDs"
+        )
+    if "key" in row:
+        if "content_key" in row:
+            raise ContentError(f"{kind} entries accept only one of content_key or key")
+        row["content_key"] = row.pop("key")
+    native = row.pop("native", None)
+    if native is not None:
+        if kind == "monster":
+            raise ContentError(
+                "native monster rows are not supported by the builder: only metadata-only monster declarations are "
+                "generated (hand-write mhgu.native_rows / native batches for playable monsters; see "
+                "docs/RUNTIME-MODS-MONSTERS.md and tests/forge_rows.lua)"
+            )
+        if not isinstance(native, dict):
+            raise ContentError(f"{kind} native must be an object with native row fields: {native!r}")
+        unknown_native = sorted(set(native) - _NEW_NATIVE_KEYS[kind])
+        if unknown_native:
+            raise ContentError(
+                f"{kind} native: unknown field(s): {', '.join(unknown_native)} "
+                f"(allowed: {', '.join(sorted(_NEW_NATIVE_KEYS[kind]))})"
+            )
+        _validate_new_native_types(kind, native)
+    if native is not None and kind == "recipe":
+        stray = sorted(set(row) & set(content.NATIVE_RECIPE_FIELDS))
+        if stray:
+            raise ContentError(
+                f"native recipe fields belong inside native {{...}}: {', '.join(stray)} "
+                "(top-level kind/target/materials/level/to are for metadata-only recipes)"
+            )
+    metadata_allowed = (
+        {"content_id"} if kind == "recipe" and native is not None
+        else _NEW_META_RECIPE if kind == "recipe"
+        else _NEW_META_COMMON
+    )
+    allowed = _NEW_COMMON | metadata_allowed
+    unknown = sorted(set(row) - allowed)
+    if unknown:
+        raise ContentError(
+            f"{kind} entry: unknown field(s): {', '.join(unknown)} (allowed: {', '.join(sorted(allowed))})"
+        )
+    for field, value in row.items():
+        if field == "type":
+            continue
+        _validate_new_top_value(kind, field, value)
+    metadata = {field: row[field] for field in row if field in metadata_allowed and row[field] is not None}
+    content_key = row.get("content_key")
+    if content_key is None:
+        content_key = content.default_content_key(mod_id, f"{kind}/{index}")
+    return content.declaration(
+        mod_id,
+        ctype=kind,
+        native_id=None,
+        name=row.get("name"),
+        description=row.get("description", ""),
+        name_locales=row.get("name_locales"),
+        description_locales=row.get("description_locales"),
+        content_key=content_key,
+        metadata=metadata or None,
+        native=native,
+    )
+
+
+def _entry(mod_id: str, raw: Any, style_index: int = 1, new_index: int = 1) -> Declaration:
     if not isinstance(raw, dict):
         raise ContentError("expected an object")
     row = raw.copy()
     kind = row.get("type")
+    if kind in content.METADATA_TYPES:
+        return _new_entry(mod_id, row, new_index)
     if kind not in content.CONTENT_TYPES:
-        raise ContentError("type must be one of: " + ", ".join(content.CONTENT_TYPES))
+        raise ContentError("type must be one of: " + ", ".join(content.BUILDER_TYPES))
     if kind == content.STYLE_TYPE:
         return _style_entry(mod_id, row, style_index)
     _validate_fields(row, _COMMON | _FIELDS[kind], {"type", "id"})
@@ -222,14 +425,19 @@ def read_spec(path: Path) -> tuple[dict[str, str], list[Declaration]]:
     slots: dict[tuple[str, int, int | None], int] = {}
     armor: dict[int, int] = {}
     styles = 0
+    new_counts = {kind: 0 for kind in content.METADATA_TYPES}
     for i, raw in enumerate(rows):
         try:
-            if isinstance(raw, dict) and raw.get("type") == content.STYLE_TYPE:
+            raw_type = raw.get("type") if isinstance(raw, dict) else None
+            if raw_type == content.STYLE_TYPE:
                 styles += 1
-            entry = _entry(spec["mod_id"], raw, styles)
+            elif isinstance(raw_type, str) and raw_type in new_counts:
+                new_counts[raw_type] += 1
+            new_index = new_counts[raw_type] if isinstance(raw_type, str) and raw_type in new_counts else 0
+            entry = _entry(spec["mod_id"], raw, styles, new_index)
             key = (entry.ctype, entry.key)  # The SDK has a different registry per type.
-            if entry.ctype != content.STYLE_TYPE:
-                # Styles have no native integer row ID: only their content key is unique.
+            if entry.ctype in content.TYPES:
+                # Legacy native types dedupe by row ID + part; styles/new types dedupe by content key.
                 slot = (entry.ctype, entry.native_id, entry.part)
                 if slot in slots:
                     raise ContentError(f"duplicate {entry.ctype} ID {entry.native_id} with entries[{slots[slot]}]")
@@ -242,9 +450,43 @@ def read_spec(path: Path) -> tuple[dict[str, str], list[Declaration]]:
                         f"armor series {entry.native_id} must share model_id, price, defense and shop with entries[{first}]"
                     )
             keys[key] = i
-            if entry.ctype != content.STYLE_TYPE:
+            if entry.ctype in content.TYPES:
                 slots[slot] = i
             entries.append(entry)
+        except ContentError as exc:
+            raise ContentError(f"entries[{i}]: {exc}") from exc
+    # Cross-entry checks: native map/quest IDs, native recipes, and recipe references.
+    by_key = {entry.key: entry for entry in entries}
+    index_by_key = {entry.key: i for i, entry in enumerate(entries)}
+    map_ids: dict[int, int] = {}
+    quest_ids: dict[int, int] = {}
+    native_ops: dict[tuple[object, ...], int] = {}
+    for i, entry in enumerate(entries):
+        try:
+            if entry.ctype == "map" and entry.mode == "native" and entry.native_id is not None:
+                first = map_ids.setdefault(entry.native_id, i)
+                if first != i:
+                    raise ContentError(f"duplicate native map id {entry.native_id} with entries[{first}]")
+            if entry.ctype == "quest" and entry.mode == "native" and entry.native_id is not None:
+                first = quest_ids.setdefault(entry.native_id, i)
+                if first != i:
+                    raise ContentError(f"duplicate native quest_id {entry.native_id} with entries[{first}]")
+            recipe = entry.recipe
+            if recipe is not None and recipe.native:
+                if recipe.kind in ("shop", "forge"):
+                    op: tuple[object, ...] = (recipe.target, recipe.kind)
+                elif recipe.kind == "upgrade":
+                    op = (recipe.target, recipe.kind, recipe.level)
+                else:
+                    op = ()
+                if op:
+                    first = native_ops.setdefault(op, i)
+                    if first != i:
+                        label = recipe.kind if len(op) == 2 else f"{recipe.kind} level {recipe.level}"
+                        raise ContentError(
+                            f"duplicate native {label} recipe for target {recipe.target!r} with entries[{first}]"
+                        )
+            content.validate_recipe_refs(entry, by_key)
         except ContentError as exc:
             raise ContentError(f"entries[{i}]: {exc}") from exc
     return spec, entries
@@ -275,7 +517,18 @@ def _build(repo: RelinkRepo, spec: Path, root: Path) -> dict[str, Any]:
         "mod_id": metadata["mod_id"],
         "output": str(out) if check.returncode == 0 else None,
         "entries": [
-            {"type": e.ctype, "id": e.native_id, "content_key": e.key, **({"part": e.part} if e.part is not None else {})}
+            {
+                "type": e.ctype,
+                "id": e.native_id,
+                "content_key": e.key,
+                **({"part": e.part} if e.part is not None else {}),
+                **({"mode": e.mode} if e.mode is not None else {}),
+                **(
+                    {"custom": True, "style_id": e.style.style_id}
+                    if (e.ctype == content.STYLE_TYPE and e.style is not None and e.style.custom)
+                    else {}
+                ),
+            }
             for e in entries
         ],
         "check": {"returncode": check.returncode, "stdout": check_stdout, "stderr": check_stderr},

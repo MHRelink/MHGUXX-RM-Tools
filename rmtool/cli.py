@@ -460,16 +460,194 @@ def _parse_locale_items(items: list[str] | None) -> dict[str, str] | None:
     return out or None
 
 
+def _auto_int(value: str) -> int:
+    try:
+        return int(value, 0)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid integer: {value!r}") from None
+
+
+def _parse_meta_items(items: list[str] | None) -> dict[str, object] | None:
+    """Parse repeatable ``--meta KEY=VALUE`` items (JSON scalars/arrays/objects)."""
+    out: dict[str, object] = {}
+    for item in items or []:
+        if "=" not in item:
+            raise content_mod.ContentError(f"--meta must be KEY=VALUE: {item!r}")
+        key, raw = item.split("=", 1)
+        key = key.strip()
+        raw = raw.strip()
+        if not key:
+            raise content_mod.ContentError(f"--meta has an empty key: {item!r}")
+        if key in out:
+            raise content_mod.ContentError(f"duplicate --meta key {key!r}")
+        out[key] = _parse_meta_value(raw)
+    return out or None
+
+
+def _parse_meta_value(raw: str) -> object:
+    lowered = raw.lower()
+    if lowered == "true":
+        return True
+    if lowered == "false":
+        return False
+    try:
+        return int(raw, 0)
+    except ValueError:
+        pass
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return raw
+
+
+def _read_json_file(label: str, path: str) -> object:
+    try:
+        return json.loads(Path(path).expanduser().read_text(encoding="utf-8-sig"))
+    except OSError as exc:
+        raise content_mod.ContentError(f"{label} cannot be read ({path}): {exc}") from exc
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise content_mod.ContentError(f"{label} must be valid JSON ({path}): {exc}") from exc
+
+
+def _parse_json_arg(label: str, raw: str) -> object:
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise content_mod.ContentError(f"{label} must be JSON: {exc}") from exc
+
+
+def _parse_int_list(label: str, raw: str) -> list[int]:
+    tokens = [part.strip() for part in raw.split(",")]
+    if any(not token for token in tokens):
+        raise content_mod.ContentError(f"{label} has an empty value in comma-separated list: {raw!r}")
+    try:
+        return [int(token, 0) for token in tokens]
+    except ValueError:
+        raise content_mod.ContentError(f"{label} must be comma-separated integers: {raw!r}") from None
+
+
+def _parse_required_species(raw: str) -> int | list[int]:
+    values = _parse_int_list("--required-species", raw)
+    return values[0] if len(values) == 1 else values
+
+
+def _parse_unlock(raw: str) -> dict[str, object]:
+    token = raw.strip()
+    if token in ("always", "locked"):
+        return {"kind": token}
+    if token.startswith("mirror:"):
+        try:
+            quest_id = int(token.split(":", 1)[1], 0)
+        except ValueError:
+            raise content_mod.ContentError("--unlock mirror:<QUEST_ID> requires an integer quest ID") from None
+        return {"kind": "mirror", "quest_id": quest_id}
+    raise content_mod.ContentError(f"--unlock must be always, locked or mirror:QUEST_ID: {raw!r}")
+
+
 def cmd_content_new(args: argparse.Namespace) -> int:
     try:
         repo = _relink(args)
         name_locales = _parse_locale_items(args.name_locale)
         description_locales = _parse_locale_items(args.description_locale)
+        ctype = args.type
+        custom = bool(args.custom)
+        if custom and ctype != content_mod.STYLE_TYPE:
+            raise content_mod.ContentError("--custom is only valid with --type style")
+        base: object = args.base
+        if ctype == content_mod.STYLE_TYPE and base is None:
+            base = None if custom else content_mod.DEFAULT_STYLE_BASE
+        moves = None
+        if args.moves_file:
+            moves = _read_json_file("--moves-file", args.moves_file)
+            if not isinstance(moves, list):
+                raise content_mod.ContentError("--moves-file must contain a JSON array of move objects")
+        hunter_arts = None
+        if args.hunter_arts_file:
+            hunter_arts = _read_json_file("--hunter-arts-file", args.hunter_arts_file)
+            if not isinstance(hunter_arts, list):
+                raise content_mod.ContentError("--hunter-arts-file must contain a JSON array of Hunter Art objects")
+        metadata = _parse_meta_items(args.meta) or {}
+        if args.content_id is not None:
+            if "content_id" in metadata:
+                raise content_mod.ContentError("content_id given twice (--content-id and --meta content_id=...)")
+            metadata["content_id"] = args.content_id
+        native_arg = None
+        native_id_arg: int | None = args.native_id
+        if ctype in content_mod.METADATA_TYPES:
+            native_id_arg = None
+            if args.native:
+                if ctype == "map":
+                    if args.native_id is None:
+                        raise content_mod.ContentError("--id is required for a native map row (28..99)")
+                    if args.areas is None:
+                        raise content_mod.ContentError("--areas is required for a native map row (1..13)")
+                    native_arg = {"id": args.native_id, "areas": args.areas}
+                    if args.map_names is not None:
+                        native_arg["names"] = _parse_json_arg("--map-names", args.map_names)
+                elif ctype == "quest":
+                    if args.native_id is not None:
+                        raise content_mod.ContentError("--id is not used for quest rows; pass --quest-id for a native quest")
+                    if args.quest_id is None:
+                        raise content_mod.ContentError("--quest-id is required for a native quest row (>= 10000000)")
+                    if args.category is None:
+                        raise content_mod.ContentError("--category is required for a native quest row (village|hub|arena|training|special_permit)")
+                    if args.star is None:
+                        raise content_mod.ContentError("--star is required for a native quest row")
+                    if args.group is None:
+                        raise content_mod.ContentError("--group is required for a native quest row (three bytes 0..255, e.g. 0,0,0)")
+                    native_arg = {
+                        "quest_id": args.quest_id,
+                        "category": args.category,
+                        "star": args.star,
+                        "group": _parse_int_list("--group", args.group),
+                    }
+                    if args.prowler:
+                        native_arg["prowler"] = True
+                    if args.unlock is not None:
+                        native_arg["unlock"] = _parse_unlock(args.unlock)
+                    if args.required_species is not None:
+                        native_arg["required_species"] = _parse_required_species(args.required_species)
+                    if args.required_map is not None:
+                        native_arg["required_map"] = args.required_map
+                    if args.player_start_area is not None:
+                        native_arg["player_start_area"] = args.player_start_area
+                elif ctype == "recipe":
+                    raise content_mod.ContentError(
+                        "native recipes need a native weapon in the same mod; `content new` builds one declaration — "
+                        "use `content batch` with a weapon entry + native recipe, or hand-write mhgu.recipe(...)"
+                    )
+                elif ctype == "monster":
+                    raise content_mod.ContentError(
+                        "native monster rows are not supported by the builder; only metadata-only monster declarations "
+                        "are generated (use mhgu.native_rows / native batches for playable monsters)"
+                    )
+            else:
+                if args.native_id is not None:
+                    raise content_mod.ContentError(
+                        f"--id is not a native row ID for metadata-only {ctype}; use --content-id for the catalog ID, "
+                        "or --native for a native row (map/quest/recipe)"
+                    )
+                for flag, value in (
+                    ("--areas", args.areas), ("--quest-id", args.quest_id), ("--star", args.star),
+                    ("--group", args.group), ("--unlock", args.unlock),
+                    ("--required-species", args.required_species), ("--required-map", args.required_map),
+                    ("--player-start-area", args.player_start_area), ("--map-names", args.map_names),
+                ):
+                    if value is not None:
+                        raise content_mod.ContentError(f"{flag} requires --native (native map/quest row)")
+                if args.prowler:
+                    raise content_mod.ContentError("--prowler requires --native (native quest row)")
+                if args.category is not None:
+                    metadata["category"] = args.category
+        elif args.native:
+            raise content_mod.ContentError(
+                "--native is only valid for quest/map/recipe (custom styles use --custom; native recipes require batch)"
+            )
         return content_mod.create_content_mod(
             repo,
             args.mod_id,
-            ctype=args.type,
-            native_id=args.native_id,
+            ctype=ctype,
+            native_id=native_id_arg,
             name=args.name,
             description=args.description,
             name_locales=name_locales,
@@ -494,11 +672,20 @@ def cmd_content_new(args: argparse.Namespace) -> int:
             kire_levels=args.kire_level,
             slots=args.slots,
             affinities=args.affinity,
-            base=args.base,
+            base=base,
             kinds=args.kinds,
             art_slots=args.art_slots,
             arts=args.arts,
             style_id=args.style_id,
+            custom=custom,
+            controller=args.controller,
+            controller_input=args.controller_input,
+            moves=moves,
+            hunter_arts=hunter_arts,
+            motion_banks=args.motion_banks,
+            sync=args.sync,
+            metadata=metadata or None,
+            native=native_arg,
         )
     except content_mod.ContentError as exc:
         _print_error(str(exc))
@@ -1207,13 +1394,20 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_relink(p)
     p.set_defaults(func=lambda args: batch.run(args, _relink))
 
-    p = csub.add_parser("new", help="create a Lua content mod for item/armor/weapon/style and run rmod_check")
+    p = csub.add_parser(
+        "new",
+        help="create a Lua content mod for item/armor/weapon/style/custom style/quest/map/monster/recipe and run rmod_check",
+    )
     _add_common_relink(p)
     p.add_argument("mod_id", metavar="MOD_ID", help="mod id (directory name / [mod] id)")
-    p.add_argument("--type", choices=content_mod.CONTENT_TYPES, required=True, help="content type (item/armor/weapon/style)")
+    p.add_argument(
+        "--type", choices=content_mod.BUILDER_TYPES, required=True,
+        help="content type (item/armor/weapon/style; quest/map/monster/recipe; style --custom for custom=true)",
+    )
     p.add_argument("--id", dest="native_id", type=int, default=None, metavar="NATIVE_ID",
-                   help="native game ID (required for item/armor/weapon: item 2991..65534, armor 1287..65535, weapon data_id 256..65535; ignored for style)")
-    p.add_argument("--name", default=None, help="display name of the item/armor/weapon (or use --name-locale)")
+                   help="native game ID (required for item/armor/weapon: item 2991..65534, armor 1287..65535, weapon data_id 256..65535; "
+                        "map native id 28..99 with --native; ignored for style and metadata-only types)")
+    p.add_argument("--name", default=None, help="display name (optional for metadata-only/native quest/map/monster/recipe; required for others unless --name-locale)")
     p.add_argument("--name-locale", action="append", default=[], metavar="LANG=TEXT",
                    help="localized name entry (repeatable; en/es/zh/ko/ja/fr/de/ru)")
     p.add_argument("--description", default="", help="item/equipment description (or use --description-locale)")
@@ -1239,13 +1433,52 @@ def build_parser() -> argparse.ArgumentParser:
                    help="weapon attack per level (default 82); N or N,N,N")
     p.add_argument("--kire-type", type=str, default=None, metavar="N[,N...]",
                    help="weapon kire_type per level (default 1); N or N,N,N")
-    p.add_argument("--base", default=content_mod.DEFAULT_STYLE_BASE, metavar="STYLE",
-                   help="style base: guild|striker|alchemy|aerial|adept|valor or 0..5 (default guild; pass \"\" to omit base; style only)")
+    p.add_argument("--base", default=None, metavar="STYLE",
+                   help="static style base: guild|striker|alchemy|aerial|adept|valor or 0..5 (default guild for static styles; "
+                        "pass \"\" to omit base; custom=true styles must omit base)")
     p.add_argument("--kinds", default=content_mod.DEFAULT_STYLE_KINDS, metavar="K[,K...]",
                    help="style weapon kinds/aliases (gs,ls,sns,db,hammer,hh,lance,gl,sa,cb,ig,lbg,hbg,bow) or 7..21; pass \"\" for all kinds (default gs; style only)")
-    p.add_argument("--art-slots", dest="art_slots", type=int, default=None, metavar="N", help="style Hunter Art slots 0..3 (optional; style only)")
-    p.add_argument("--arts", default=None, metavar="ID[,ID...]", help="style compatible Hunter Art IDs 0..65535, comma-separated (optional; style only)")
-    p.add_argument("--style-id", dest="style_id", type=int, default=None, metavar="ID", help="global custom style ID 10..65535 (optional; auto-allocated from 10 when omitted; style only)")
+    p.add_argument("--art-slots", dest="art_slots", type=int, default=None, metavar="N",
+                   help="style Hunter Art slots 0..3 (optional for static styles; required for --custom)")
+    p.add_argument("--arts", default=None, metavar="ID[,ID...]",
+                   help="style Hunter Art IDs: static styles compatible list 0..65535; --custom vanilla filter 1..190 unique (comma-separated)")
+    p.add_argument("--style-id", dest="style_id", type=int, default=None, metavar="ID",
+                   help="global custom style ID 10..65535 (optional/auto-allocated from 10 for static styles; required for --custom)")
+    p.add_argument("--custom", action="store_true",
+                   help="style only: emit a custom=true native style row (requires --style-id, --controller and --art-slots; "
+                        "exactly one --kinds entry; optional --arts filter 1..190, --moves-file, --hunter-arts-file, --motion-banks, --sync)")
+    p.add_argument("--controller", choices=content_mod.CUSTOM_CONTROLLERS, default=None,
+                   help="custom style controller: stock|swap_x_a|registered (required with --custom)")
+    p.add_argument("--controller-input", dest="controller_input", choices=content_mod.CUSTOM_CONTROLLER_INPUTS, default=None,
+                   help="local controller input for --controller registered: stock|swap_x_a")
+    p.add_argument("--moves-file", metavar="FILE",
+                   help="custom style: JSON file with an array of move objects (moves[] schema; see AUTHORING.md)")
+    p.add_argument("--hunter-arts-file", metavar="FILE",
+                   help="custom style: JSON file with an array of Hunter Art objects (hunter_arts[] schema)")
+    p.add_argument("--motion-banks", metavar="PATH[,PATH...]",
+                   help="custom style: comma-separated private LMT paths under player\\mot\\ (motion banks 8..15)")
+    p.add_argument("--sync", type=int, default=None, metavar="N",
+                   help="custom style: optional multiplayer action replay version 1..3 (requires moves)")
+    p.add_argument("--native", action="store_true",
+                   help="quest/map: emit a native row instead of metadata-only (map: --id + --areas; quest: --quest-id, --category, --star, --group); "
+                        "recipe native rows require `content batch` with a native weapon")
+    p.add_argument("--content-id", dest="content_id", type=_auto_int, default=None, metavar="ID",
+                   help="metadata/native quest/map/monster/recipe: catalog content_id 0x100..0xffff (auto-allocated 0x7000..0xffff when omitted)")
+    p.add_argument("--meta", action="append", default=[], metavar="KEY=VALUE",
+                   help="metadata-only quest/map/monster/recipe (or catalog fields on native rows): repeatable field, e.g. "
+                        "--meta category=hub --meta 'materials=[{\"item\":5301,\"qty\":2}]'")
+    p.add_argument("--areas", type=int, default=None, metavar="N", help="native map: area count 1..13 (required with --native --type map)")
+    p.add_argument("--map-names", metavar="JSON", help="native map: JSON array of 9 localized names (jpn,eng,fre,spa,ger,ita,kor,chT,chS)")
+    p.add_argument("--quest-id", type=_auto_int, default=None, metavar="ID", help="native quest: quest_id >= 10000000 (required with --native --type quest)")
+    p.add_argument("--category", default=None, metavar="CAT",
+                   help="native quest category (village|hub|arena|training|special_permit) or metadata category field")
+    p.add_argument("--star", type=int, default=None, metavar="N", help="native quest star rank (category-specific range)")
+    p.add_argument("--group", default=None, metavar="A,B,C", help="native quest rQuestGroup bytes 0..255, e.g. 0,0,0")
+    p.add_argument("--unlock", default=None, metavar="always|locked|mirror:ID", help="native quest unlock rule (default always)")
+    p.add_argument("--required-species", default=None, metavar="ID[,ID...]", help="native quest required species ID(s) 1..65535 (0 = none)")
+    p.add_argument("--required-map", type=int, default=None, metavar="ID", help="native quest required custom map ID 28..99")
+    p.add_argument("--player-start-area", type=int, default=None, metavar="N", help="native quest player start area 0..12")
+    p.add_argument("--prowler", action="store_true", help="native quest: mark as Prowler quest")
     p.add_argument("--kire-level", type=str, default=None, metavar="N[,N...]", help="optional weapon kire_level per level")
     p.add_argument("--slots", type=str, default=None, metavar="N[,N...]", help="optional weapon slots per level")
     p.add_argument("--affinity", type=str, default=None, metavar="N[,N...]", help="optional weapon affinity per level")

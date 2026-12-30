@@ -17,6 +17,42 @@ Capabilities
   Styles have no native integer row ID; the default content key is
   ``<mod-id-lower>:style``.  This is the static (non-``custom``) style slice:
   no native style rows, moves, controllers, gauge HUD or Lua callbacks.
+* ``custom=true`` style declarations (``--type style --custom`` / batch
+  ``{"type": "style", "custom": true, ...}``) built on the upstream native
+  style path: explicit global ``style_id`` (10..65535), a Relink controller
+  (``stock``, ``swap_x_a`` or ``registered`` + ``controller_input``), exactly
+  one hunter ``kinds`` entry (7..21, excluding unused class 5 / kind 12),
+  required ``art_slots`` (0..3), an optional allowed-arts filter (1..190,
+  unique), ``motion_banks`` (private LMT paths), ``sync`` (1..3, needs moves),
+  structured ``moves`` (including hits, sweeps, projectiles, branches, air
+  moves and art-cancel windows) and ``hunter_arts``.  Field and graph rules
+  mirror ``mhgu.lua`` ``validate_style`` / ``native_batch`` plus the GU
+  backend ``custom::validate`` / ``Binding::valid`` / sweep / projectile
+  validators so the generated native batch is accepted offline.  The builder
+  requires ``style_id`` and ``art_slots`` explicitly because ``mhgu.lua``
+  refuses to auto-allocate ``style_id`` for a native style row; a
+  ``registered`` controller emits both the ``styles`` and ``controllers``
+  native rows atomically through ``mhgu.finalize()``.
+* Metadata-only ``quest`` / ``map`` / ``monster`` / ``recipe`` declarations
+  (``--type quest|map|monster|recipe``, batch entries without ``native``):
+  emit ``mhgu.quest`` / ``mhgu.map`` / ``mhgu.monster`` / ``mhgu.recipe``
+  metadata accepted by ``validate_extras`` / ``validate_meta_fields``:
+  optional localized name/description, optional ``content_id``
+  (0x100..0xffff), the ``META_NUM``/``META_STR`` catalog fields, and for
+  recipes the required ``kind`` (``shop``/``forge``/``upgrade``/``derive``)
+  plus optional ``target``/``item``/``price``/``materials``.  These entries
+  claim catalog IDs and export ``rm.content_meta`` only; they do **not**
+  register playable quests/maps/monsters/recipes (native rows are required).
+* Native row ``map`` and ``quest`` declarations (``--native`` /
+  batch ``"native": {...}``): emit ``mhgu.map(..., {native={id,areas,names?}})` and
+  ``mhgu.quest(..., {native={quest_id,category,star,group,unlock,...}})``
+  rows in the ``maps`` / ``quests`` native batch.  Fields and ranges mirror
+  ``mhgu.lua`` ``native_batch``, the GU backend ``Map`` / ``JsonQuest``
+  validators and ``tests/forge_rows.lua``.  Native ``recipe`` rows (batch
+  only, ``"native": {"kind": ..., "target": ...}`) emit
+  ``mhgu.recipe(..., {native=true, ...})`` into a native weapon declared in
+  the same mod (``native`` gunsmith shop/forge/upgrade/derive).  Native
+  monster rows are intentionally not emitted (see the limits below).
 * Localized names and descriptions: upstream accepts either a plain string or a
   locale table (``name = { en = "...", zh = "..." }``,
   ``description = { ... }``).  ``name_locales`` / ``description_locales`` emit
@@ -64,11 +100,17 @@ non-decreasing, at most 21 armor levels).  ``rmod_check.py`` only validates the
 manifest/Lua statically, so those native limits are documented in the generated
 README for single-entry builds. JSON batches enforce them before staging any files.
 
-This is intentionally a bounded slice: item / armor / weapon declarations plus
-static (non-``custom``) style metadata with safe, documented fields.  Complex
-content (custom native styles with moves/controllers, gauge HUD and callbacks,
-quests, maps, monsters, amulets, presets) still belongs in hand-written content
-or dedicated builders; see ``docs/ROADMAP.md``.
+Out of scope (verified against ``mhgu.lua`` / the GU backend and documented in
+the generated README and ``docs/AUTHORING.md``): custom monsters (native
+``monsters`` rows require species resources and a controller/behavior graph;
+the builder only emits monster metadata), amulets (one ``amulets`` native row
+combines ``tiers`` + ``skill_pools`` + ``slot_pools``), effect/trait presets
+(``effect_presets``/``trait_presets`` only store template references; no
+template provider is bundled and multiple entries must be merged into one
+``mhgu.native_rows`` object), standalone controllers (the backend rejects an
+unbound controller; use ``--controller registered`` on a custom style),
+``gauge``/``commands``/Lua callbacks and hand-written native weapons/armor
+outside the builder.  See ``docs/ROADMAP.md``.
 """
 
 from __future__ import annotations
@@ -92,6 +134,80 @@ STYLE_TYPE = "style"
 
 #: All content types accepted by the single-entry builder (``content new``).
 CONTENT_TYPES = TYPES + (STYLE_TYPE,)
+
+#: Metadata-only declaration types (native rows are optional for map/quest/recipe).
+METADATA_TYPES = ("quest", "map", "monster", "recipe")
+
+#: New declaration types that also accept a native row (``--native`` / batch ``native``).
+NATIVE_ROW_TYPES = ("quest", "map", "recipe")
+
+#: Every type accepted by ``content new --type`` and ``content batch`` entries.
+#: ``CONTENT_TYPES`` stays the legacy item/armor/weapon/style tuple for compatibility.
+BUILDER_TYPES = CONTENT_TYPES + METADATA_TYPES
+
+#: Relink native style controllers (``mhgu.lua`` ``validate_style`` / ``Binding::valid``).
+CUSTOM_CONTROLLERS = ("stock", "swap_x_a", "registered")
+CUSTOM_CONTROLLER_INPUTS = ("stock", "swap_x_a")
+
+#: Native custom-style bounds mirrored from ``mhgu.lua`` / the GU backend.
+CUSTOM_ART_ID_RANGE = (1, 190)
+CUSTOM_ART_SLOTS_RANGE = (0, 3)
+CUSTOM_SYNC_RANGE = (1, 3)
+CUSTOM_MOVE_LIMIT = 256
+CUSTOM_HUNTER_ART_LIMIT = 64
+CUSTOM_MOTION_BANK_LIMIT = 8
+CUSTOM_PROJECTILE_LIMIT = 16
+CUSTOM_MOVE_START_RANGE = (0, 3600)
+CUSTOM_MOVE_END_RANGE = (1, 3600)
+CUSTOM_MOVE_BLEND_RANGE = (0, 60)
+CUSTOM_MOVE_RATE_RANGE = (10, 400)
+CUSTOM_REPLACE_RANGE = (0, 799)
+
+#: ``mhgu.lua`` ``validate_meta_fields`` tables (metadata-only declarations).
+META_NUM_RANGES: dict[str, tuple[int, int]] = {
+    "base_id": (0, 65535),
+    "rarity": (0, 10),
+    "price": (0, 99999999),
+    "slots": (0, 3),
+    "level": (0, 32),
+    "defense": (0, 9999),
+    "attack": (0, 9999),
+    "duration": (0, 999999),
+    "count": (1, 9999),
+    "grade": (0, 10),
+    "rank": (0, 10),
+    "stack": (1, 9999),
+}
+META_STR_FIELDS = ("category", "slot", "kind", "size")
+META_CONTENT_ID_RANGE = (0x100, 0xFFFF)
+
+#: Recipe kinds shared by metadata/native recipes and the metadata ``kind`` field.
+RECIPE_KINDS = ("shop", "forge", "upgrade", "derive")
+#: Recipe metadata fields accepted by ``validate_extras``.
+RECIPE_METADATA_FIELDS = ("kind", "target", "item", "price", "materials")
+
+#: Native map/quest/recipe row fields mirrored from the GU backend
+#: (``registry.rs`` ``Map`` / ``Binding``, ``quest/manifest.rs`` ``JsonQuest``).
+NATIVE_MAP_FIELDS = ("id", "areas", "names")
+NATIVE_QUEST_FIELDS = (
+    "quest_id", "category", "star", "group", "prowler", "unlock",
+    "required_species", "required_map", "player_start_area",
+)
+NATIVE_RECIPE_FIELDS = ("kind", "target", "materials", "level", "to")
+NATIVE_RECIPE_MATERIAL_RANGE = (1, 255)
+NATIVE_MAP_ID_RANGE = (28, 99)
+NATIVE_MAP_AREAS_RANGE = (1, 13)
+NATIVE_QUEST_ID_RANGE = (10_000_000, 0xFFFFFFFF)
+NATIVE_QUEST_GROUP_RANGE = (0, 255)
+NATIVE_QUEST_SPECIES_RANGE = (0, 65535)
+NATIVE_QUEST_MAP_RANGE = (28, 99)
+NATIVE_QUEST_AREA_RANGE = (0, 12)
+QUEST_CATEGORIES = ("village", "hub", "arena", "training", "special_permit")
+QUEST_UNLOCK_KINDS = ("always", "locked", "mirror")
+MAP_NAME_SLOTS = 9
+
+#: ``META_*`` fields are always allowed on metadata-only declarations.
+METADATA_FIELDS = set(META_NUM_RANGES) | set(META_STR_FIELDS) | {"content_id"}
 
 #: CLI shorthand. lib/mhgu.lua accepts only seven strings, the rest use kind = class + 7.
 WEAPON_KINDS = ("gs", "ls", "sns", "db", "hammer", "hh", "lance", "gl", "sa", "cb", "ig", "lbg", "hbg", "bow")
@@ -124,6 +240,9 @@ STYLE_CUSTOM_ID_RANGE = (10, 65535)
 #: style for great swords (mirrors the weapon builder's ``gs`` default).
 DEFAULT_STYLE_BASE = "guild"
 DEFAULT_STYLE_KINDS = "gs"
+#: Sentinel distinguishing an omitted ``base`` from an explicit ``base="guild"``
+#: (custom=true styles must omit base, while static styles default to guild).
+_STYLE_BASE_DEFAULT = object()
 
 #: Locale keys accepted in localized ``name`` / ``description`` tables.
 #: Order is canonical for emitted Lua tables and CLI error messages.
@@ -213,6 +332,35 @@ class StyleSpec:
     art_slots: int | None
     arts: tuple[int, ...]
     style_id: int | None
+    # Custom (``custom=true``) native style fields; all defaults keep the static
+    # StyleSpec shape/equality used by existing tests.
+    custom: bool = False
+    controller: str | None = None
+    controller_input: str | None = None
+    motion_banks: tuple[str, ...] = ()
+    moves: tuple[dict[str, object], ...] = ()
+    hunter_arts: tuple[dict[str, object], ...] = ()
+    sync: int | None = None
+
+
+@dataclass(frozen=True)
+class RecipeSpec:
+    """Validated recipe metadata/native fields (for Lua emission and cross-refs).
+
+    ``native`` means ``mhgu.recipe(..., {native=true, ...})`` (batch only: the
+    target must be a native weapon in the same mod); otherwise it is a
+    metadata-only recipe declaration.  ``materials`` is a tuple of
+    ``(item, qty)`` pairs (``qty`` normalized to 1 when omitted).
+    """
+
+    native: bool
+    kind: str
+    target: str | None = None
+    item: str | int | None = None
+    price: int | None = None
+    materials: tuple[tuple[str | int, int], ...] = ()
+    level: int | None = None
+    to: str | None = None
 
 
 @dataclass(frozen=True)
@@ -230,6 +378,18 @@ class Declaration:
     armor_series: tuple[int, int, tuple[int, ...], bool] | None = None
     # Static style details (``ctype == "style"``) used by the generated README.
     style: StyleSpec | None = None
+    # New declaration types: ``"metadata"`` (catalog metadata only) or
+    # ``"native"`` (native row included).  ``None`` for item/armor/weapon/style.
+    mode: str | None = None
+    # Recipe details for cross-reference validation and README rendering.
+    recipe: RecipeSpec | None = None
+    # Native row fields for README/inventory (new types only).
+    native: tuple[tuple[str, object], ...] = ()
+    # Catalog fields emitted for metadata/native new types (README rendering).
+    content_id: int | None = None
+    meta: tuple[tuple[str, object], ...] = ()
+    # Weapon level count (used to validate native recipe upgrade/derive levels).
+    level_count: int | None = None
 
 
 def lua_string(value: str) -> str:
@@ -670,6 +830,760 @@ def _normalize_style_id(value: object) -> int | None:
     return _require_int("style-id", value, *STYLE_CUSTOM_ID_RANGE)
 
 
+# --------------------------------------------------------------------------- custom=true style
+
+_LUA_KEYWORDS = frozenset(
+    "and break do else elseif end false for function goto if in local nil not or "
+    "repeat return then true until while".split()
+)
+_LUA_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_MOVE_BUTTONS = ("x", "a", "x+a", "b", "r", "zr")
+_MOVE_ALLOWED = {
+    "id", "button", "replace", "motion", "start", "end", "blend", "rate", "stamina",
+    "steer", "upright", "air", "hits", "branches", "next", "art_cancel",
+}
+_HIT_ALLOWED = {"frame", "duration", "template", "power", "hitstop", "stun", "secondary", "sweep", "projectile"}
+_AIR_ALLOWED = {"forward", "vertical", "gravity", "from_air"}
+_BRANCH_ALLOWED = {"from", "to", "button", "move_id"}
+_BLADE_ALLOWED = {"hts", "near", "joint", "rails", "spine", "radius"}
+_SHOT_ALLOWED = {"hts", "origin", "velocity", "gravity", "radius"}
+_NEAR_KINDS = ("direct", "wide", "offset")
+_HUNTER_ART_ALLOWED = {"id", "name", "details", "cost", "sp", "move_id"}
+_SP_ALLOWED = {"template", "cost"}
+
+
+def _lua_key(key: str) -> str:
+    if _LUA_IDENT_RE.fullmatch(key) and key not in _LUA_KEYWORDS:
+        return key
+    return "[" + lua_string(key) + "]"
+
+
+def _lua_number(value: int | float) -> str:
+    if isinstance(value, int):
+        return str(value)
+    return repr(float(value))
+
+
+def _lua_value(value: object) -> str:
+    """Render a normalized Python value (dict/list/scalar) as a Lua literal."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return _lua_number(value)
+    if isinstance(value, str):
+        return lua_string(value)
+    if isinstance(value, Mapping):
+        parts = [f"{_lua_key(str(key))} = {_lua_value(item)}" for key, item in value.items() if item is not None]
+        return "{ " + ", ".join(parts) + " }"
+    if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+        return "{ " + ", ".join(_lua_value(item) for item in value) + " }"
+    raise ContentError(f"cannot render Lua value: {value!r}")
+
+
+def _int_value(label: str, value: object, low: int, high: int) -> int:
+    """Strict integer check for custom-style move/art fields (no bool/string coercion)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ContentError(f"{label} must be an integer {low}..{high}: {value!r}")
+    if not (low <= value <= high):
+        raise ContentError(f"{label} out of range {low}..{high}: {value}")
+    return value
+
+
+def _float_value(label: str, value: object, low: float, high: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ContentError(f"{label} must be a number {low}..{high}: {value!r}")
+    number = float(value)
+    if not (low <= number <= high):
+        raise ContentError(f"{label} out of range {low}..{high}: {value!r}")
+    return number
+
+
+def _bool_value(label: str, value: object) -> bool:
+    if not isinstance(value, bool):
+        raise ContentError(f"{label} must be a boolean: {value!r}")
+    return value
+
+
+def _reject_unknown(label: str, raw: Mapping[str, object], allowed: set[str] | tuple[str, ...]) -> None:
+    unknown = sorted(set(raw) - set(allowed))
+    if unknown:
+        raise ContentError(
+            f"{label}: unknown field(s): {', '.join(unknown)} (allowed: {', '.join(sorted(allowed))})"
+        )
+
+
+def _require_mapping(label: str, value: object) -> Mapping[str, object]:
+    if not isinstance(value, Mapping):
+        raise ContentError(f"{label} must be a table/object: {value!r}")
+    for key in value:
+        if not isinstance(key, str):
+            raise ContentError(f"{label}: field names must be strings: {key!r}")
+    return value
+
+
+def _custom_path(label: str, value: object, prefix: str) -> str:
+    """Validate an LMT/HTS resource path (``player\\mot\\`` / ``player\\hit\\``)."""
+    if not isinstance(value, str) or not value:
+        raise ContentError(f"{label} must be a non-empty resource path string: {value!r}")
+    raw = value.encode("utf-8")
+    if len(raw) > 63 or not value.startswith(prefix):
+        raise ContentError(
+            f"{label} must start with {prefix!r}, be at most 63 ASCII bytes and use only "
+            f"alphanumeric/_/- path segments: {value!r}"
+        )
+    parts = value.split("\\")
+    if any(
+        not part or any(not (ch.isascii() and (ch.isalnum() or ch in "_-")) for ch in part)
+        for part in parts
+    ):
+        raise ContentError(
+            f"{label} must start with {prefix!r}, be at most 63 ASCII bytes and use only "
+            f"alphanumeric/_/- path segments: {value!r}"
+        )
+    return value
+
+
+def _custom_motion_bank(value: object) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return ()
+        values: list[object] = [part.strip() for part in text.split(",")]
+        if any(not part for part in values):
+            raise ContentError(f"--motion-banks has an empty value in comma-separated list: {value!r}")
+    elif isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+        values = list(value)
+    else:
+        raise ContentError(f"motion_banks must be an array of resource paths or a comma-separated string: {value!r}")
+    if len(values) > CUSTOM_MOTION_BANK_LIMIT:
+        raise ContentError(f"motion_banks supports at most {CUSTOM_MOTION_BANK_LIMIT} entries: got {len(values)}")
+    banks: list[str] = []
+    for index, item in enumerate(values, 1):
+        path = _custom_path(f"motion_banks[{index}]", item, "player\\mot\\")
+        if path in banks:
+            raise ContentError(f"motion_banks[{index}] duplicates {path!r}")
+        banks.append(path)
+    return tuple(banks)
+
+
+def _custom_art_filter(value: object) -> tuple[int, ...]:
+    """Validate the custom-style allowed vanilla art filter (1..190, unique)."""
+    if value is None:
+        return ()
+    if isinstance(value, bool):
+        raise ContentError(f"--arts must be an integer or a sequence of integers: {value!r}")
+    if isinstance(value, int):
+        values: list[object] = [value]
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return ()
+        tokens = [part.strip() for part in text.split(",")]
+        if any(not token for token in tokens):
+            raise ContentError(f"--arts has an empty value in comma-separated list: {value!r}")
+        values = list(tokens)
+    elif isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+        values = list(value)
+    else:
+        raise ContentError(f"--arts must be an integer or a sequence of integers: {value!r}")
+    arts: list[int] = []
+    low, high = CUSTOM_ART_ID_RANGE
+    for index, item in enumerate(values, 1):
+        label = f"arts[{index}]" if len(values) > 1 else "arts"
+        try:
+            number = int(str(item), 0) if isinstance(item, str) else item
+        except (TypeError, ValueError):
+            raise ContentError(f"custom=true style arts must be Hunter Art IDs 1..190: {item!r}") from None
+        if isinstance(number, bool) or not isinstance(number, int):
+            raise ContentError(f"custom=true style arts must be Hunter Art IDs 1..190: {item!r}")
+        if not (low <= number <= high):
+            raise ContentError(
+                f"{label} out of range 1..190 for custom=true styles (0..65535 is only for static non-custom "
+                f"styles; custom styles filter the vanilla 1..190 art table): {number}"
+            )
+        if number in arts:
+            raise ContentError(f"{label} duplicate Hunter Art ID {number} (custom=true arts must be unique)")
+        arts.append(number)
+    return tuple(arts)
+
+
+def _custom_sync(value: object) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        if not value.strip():
+            return None
+        try:
+            number = int(value.strip(), 0)
+        except ValueError:
+            raise ContentError(f"--sync must be an integer 1..3: {value!r}") from None
+    elif isinstance(value, bool) or not isinstance(value, int):
+        raise ContentError(f"--sync must be an integer 1..3: {value!r}")
+    else:
+        number = value
+    if not (CUSTOM_SYNC_RANGE[0] <= number <= CUSTOM_SYNC_RANGE[1]):
+        raise ContentError(f"--sync out of range 1..3: {number}")
+    return number
+
+
+def _move_button(value: object, label: str) -> str:
+    if not isinstance(value, str) or value not in _MOVE_BUTTONS:
+        raise ContentError(f"{label} must be one of: {', '.join(_MOVE_BUTTONS)}: {value!r}")
+    return value
+
+
+def _point3(label: str, value: object, limit: float) -> list[float]:
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)) or len(value) != 3:
+        raise ContentError(f"{label} must be an array of 3 numbers: {value!r}")
+    return [_float_value(f"{label}[{index}]", item, -limit, limit) for index, item in enumerate(value)]
+
+
+def _norm_blade(raw: object, label: str) -> dict[str, object]:
+    data = _require_mapping(label, raw)
+    _reject_unknown(label, data, _BLADE_ALLOWED)
+    missing = [key for key in ("hts", "joint", "rails", "spine", "radius") if key not in data]
+    if missing:
+        raise ContentError(f"{label}: missing required field(s): {', '.join(missing)}")
+    out: dict[str, object] = {"hts": _custom_path(f"{label}.hts", data["hts"], "player\\hit\\")}
+    if "near" in data and data["near"] is not None:
+        near = _require_mapping(f"{label}.near", data["near"])
+        if len(near) != 1:
+            raise ContentError(f"{label}.near must have exactly one of: direct, wide, offset")
+        (kind, point), = near.items()
+        if kind not in _NEAR_KINDS:
+            raise ContentError(f"{label}.near must have exactly one of: direct, wide, offset: {kind!r}")
+        out["near"] = {kind: _point3(f"{label}.near.{kind}", point, 1024.0)}
+    out["joint"] = _int_value(f"{label}.joint", data["joint"], 0, 254)
+    out["radius"] = _float_value(f"{label}.radius", data["radius"], 0.0, 100.0)
+    if out["radius"] == 0.0:
+        raise ContentError(f"{label}.radius must be > 0 and <= 100: {data['radius']!r}")
+    spine = data["spine"]
+    if not isinstance(spine, Sequence) or isinstance(spine, (str, bytes, bytearray)) or len(spine) != 2:
+        raise ContentError(f"{label}.spine must be an array of 2 segment indexes 0..2: {spine!r}")
+    out["spine"] = [_int_value(f"{label}.spine[{index}]", item, 0, 2) for index, item in enumerate(spine)]
+    rails = data["rails"]
+    if not isinstance(rails, Sequence) or isinstance(rails, (str, bytes, bytearray)) or len(rails) != 3:
+        raise ContentError(f"{label}.rails must be an array of 3 segments (each two [x,y,z] points): {rails!r}")
+    rendered_rails: list[list[list[float]]] = []
+    for index, segment in enumerate(rails):
+        if not isinstance(segment, Sequence) or isinstance(segment, (str, bytes, bytearray)) or len(segment) != 2:
+            raise ContentError(f"{label}.rails[{index}] must be a segment of 2 [x,y,z] points")
+        rendered_rails.append([
+            _point3(f"{label}.rails[{index}][{point_index}]", point, 1024.0)
+            for point_index, point in enumerate(segment)
+        ])
+    out["rails"] = rendered_rails
+    return out
+
+
+def _norm_shot(raw: object, label: str) -> dict[str, object]:
+    data = _require_mapping(label, raw)
+    _reject_unknown(label, data, _SHOT_ALLOWED)
+    missing = [key for key in ("hts", "origin", "velocity", "radius") if key not in data]
+    if missing:
+        raise ContentError(f"{label}: missing required field(s): {', '.join(missing)}")
+    out: dict[str, object] = {"hts": _custom_path(f"{label}.hts", data["hts"], "player\\hit\\")}
+    out["origin"] = _point3(f"{label}.origin", data["origin"], 512.0)
+    velocity = _point3(f"{label}.velocity", data["velocity"], 256.0)
+    if velocity == [0.0, 0.0, 0.0]:
+        raise ContentError(f"{label}.velocity must not be [0, 0, 0]")
+    out["velocity"] = velocity
+    if "gravity" in data and data["gravity"] is not None:
+        out["gravity"] = _float_value(f"{label}.gravity", data["gravity"], 0.0, 10.0)
+    radius = _float_value(f"{label}.radius", data["radius"], 0.0, 100.0)
+    if radius == 0.0:
+        raise ContentError(f"{label}.radius must be > 0 and <= 100: {data['radius']!r}")
+    out["radius"] = radius
+    return out
+
+
+def _norm_hit(raw: object, label: str) -> dict[str, object]:
+    data = _require_mapping(label, raw)
+    _reject_unknown(label, data, _HIT_ALLOWED)
+    missing = [key for key in ("frame", "duration", "template", "power") if key not in data]
+    if missing:
+        raise ContentError(f"{label}: missing required field(s): {', '.join(missing)}")
+    out: dict[str, object] = {}
+    out["frame"] = _int_value(f"{label}.frame", data["frame"], 0, 0xFFFF)
+    out["duration"] = _int_value(f"{label}.duration", data["duration"], 0, 0xFFFF)
+    out["template"] = _int_value(f"{label}.template", data["template"], 0, 0xFFFF)
+    out["power"] = _int_value(f"{label}.power", data["power"], 1, 32767)
+    if "hitstop" in data and data["hitstop"] is not None:
+        out["hitstop"] = _int_value(f"{label}.hitstop", data["hitstop"], 0, 255)
+    if "stun" in data and data["stun"] is not None:
+        out["stun"] = _int_value(f"{label}.stun", data["stun"], 0, 127)
+    if "secondary" in data and data["secondary"] is not None:
+        out["secondary"] = _bool_value(f"{label}.secondary", data["secondary"])
+    if "sweep" in data and data["sweep"] is not None:
+        out["sweep"] = _norm_blade(data["sweep"], f"{label}.sweep")
+    if "projectile" in data and data["projectile"] is not None:
+        out["projectile"] = _norm_shot(data["projectile"], f"{label}.projectile")
+    return out
+
+
+def _norm_air(raw: object, label: str) -> dict[str, object]:
+    data = _require_mapping(label, raw)
+    _reject_unknown(label, data, _AIR_ALLOWED)
+    missing = [key for key in ("forward", "vertical", "gravity") if key not in data]
+    if missing:
+        raise ContentError(f"{label}: missing required field(s): {', '.join(missing)}")
+    out: dict[str, object] = {}
+    out["forward"] = _float_value(f"{label}.forward", data["forward"], -60.0, 60.0)
+    out["vertical"] = _float_value(f"{label}.vertical", data["vertical"], -60.0, 60.0)
+    out["gravity"] = _float_value(f"{label}.gravity", data["gravity"], 0.01, 10.0)
+    if "from_air" in data and data["from_air"] is not None:
+        out["from_air"] = _bool_value(f"{label}.from_air", data["from_air"])
+    return out
+
+
+def _norm_branch(raw: object, label: str) -> dict[str, object]:
+    data = _require_mapping(label, raw)
+    _reject_unknown(label, data, _BRANCH_ALLOWED)
+    missing = [key for key in ("from", "to", "button", "move_id") if key not in data]
+    if missing:
+        raise ContentError(f"{label}: missing required field(s): {', '.join(missing)}")
+    return {
+        "from": _int_value(f"{label}.from", data["from"], 0, 0xFFFF),
+        "to": _int_value(f"{label}.to", data["to"], 0, 0xFFFF),
+        "button": _move_button(data["button"], f"{label}.button"),
+        "move_id": _int_value(f"{label}.move_id", data["move_id"], 0, 255),
+    }
+
+
+def _norm_move(raw: object, label: str) -> tuple[dict[str, object], int, int, bool]:
+    """Validate one ``moves[]`` entry; returns (normalized, start, end, has_air)."""
+    data = _require_mapping(label, raw)
+    _reject_unknown(label, data, _MOVE_ALLOWED)
+    missing = [key for key in ("id", "motion", "end") if key not in data]
+    if missing:
+        raise ContentError(f"{label}: missing required field(s): {', '.join(missing)}")
+    move_id = _int_value(f"{label}.id", data["id"], 0, 255)
+    motion = _int_value(f"{label}.motion", data["motion"], 0, 0xFFFF)
+    start = _int_value(f"{label}.start", data.get("start", 0), 0, 0xFFFF)
+    end = _int_value(f"{label}.end", data["end"], 0, 0xFFFF)
+    if start >= end:
+        raise ContentError(f"{label}: start must be < end (got start={start}, end={end})")
+    if end > CUSTOM_MOVE_END_RANGE[1]:
+        raise ContentError(f"{label}.end out of range 1..3600: {end}")
+    out: dict[str, object] = {"id": move_id}
+    if "button" in data and data["button"] is not None:
+        out["button"] = _move_button(data["button"], f"{label}.button")
+    if "replace" in data and data["replace"] is not None:
+        out["replace"] = _int_value(f"{label}.replace", data["replace"], *CUSTOM_REPLACE_RANGE)
+    out["motion"] = motion
+    if "start" in data and data["start"] is not None:
+        out["start"] = start
+    out["end"] = end
+    if "blend" in data and data["blend"] is not None:
+        out["blend"] = _int_value(f"{label}.blend", data["blend"], *CUSTOM_MOVE_BLEND_RANGE)
+    if "rate" in data and data["rate"] is not None:
+        out["rate"] = _int_value(f"{label}.rate", data["rate"], *CUSTOM_MOVE_RATE_RANGE)
+    if "stamina" in data and data["stamina"] is not None:
+        out["stamina"] = _int_value(f"{label}.stamina", data["stamina"], 0, 255)
+    if "steer" in data and data["steer"] is not None:
+        out["steer"] = _bool_value(f"{label}.steer", data["steer"])
+    if "upright" in data and data["upright"] is not None:
+        out["upright"] = _bool_value(f"{label}.upright", data["upright"])
+    if "air" in data and data["air"] is not None:
+        out["air"] = _norm_air(data["air"], f"{label}.air")
+    hits: list[dict[str, object]] = []
+    raw_hits = data.get("hits")
+    if raw_hits is not None:
+        if not isinstance(raw_hits, Sequence) or isinstance(raw_hits, (str, bytes, bytearray)):
+            raise ContentError(f"{label}.hits must be an array of hit tables")
+        hits = [_norm_hit(item, f"{label}.hits[{index}]") for index, item in enumerate(raw_hits)]
+    if hits:
+        out["hits"] = hits
+    branches: list[dict[str, object]] = []
+    raw_branches = data.get("branches")
+    if raw_branches is not None:
+        if not isinstance(raw_branches, Sequence) or isinstance(raw_branches, (str, bytes, bytearray)):
+            raise ContentError(f"{label}.branches must be an array of branch tables")
+        branches = [_norm_branch(item, f"{label}.branches[{index}]") for index, item in enumerate(raw_branches)]
+    if branches:
+        out["branches"] = branches
+    if "next" in data and data["next"] is not None:
+        out["next"] = _int_value(f"{label}.next", data["next"], 0, 255)
+    if "art_cancel" in data and data["art_cancel"] is not None:
+        out["art_cancel"] = _int_value(f"{label}.art_cancel", data["art_cancel"], 0, 0xFFFF)
+    # Helpers used by cross-move validation (kept beside the normalized dict).
+    has_air = "air" in out
+    air = out.get("air")
+    if isinstance(air, dict):
+        if not air.get("from_air", False) and float(air["vertical"]) <= 0.0:
+            raise ContentError(f"{label}.air.vertical must be > 0 unless from_air=true: {air['vertical']!r}")
+        if air.get("from_air", False) and "replace" in out:
+            raise ContentError(f"{label}.air.from_air=true cannot be combined with replace")
+        if "art_cancel" in out:
+            raise ContentError(f"{label}.air cannot be combined with art_cancel")
+    if "art_cancel" in out and not (start <= int(out["art_cancel"]) < end):
+        raise ContentError(
+            f"{label}.art_cancel must be inside the move window start..end-1 ({start}..{end - 1}): {out['art_cancel']}"
+        )
+    return out, start, end, has_air
+
+
+def _norm_hunter_art(raw: object, label: str) -> dict[str, object]:
+    data = _require_mapping(label, raw)
+    _reject_unknown(label, data, _HUNTER_ART_ALLOWED)
+    missing = [key for key in ("id", "name", "cost", "move_id") if key not in data]
+    if missing:
+        raise ContentError(f"{label}: missing required field(s): {', '.join(missing)}")
+    art_id = _int_value(f"{label}.id", data["id"], 191, 0xFFFF)
+    name = data["name"]
+    if not isinstance(name, str) or not name or "\x00" in name:
+        raise ContentError(f"{label}.name must be a non-empty string of 1..63 UTF-8 bytes without NUL")
+    if not (1 <= len(name.encode("utf-8")) <= 63):
+        raise ContentError(f"{label}.name must be 1..63 UTF-8 bytes: got {len(name.encode('utf-8'))}")
+    details = data.get("details", "")
+    if details is None:
+        details = ""
+    if not isinstance(details, str) or "\x00" in details:
+        raise ContentError(f"{label}.details must be a string without NUL")
+    if len(details.encode("utf-8")) > 384:
+        raise ContentError(f"{label}.details must be at most 384 UTF-8 bytes: got {len(details.encode('utf-8'))}")
+    cost = _int_value(f"{label}.cost", data["cost"], 1, 0xFFFF)
+    move_id = _int_value(f"{label}.move_id", data["move_id"], 0, 255)
+    out: dict[str, object] = {"id": art_id, "name": name}
+    if details:
+        out["details"] = details
+    out["cost"] = cost
+    if "sp" in data and data["sp"] is not None:
+        sp = _require_mapping(f"{label}.sp", data["sp"])
+        _reject_unknown(f"{label}.sp", sp, _SP_ALLOWED)
+        missing_sp = [key for key in ("template", "cost") if key not in sp]
+        if missing_sp:
+            raise ContentError(f"{label}.sp: missing required field(s): {', '.join(missing_sp)}")
+        template = _int_value(f"{label}.sp.template", sp["template"], 1, 190)
+        sp_cost = _int_value(f"{label}.sp.cost", sp["cost"], 1, 0xFFFF)
+        if sp_cost < cost:
+            raise ContentError(f"{label}.sp.cost must be >= the normal art cost ({cost}): {sp_cost}")
+        out["sp"] = {"template": template, "cost": sp_cost}
+    out["move_id"] = move_id
+    return out
+
+
+def _validate_custom_program(
+    moves: list[dict[str, object]],
+    *,
+    starts: list[int],
+    ends: list[int],
+    arts: list[dict[str, object]],
+    motion_banks: tuple[str, ...],
+    sync: int | None,
+    art_slots: int,
+) -> None:
+    """Mirror the GU backend ``custom::validate`` / ``Binding::valid`` graph rules."""
+    if len(moves) > CUSTOM_MOVE_LIMIT:
+        raise ContentError(f"moves supports at most {CUSTOM_MOVE_LIMIT} entries: got {len(moves)}")
+    if len(arts) > CUSTOM_HUNTER_ART_LIMIT:
+        raise ContentError(f"hunter_arts supports at most {CUSTOM_HUNTER_ART_LIMIT} entries: got {len(arts)}")
+    if len(motion_banks) > CUSTOM_MOTION_BANK_LIMIT:
+        raise ContentError(f"motion_banks supports at most {CUSTOM_MOTION_BANK_LIMIT} entries: got {len(motion_banks)}")
+    if arts and art_slots == 0:
+        raise ContentError("hunter_arts require art_slots >= 1 (custom style with 0 Hunter Art slots cannot use custom arts)")
+    if sync is not None and not moves:
+        raise ContentError("sync requires at least one move (the GU backend rejects sync without moves)")
+
+    # Per-move checks (including hit windows, branches, air rules).
+    by_id: dict[int, dict[str, object]] = {}
+    from_air: dict[int, bool] = {}
+    replace_seen: set[int] = set()
+    button_seen: set[tuple[str, bool]] = set()
+    for index, move in enumerate(moves):
+        label = "moves"
+        move_id = int(move["id"])
+        start = starts[index]
+        end = ends[index]
+        if move_id in by_id:
+            raise ContentError(f"moves: duplicate move id {move_id}")
+        by_id[move_id] = move
+        air = move.get("air")
+        is_from_air = bool(isinstance(air, dict) and air.get("from_air", False))
+        from_air[move_id] = is_from_air
+        replace = move.get("replace")
+        if replace is not None:
+            if int(replace) in replace_seen:
+                raise ContentError(f"moves: duplicate replace route {replace}")
+            replace_seen.add(int(replace))
+        button = move.get("button")
+        if button is not None:
+            # Backend duplicate rule: same button + same from_air() flag.
+            route = (str(button), is_from_air)
+            if route in button_seen:
+                raise ContentError(
+                    f"moves: duplicate button route '{button}' (same button and from_air state must be unique)"
+                )
+            button_seen.add(route)
+        # Motion bank/slot encoding: bank = motion // 1000, slot = motion % 1000.
+        motion = int(move["motion"])
+        bank = motion // 1000
+        slot = motion % 1000
+        if bank >= 8 + len(motion_banks):
+            raise ContentError(
+                f"moves[id={move_id}].motion {motion}: motion bank {bank} is not available "
+                f"(base banks 0..7, plus declared motion_banks 8..{7 + len(motion_banks)})"
+            )
+        slot_limit = 256 if bank < 8 else 128
+        if slot >= slot_limit:
+            raise ContentError(
+                f"moves[id={move_id}].motion {motion}: slot {slot} out of range 0..{slot_limit - 1} for bank {bank}"
+            )
+
+        hits = move.get("hits") or []
+        assert isinstance(hits, list)
+        last = [start, start]
+        shots = 0
+        for hit_index, hit in enumerate(hits):
+            hand = 1 if hit.get("secondary") else 0
+            frame = int(hit["frame"])
+            duration = int(hit["duration"])
+            projectile = hit.get("projectile")
+            if frame < start or frame >= end:
+                raise ContentError(
+                    f"moves[id={move_id}].hits[{hit_index}].frame {frame} must be within start..end-1 ({start}..{end - 1})"
+                )
+            if projectile is None:
+                if frame < last[hand] or frame + duration > end:
+                    raise ContentError(
+                        f"moves[id={move_id}].hits[{hit_index}] window frame={frame} duration={duration} is unsorted, "
+                        f"overlaps the previous hit on the same hand, or extends past end={end}"
+                    )
+            if hit_index > 0 and frame < int(hits[hit_index - 1]["frame"]):
+                raise ContentError(f"moves[id={move_id}].hits must be sorted by frame")
+            if duration == 0:
+                raise ContentError(f"moves[id={move_id}].hits[{hit_index}].duration must be >= 1")
+            if projectile is not None:
+                shots += 1
+                if hit.get("sweep") is not None:
+                    raise ContentError(f"moves[id={move_id}].hits[{hit_index}] cannot combine sweep and projectile")
+                if hit.get("secondary"):
+                    raise ContentError(f"moves[id={move_id}].hits[{hit_index}] projectile cannot be secondary")
+                if duration > 600:
+                    raise ContentError(f"moves[id={move_id}].hits[{hit_index}].duration must be <= 600 for projectiles")
+                if shots > CUSTOM_PROJECTILE_LIMIT:
+                    raise ContentError(
+                        f"moves[id={move_id}] uses more than {CUSTOM_PROJECTILE_LIMIT} projectiles in one move"
+                    )
+            else:
+                last[hand] = frame + duration
+
+        branches = move.get("branches") or []
+        assert isinstance(branches, list)
+        for branch_index, branch in enumerate(branches):
+            if not (start <= int(branch["from"]) <= int(branch["to"]) < end):
+                raise ContentError(
+                    f"moves[id={move_id}].branches[{branch_index}] window from={branch['from']} to={branch['to']} "
+                    f"must satisfy start <= from <= to < end ({start}..{end - 1})"
+                )
+            for previous in branches[:branch_index]:
+                if previous["button"] == branch["button"] and int(previous["to"]) >= int(branch["from"]) and int(
+                    branch["to"]
+                ) >= int(previous["from"]):
+                    raise ContentError(
+                        f"moves[id={move_id}].branches[{branch_index}] overlaps another branch on button "
+                        f"'{branch['button']}'"
+                    )
+
+    # Hunter Art entries: must reference an unused move that is not an air-start move.
+    reachable: dict[int, bool] = {
+        move_id: ("button" in move or "replace" in move) for move_id, move in by_id.items()
+    }
+    art_move_ids: set[int] = set()
+    for index, art in enumerate(arts):
+        art_label = f"hunter_arts[{index}]"
+        target = int(art["move_id"])
+        if target not in by_id:
+            raise ContentError(f"{art_label}.move_id {target} does not reference a declared move")
+        if from_air[target]:
+            raise ContentError(f"{art_label}.move_id {target} cannot be an air-start move")
+        if reachable[target]:
+            raise ContentError(
+                f"{art_label}.move_id {target} is already reachable (button/replace entry or another Hunter Art)"
+            )
+        reachable[target] = True
+        art_move_ids.add(target)
+    if len({int(art["id"]) for art in arts}) != len(arts):
+        raise ContentError("hunter_arts: duplicate art id")
+
+    def free(move_id: int) -> bool:
+        return move_id in by_id and move_id not in art_move_ids
+
+    # Automatic next / branch targets and automatic-loop check.
+    for index, move in enumerate(moves):
+        move_id = int(move["id"])
+        next_id = move.get("next")
+        if next_id is not None:
+            target = int(next_id)
+            if not free(target) or from_air[target]:
+                raise ContentError(
+                    f"moves[id={move_id}].next {target} must be a free non-air-start move (not an art entry or air move)"
+                )
+        branches = move.get("branches") or []
+        for branch_index, branch in enumerate(branches):
+            target = int(branch["move_id"])
+            if not free(target):
+                raise ContentError(
+                    f"moves[id={move_id}].branches[{branch_index}].move_id {target} must be a free move "
+                    "(not a Hunter Art entry)"
+                )
+            if from_air[target] != bool(("air" in move)):
+                raise ContentError(
+                    f"moves[id={move_id}].branches[{branch_index}].move_id {target} must match the source move's "
+                    "air/ground state"
+                )
+        if next_id is not None:
+            cursor: int | None = int(next_id)
+            for _ in range(len(moves)):
+                if cursor is None:
+                    break
+                target_move = by_id.get(cursor)
+                cursor = int(target_move["next"]) if target_move is not None and target_move.get("next") is not None else None
+            if cursor is not None:
+                raise ContentError(f"moves[id={move_id}]: automatic next loop (next chain must terminate)")
+
+    # Reachability closure from entries, art moves, next and branches.
+    changed = True
+    while changed:
+        changed = False
+        for move in moves:
+            move_id = int(move["id"])
+            if not reachable.get(move_id, False):
+                continue
+            targets: list[int] = []
+            if move.get("next") is not None:
+                targets.append(int(move["next"]))
+            targets += [int(branch["move_id"]) for branch in (move.get("branches") or [])]
+            for target in targets:
+                if not reachable.get(target, False):
+                    reachable[target] = True
+                    changed = True
+    unreachable = sorted(move_id for move_id, ok in reachable.items() if not ok)
+    if unreachable:
+        raise ContentError(
+            "unreachable move(s): "
+            + ", ".join(str(move_id) for move_id in unreachable)
+            + " (give each move a button/replace entry, a Hunter Art, or a branch/next path from a reachable move)"
+        )
+
+    # Every declared private motion bank must actually be used (bank 8+i).
+    for index in range(len(motion_banks)):
+        if not any(int(move["motion"]) // 1000 == 8 + index for move in moves):
+            raise ContentError(
+                f"motion_banks[{index}] {motion_banks[index]!r} is unused: no move uses motion bank {8 + index} "
+                f"(motion {1000 * (8 + index)}..{1000 * (8 + index) + 127})"
+            )
+
+
+def _prepare_custom_style(
+    *,
+    base_name: str | None,
+    kinds: tuple[int, ...],
+    art_slots: int | None,
+    arts: object,
+    style_id: int | None,
+    controller: object,
+    controller_input: object,
+    moves: object,
+    hunter_arts: object,
+    motion_banks: object,
+    sync: object,
+) -> StyleSpec:
+    if base_name is not None:
+        raise ContentError(
+            "custom=true style cannot use --base (mhgu.lua rejects base/apply/weapons/commands/gauge/rules and Lua "
+            "callbacks on native custom styles; omit base / pass base=None)"
+        )
+    if controller is None or (isinstance(controller, str) and not controller.strip()):
+        raise ContentError(
+            "--controller is required for custom=true style: stock, swap_x_a or registered"
+        )
+    if not isinstance(controller, str) or controller.strip() not in CUSTOM_CONTROLLERS:
+        raise ContentError(f"--controller must be one of: {', '.join(CUSTOM_CONTROLLERS)}: {controller!r}")
+    controller_v = controller.strip()
+    controller_input_v: str | None = None
+    if controller_input is not None and not (isinstance(controller_input, str) and not controller_input.strip()):
+        if not isinstance(controller_input, str) or controller_input.strip() not in CUSTOM_CONTROLLER_INPUTS:
+            raise ContentError(
+                f"--controller-input must be one of: {', '.join(CUSTOM_CONTROLLER_INPUTS)}: {controller_input!r}"
+            )
+        controller_input_v = controller_input.strip()
+    if controller_v == "registered":
+        if controller_input_v is None:
+            raise ContentError(
+                "--controller-input is required when --controller registered (stock or swap_x_a); "
+                "mhgu.lua rejects a registered controller without a local input mode"
+            )
+    elif controller_input_v is not None:
+        raise ContentError("--controller-input is only valid with --controller registered")
+    if len(kinds) != 1:
+        raise ContentError(
+            "custom=true style requires exactly one hunter kind (mhgu.lua native_batch requires one kind; "
+            f"got {list(kinds) or 'none'})"
+        )
+    if kinds[0] == 12:
+        raise ContentError(
+            "custom=true style kind 12 (unused GU class 5) is not a valid weapon kind; use 7..11 or 13..21"
+        )
+    if art_slots is None:
+        raise ContentError(
+            "--art-slots is required for custom=true style (0..3); mhgu.lua requires an explicit art_slots on "
+            "native style rows"
+        )
+    if style_id is None:
+        raise ContentError(
+            "--style-id is required for custom=true style (10..65535); mhgu.lua refuses to auto-allocate a native "
+            "style_id and the backend Binding needs an explicit ID"
+        )
+    art_filter = _custom_art_filter(arts)
+    sync_v = _custom_sync(sync)
+    banks = _custom_motion_bank(motion_banks)
+    raw_moves = moves
+    if raw_moves is None:
+        raw_moves = []
+    if not isinstance(raw_moves, Sequence) or isinstance(raw_moves, (str, bytes, bytearray)):
+        raise ContentError("moves must be an array of move tables (or pass --moves-file FILE with a JSON array)")
+    raw_arts = hunter_arts
+    if raw_arts is None:
+        raw_arts = []
+    if not isinstance(raw_arts, Sequence) or isinstance(raw_arts, (str, bytes, bytearray)):
+        raise ContentError(
+            "hunter_arts must be an array of art tables (or pass --hunter-arts-file FILE with a JSON array)"
+        )
+    moves_norm: list[dict[str, object]] = []
+    starts: list[int] = []
+    ends: list[int] = []
+    airs: list[bool] = []
+    for index, raw in enumerate(raw_moves):
+        move, start, end, has_air = _norm_move(raw, f"moves[{index}]")
+        moves_norm.append(move)
+        starts.append(start)
+        ends.append(end)
+        airs.append(has_air)
+    arts_norm = [_norm_hunter_art(raw, f"hunter_arts[{index}]") for index, raw in enumerate(raw_arts)]
+    _validate_custom_program(
+        moves_norm, starts=starts, ends=ends, arts=arts_norm,
+        motion_banks=banks, sync=sync_v, art_slots=art_slots,
+    )
+    return StyleSpec(
+        base=None,
+        base_index=None,
+        kinds=kinds,
+        art_slots=art_slots,
+        arts=art_filter,
+        style_id=style_id,
+        custom=True,
+        controller=controller_v,
+        controller_input=controller_input_v,
+        motion_banks=banks,
+        moves=tuple(moves_norm),
+        hunter_arts=tuple(arts_norm),
+        sync=sync_v,
+    )
+
+
 def _prepare_style(
     *,
     base: object,
@@ -678,8 +1592,22 @@ def _prepare_style(
     art_slots: object,
     arts: object,
     style_id: object,
+    custom: object = False,
+    controller: object = None,
+    controller_input: object = None,
+    moves: object = None,
+    hunter_arts: object = None,
+    motion_banks: object = None,
+    sync: object = None,
 ) -> StyleSpec:
-    """Validate the static style parameters and return a :class:`StyleSpec`."""
+    """Validate style parameters and return a :class:`StyleSpec`.
+
+    ``custom=False`` keeps the static (non-``custom``) slice unchanged; with
+    ``custom=True`` the native custom-style fields are validated against
+    ``mhgu.lua`` and the GU backend validators.
+    """
+    if not isinstance(custom, bool):
+        raise ContentError(f"--custom must be a boolean: {custom!r}")
     # ``weapon_kinds`` is an alias for ``kinds`` (the CLI exposes ``--kinds``).
     # It wins over the default ``gs``; two explicit conflicting values are an
     # error instead of silently picking one.
@@ -690,13 +1618,33 @@ def _prepare_style(
             raise ContentError(f"--kinds and --weapon-kinds conflict: {kinds!r} vs {weapon_kinds!r}")
     base_name, base_index = _normalize_style_base(base)
     kinds_v = _normalize_style_kinds(kinds)
-    return StyleSpec(
-        base=base_name,
-        base_index=base_index,
+    if not custom:
+        for flag, value in (
+            ("controller", controller), ("controller_input", controller_input), ("moves", moves),
+            ("hunter_arts", hunter_arts), ("motion_banks", motion_banks), ("sync", sync),
+        ):
+            if value is not None:
+                raise ContentError(f"{flag.replace('_', '-')} requires custom=true style (--type style --custom)")
+        return StyleSpec(
+            base=base_name,
+            base_index=base_index,
+            kinds=kinds_v,
+            art_slots=_normalize_style_art_slots(art_slots),
+            arts=_normalize_style_arts(arts),
+            style_id=_normalize_style_id(style_id),
+        )
+    return _prepare_custom_style(
+        base_name=base_name,
         kinds=kinds_v,
         art_slots=_normalize_style_art_slots(art_slots),
-        arts=_normalize_style_arts(arts),
+        arts=arts,
         style_id=_normalize_style_id(style_id),
+        controller=controller,
+        controller_input=controller_input,
+        moves=moves,
+        hunter_arts=hunter_arts,
+        motion_banks=motion_banks,
+        sync=sync,
     )
 
 
@@ -707,7 +1655,37 @@ def _style_lua(
     description: tuple[str, dict[str, str]],
     style: StyleSpec,
 ) -> str:
-    """Render the static ``mhgu.style`` declaration (fields accepted by ``validate_style``)."""
+    """Render the ``mhgu.style`` declaration (static or ``custom=true`` native path)."""
+    if style.custom:
+        lines = [f"mhgu.style({lua_string(key)}, {{", *_text_field_lines(name, description)]
+        lines += [
+            "    custom = true,",
+            f"    controller = {lua_string(style.controller or '')},",
+        ]
+        if style.controller == "registered":
+            lines.append(f"    controller_input = {lua_string(style.controller_input or '')},")
+        lines += [
+            f"    style_id = {style.style_id},",
+            "    kinds = { " + ", ".join(str(kind) for kind in style.kinds) + " },",
+            f"    art_slots = {style.art_slots},",
+        ]
+        if style.arts:
+            lines.append("    arts = { " + ", ".join(str(art) for art in style.arts) + " },")
+        if style.motion_banks:
+            lines.append("    motion_banks = { " + ", ".join(lua_string(path) for path in style.motion_banks) + " },")
+        if style.sync is not None:
+            lines.append(f"    sync = {style.sync},")
+        if style.moves:
+            lines.append("    moves = {")
+            lines.extend(f"        {_lua_value(move)}," for move in style.moves)
+            lines.append("    },")
+        if style.hunter_arts:
+            lines.append("    hunter_arts = {")
+            lines.extend(f"        {_lua_value(art)}," for art in style.hunter_arts)
+            lines.append("    },")
+        lines.append("})")
+        return "\n".join(lines)
+    # Static (non-custom) declaration; output must stay byte-identical to the M3 slice.
     lines = [f"mhgu.style({lua_string(key)}, {{", *_text_field_lines(name, description)]
     if style.base is not None:
         lines.append(f"    base = {lua_string(style.base)},")
@@ -721,6 +1699,568 @@ def _style_lua(
         lines.append(f"    style_id = {style.style_id},")
     lines.append("})")
     return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- metadata/native declarations
+
+
+def _prepare_optional_name(name: object, name_locales: object) -> tuple[str, dict[str, str]]:
+    """Like :func:`_prepare_name` but allows omitting the name (metadata kinds)."""
+    locales = _normalize_locales("name-locale", name_locales)
+    plain = _plain_text("name", name, collapse=True)
+    if locales:
+        if plain and "en" not in locales:
+            locales["en"] = plain
+        return plain, locales
+    return plain, {}
+
+
+def _check_text_nul(label: str, plain: str, locales: Mapping[str, str]) -> None:
+    """Reject NUL in text that the backend passes through a C string (CString)."""
+    for value in (plain, *locales.values()):
+        if "\x00" in value:
+            raise ContentError(f"{label} must not contain NUL characters (native rows use C strings): {value!r}")
+
+
+def _require_key(label: str, value: object) -> str:
+    """Validate a namespaced content key reference (``namespace:path``)."""
+    if not isinstance(value, str) or not value or "\x00" in value or not _KEY_RE.fullmatch(value):
+        raise ContentError(
+            f"{label} must be a namespaced content key matching [a-z0-9_][a-z0-9_.-]*:[a-z0-9_][a-z0-9_./-]* "
+            f"(e.g. mod:item/5301): {value!r}"
+        )
+    return value
+
+
+def _normalize_materials(value: object, *, native: bool, label: str = "materials") -> tuple[tuple[str | int, int], ...]:
+    """Validate recipe materials against ``mhgu.lua`` ``check_materials`` / native rules."""
+    if value is None:
+        return ()
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
+        raise ContentError(f"{label} must be an array of {{ item, qty }} tables: {value!r}")
+    low_qty, high_qty = NATIVE_RECIPE_MATERIAL_RANGE if native else (1, 9999)
+    out: list[tuple[str | int, int]] = []
+    for index, raw in enumerate(value, 1):
+        entry_label = f"{label}[{index}]"
+        entry = _require_mapping(entry_label, raw)
+        _reject_unknown(entry_label, entry, {"item", "qty"})
+        if "item" not in entry:
+            raise ContentError(f"{entry_label}.item is required (namespaced item key or numeric item ID)")
+        item = entry["item"]
+        if isinstance(item, bool):
+            raise ContentError(f"{entry_label}.item must be a namespaced item key or numeric item ID: {item!r}")
+        if isinstance(item, str):
+            item = _require_key(f"{entry_label}.item", item)
+        elif isinstance(item, int):
+            if not (1 <= item <= 65534):
+                raise ContentError(
+                    f"{entry_label}.item numeric item ID out of range 1..65534 (native materials use 1..65534): {item}"
+                )
+        else:
+            raise ContentError(f"{entry_label}.item must be a namespaced item key or numeric item ID: {item!r}")
+        qty_raw = entry.get("qty")
+        if qty_raw is None:
+            qty = 1
+        else:
+            qty = _int_value(f"{entry_label}.qty", qty_raw, low_qty, high_qty)
+        out.append((item, qty))
+    return tuple(out)
+
+
+def _validate_metadata_fields(
+    ctype: str,
+    metadata: object,
+    *,
+    native_mode: bool,
+) -> tuple[int | None, dict[str, int], dict[str, str], RecipeSpec | None]:
+    """Validate ``META_NUM``/``META_STR``/``content_id`` and recipe metadata fields."""
+    if metadata is None:
+        meta: dict[str, object] = {}
+    elif isinstance(metadata, Mapping):
+        meta = dict(metadata)
+    else:
+        raise ContentError(f"{ctype} metadata must be a mapping/object: {metadata!r}")
+    for key in meta:
+        if not isinstance(key, str):
+            raise ContentError(f"{ctype} metadata field names must be strings: {key!r}")
+    base_allowed = set(META_NUM_RANGES) | set(META_STR_FIELDS) | {"content_id"}
+    if ctype == "recipe":
+        allowed = {"content_id"} if native_mode else base_allowed | {"target", "item", "materials"}
+    else:
+        allowed = base_allowed
+    unknown = sorted(set(meta) - allowed)
+    if unknown:
+        raise ContentError(
+            f"{ctype} {'native' if native_mode else 'metadata'} fields: unknown field(s): {', '.join(unknown)} "
+            f"(allowed: {', '.join(sorted(allowed))})"
+        )
+    content_id: int | None = None
+    if "content_id" in meta:
+        content_id = _require_int("content-id", meta["content_id"], *META_CONTENT_ID_RANGE)
+    meta_num: dict[str, int] = {}
+    for field, (low, high) in META_NUM_RANGES.items():
+        if field in meta:
+            meta_num[field] = _require_int(field.replace("_", "-"), meta[field], low, high)
+    meta_str: dict[str, str] = {}
+    for field in META_STR_FIELDS:
+        if field in meta:
+            value = meta[field]
+            if not isinstance(value, str) or not value or "\x00" in value:
+                raise ContentError(f"{ctype} metadata {field} must be a non-empty string without NUL: {value!r}")
+            meta_str[field] = value
+    recipe: RecipeSpec | None = None
+    if ctype == "recipe" and not native_mode:
+        if "kind" not in meta:
+            raise ContentError(
+                "metadata recipe requires a 'kind' field: shop, forge, upgrade, or derive "
+                "(mhgu.lua requires recipe.kind)"
+            )
+        kind = meta_str.get("kind")
+        if kind not in RECIPE_KINDS:
+            raise ContentError(
+                f"recipe.kind must be one of: {', '.join(RECIPE_KINDS)}: {meta.get('kind')!r}"
+            )
+        target: str | None = None
+        if meta.get("target") is not None:
+            target = _require_key("recipe.target", meta["target"])
+        item: str | int | None = None
+        if meta.get("item") is not None:
+            raw_item = meta["item"]
+            if isinstance(raw_item, bool):
+                raise ContentError(f"recipe.item must be a namespaced item key or numeric item ID: {raw_item!r}")
+            if isinstance(raw_item, str):
+                item = _require_key("recipe.item", raw_item)
+            elif isinstance(raw_item, int):
+                if not (1 <= raw_item <= 65534):
+                    raise ContentError(f"recipe.item numeric item ID out of range 1..65534: {raw_item}")
+                item = raw_item
+            else:
+                raise ContentError(f"recipe.item must be a namespaced item key or numeric item ID: {raw_item!r}")
+        recipe = RecipeSpec(
+            native=False,
+            kind=kind,
+            target=target,
+            item=item,
+            price=meta_num.get("price"),
+            materials=_normalize_materials(meta.get("materials"), native=False),
+        )
+    return content_id, meta_num, meta_str, recipe
+
+
+def _validate_native_map(native: Mapping[str, object]) -> dict[str, object]:
+    data = _require_mapping("map.native", native)
+    _reject_unknown("map.native", data, NATIVE_MAP_FIELDS)
+    missing = [key for key in ("id", "areas") if key not in data]
+    if missing:
+        raise ContentError(f"map.native: missing required field(s): {', '.join(missing)}")
+    map_id = _int_value("map.native.id", data["id"], *NATIVE_MAP_ID_RANGE)
+    areas = _int_value("map.native.areas", data["areas"], *NATIVE_MAP_AREAS_RANGE)
+    out: dict[str, object] = {"id": map_id, "areas": areas}
+    if "names" in data and data["names"] is not None:
+        names_raw = data["names"]
+        if not isinstance(names_raw, Sequence) or isinstance(names_raw, (str, bytes, bytearray)):
+            raise ContentError(
+                f"map.native.names must be an array of {MAP_NAME_SLOTS} strings (jpn,eng,fre,spa,ger,ita,kor,chT,chS); "
+                "null language fallback is not emitted by the Lua builder — omit names to use the map name"
+            )
+        if len(names_raw) != MAP_NAME_SLOTS:
+            raise ContentError(
+                f"map.native.names must have exactly {MAP_NAME_SLOTS} entries "
+                f"(jpn,eng,fre,spa,ger,ita,kor,chT,chS; Lua tables cannot carry JSON null): got {len(names_raw)}"
+            )
+        names: list[str] = []
+        for index, item in enumerate(names_raw, 1):
+            if not isinstance(item, str) or not item or "\x00" in item:
+                raise ContentError(
+                    f"map.native.names[{index}] must be a non-empty string without NUL "
+                    "(omit names to fall back to map.native.name/name)"
+                )
+            names.append(item)
+        out["names"] = names
+    return out
+
+
+def _valid_quest_star(category: str, star: int) -> bool:
+    if category == "village":
+        return 1 <= star <= 10
+    if category == "hub":
+        return 1 <= star <= 7 or 11 <= star <= 14
+    if category == "arena":
+        return star == 0
+    if category == "training":
+        return 1 <= star <= 3
+    if category == "special_permit":
+        return 1 <= star <= 18
+    return False
+
+
+def _validate_native_quest(native: Mapping[str, object]) -> dict[str, object]:
+    data = _require_mapping("quest.native", native)
+    _reject_unknown("quest.native", data, NATIVE_QUEST_FIELDS)
+    missing = [key for key in ("quest_id", "category", "star", "group") if key not in data]
+    if missing:
+        raise ContentError(f"quest.native: missing required field(s): {', '.join(missing)}")
+    quest_id = _int_value("quest.native.quest_id", data["quest_id"], *NATIVE_QUEST_ID_RANGE)
+    category = data["category"]
+    if not isinstance(category, str) or category not in QUEST_CATEGORIES:
+        raise ContentError(
+            f"quest.native.category must be one of: {', '.join(QUEST_CATEGORIES)}: {category!r}"
+        )
+    star = _int_value("quest.native.star", data["star"], 0, 255)
+    if not _valid_quest_star(category, star):
+        raise ContentError(
+            f"quest.native.star {star} is not valid for category {category!r} "
+            "(village 1..10, hub 1..7 or 11..14, arena 0, training 1..3, special_permit 1..18)"
+        )
+    group_raw = data["group"]
+    if not isinstance(group_raw, Sequence) or isinstance(group_raw, (str, bytes, bytearray)) or len(group_raw) != 3:
+        raise ContentError(f"quest.native.group must be an array of 3 bytes 0..255 (rQuestGroup): {group_raw!r}")
+    group = [_int_value(f"quest.native.group[{index}]", item, *NATIVE_QUEST_GROUP_RANGE) for index, item in enumerate(group_raw)]
+    out: dict[str, object] = {"quest_id": quest_id, "category": category, "star": star, "group": group}
+    if "prowler" in data and data["prowler"] is not None:
+        out["prowler"] = _bool_value("quest.native.prowler", data["prowler"])
+    if "unlock" in data and data["unlock"] is not None:
+        unlock = _require_mapping("quest.native.unlock", data["unlock"])
+        _reject_unknown("quest.native.unlock", unlock, {"kind", "quest_id"})
+        kind = unlock.get("kind")
+        if kind not in QUEST_UNLOCK_KINDS:
+            raise ContentError(
+                f"quest.native.unlock.kind must be one of: {', '.join(QUEST_UNLOCK_KINDS)}: {kind!r}"
+            )
+        if kind == "mirror":
+            if "quest_id" not in unlock or unlock["quest_id"] is None:
+                raise ContentError("quest.native.unlock.kind='mirror' requires quest_id (the mirrored retail/custom quest ID)")
+            mirror_id = _int_value("quest.native.unlock.quest_id", unlock["quest_id"], 1, 0xFFFFFFFF)
+            if mirror_id == quest_id:
+                raise ContentError("quest.native.unlock.quest_id must differ from quest.native.quest_id (mirror self-loop)")
+            out["unlock"] = {"kind": "mirror", "quest_id": mirror_id}
+        else:
+            if "quest_id" in unlock and unlock["quest_id"] is not None:
+                raise ContentError("quest.native.unlock.quest_id is only valid with kind='mirror'")
+            out["unlock"] = {"kind": kind}
+    if "required_species" in data and data["required_species"] is not None:
+        species_raw = data["required_species"]
+        if isinstance(species_raw, bool):
+            raise ContentError(f"quest.native.required_species must be an ID 0..65535 or an array of IDs: {species_raw!r}")
+        if isinstance(species_raw, int):
+            species = _int_value("quest.native.required_species", species_raw, 0, 0xFFFF)
+            if species != 0:
+                out["required_species"] = species
+        elif isinstance(species_raw, Sequence) and not isinstance(species_raw, (str, bytes, bytearray)):
+            species_list: list[int] = []
+            for index, item in enumerate(species_raw, 1):
+                number = _int_value(f"quest.native.required_species[{index}]", item, 0, 0xFFFF)
+                if number == 0:
+                    raise ContentError("quest.native.required_species array cannot contain 0 (use a non-zero species ID)")
+                if number not in species_list:
+                    species_list.append(number)
+            if species_list:
+                out["required_species"] = species_list
+        else:
+            raise ContentError(
+                f"quest.native.required_species must be an ID 0..65535 or an array of IDs: {species_raw!r}"
+            )
+    if "required_map" in data and data["required_map"] is not None:
+        out["required_map"] = _int_value("quest.native.required_map", data["required_map"], *NATIVE_QUEST_MAP_RANGE)
+    if "player_start_area" in data and data["player_start_area"] is not None:
+        out["player_start_area"] = _int_value(
+            "quest.native.player_start_area", data["player_start_area"], *NATIVE_QUEST_AREA_RANGE
+        )
+    return out
+
+
+def _validate_native_recipe(native: Mapping[str, object]) -> RecipeSpec:
+    data = _require_mapping("recipe.native", native)
+    _reject_unknown("recipe.native", data, NATIVE_RECIPE_FIELDS)
+    missing = [key for key in ("kind", "target") if key not in data]
+    if missing:
+        raise ContentError(f"recipe.native: missing required field(s): {', '.join(missing)}")
+    kind = data["kind"]
+    if not isinstance(kind, str) or kind not in RECIPE_KINDS:
+        raise ContentError(f"recipe.native.kind must be one of: {', '.join(RECIPE_KINDS)}: {kind!r}")
+    target = _require_key("recipe.native.target", data["target"])
+    materials = _normalize_materials(data.get("materials"), native=True, label="recipe.native.materials")
+    level = data.get("level")
+    to = data.get("to")
+    if kind == "shop":
+        if materials or level is not None or to is not None:
+            raise ContentError("recipe.native kind='shop' cannot declare materials, level or to (the weapon carries price/obtain)")
+    elif kind == "forge":
+        if not materials:
+            raise ContentError("recipe.native kind='forge' requires non-empty materials (native forge recipe needs materials)")
+        if level is not None or to is not None:
+            raise ContentError("recipe.native kind='forge' cannot declare level or to")
+    elif kind == "upgrade":
+        if not materials:
+            raise ContentError("recipe.native kind='upgrade' requires non-empty materials")
+        if level is None:
+            raise ContentError("recipe.native kind='upgrade' requires level (source level, 1-based)")
+        if to is not None:
+            raise ContentError("recipe.native kind='upgrade' cannot declare to")
+    elif kind == "derive":
+        if not materials:
+            raise ContentError("recipe.native kind='derive' requires non-empty materials")
+        if level is None:
+            raise ContentError("recipe.native kind='derive' requires level (source level, 1-based)")
+        if to is None:
+            raise ContentError("recipe.native kind='derive' requires to (target native weapon content key in this mod)")
+    level_v: int | None = None
+    if level is not None:
+        level_v = _int_value("recipe.native.level", level, 1, 255)
+    to_v: str | None = None
+    if to is not None:
+        to_v = _require_key("recipe.native.to", to)
+    return RecipeSpec(native=True, kind=kind, target=target, materials=materials, level=level_v, to=to_v)
+
+
+def _material_lua(item: str | int, qty: int) -> str:
+    return "{ item = " + _lua_value(item) + f", qty = {qty} }}"
+
+
+def _metadata_lua(
+    key: str,
+    *,
+    ctype: str,
+    name: tuple[str, dict[str, str]],
+    description: tuple[str, dict[str, str]],
+    content_id: int | None,
+    meta_num: Mapping[str, int],
+    meta_str: Mapping[str, str],
+    recipe: RecipeSpec | None,
+    native_row: Mapping[str, object] | None,
+    native_mode: bool,
+) -> str:
+    name_plain, name_locales = name
+    desc_plain, desc_locales = description
+    lines = [f"mhgu.{ctype}({lua_string(key)}, {{"]
+    if name_plain or name_locales:
+        lines.extend(_text_field_lines(name, description))
+    elif desc_locales:
+        lines.append(f"    description = {_lua_locale_table(desc_locales)},")
+    elif desc_plain:
+        lines.append(f"    description = {lua_string(desc_plain)},")
+    if content_id is not None:
+        lines.append(f"    content_id = {content_id},")
+    if ctype == "recipe" and recipe is not None:
+        if recipe.native:
+            lines.append("    native = true,")
+            lines.append(f"    kind = {lua_string(recipe.kind)},")
+            lines.append(f"    target = {lua_string(recipe.target or '')},")
+            if recipe.materials:
+                lines.append(
+                    "    materials = { " + ", ".join(_material_lua(item, qty) for item, qty in recipe.materials) + " },"
+                )
+            if recipe.level is not None:
+                lines.append(f"    level = {recipe.level},")
+            if recipe.to is not None:
+                lines.append(f"    to = {lua_string(recipe.to)},")
+        else:
+            lines.append(f"    kind = {lua_string(recipe.kind)},")
+            if recipe.target is not None:
+                lines.append(f"    target = {lua_string(recipe.target)},")
+            if recipe.item is not None:
+                lines.append(f"    item = {_lua_value(recipe.item)},")
+            if recipe.price is not None:
+                lines.append(f"    price = {recipe.price},")
+            if recipe.materials:
+                lines.append(
+                    "    materials = { " + ", ".join(_material_lua(item, qty) for item, qty in recipe.materials) + " },"
+                )
+    for field in META_NUM_RANGES:
+        if field not in meta_num:
+            continue
+        if ctype == "recipe" and field == "price" and not native_mode:
+            continue  # emitted in the recipe block above
+        lines.append(f"    {field} = {meta_num[field]},")
+    for field in META_STR_FIELDS:
+        if field not in meta_str:
+            continue
+        if ctype == "recipe" and field == "kind":
+            continue  # emitted in the recipe block above
+        lines.append(f"    {field} = {lua_string(meta_str[field])},")
+    if native_mode and ctype in ("map", "quest") and native_row is not None:
+        lines.append(f"    native = {_lua_value(native_row)},")
+    lines.append("})")
+    return "\n".join(lines)
+
+
+def _prepare_content_declaration(
+    mod_id: str,
+    *,
+    ctype: str,
+    name: object = None,
+    description: object = "",
+    name_locales: object = None,
+    description_locales: object = None,
+    content_key: object = None,
+    metadata: object = None,
+    native: object = None,
+) -> Declaration:
+    """Validate a metadata-only/native-row quest/map/monster/recipe declaration."""
+    if ctype not in METADATA_TYPES:
+        raise ContentError("internal: not a metadata/native content type: " + str(ctype))
+    name_info = _prepare_optional_name(name, name_locales)
+    desc_info = _prepare_description(description, description_locales)
+    _check_text_nul("name", name_info[0], name_info[1])
+    _check_text_nul("description", desc_info[0], desc_info[1])
+    key = _content_key(mod_id, ctype, content_key)
+    native_mode = native is not None
+    native_row: dict[str, object] | None = None
+    native_id: int | None = None
+    recipe: RecipeSpec | None = None
+    if native_mode:
+        if ctype == "monster":
+            raise ContentError(
+                "native monster rows are not supported by the builder: native `monsters` rows need species "
+                "resources, template/behavior or controller data and cannot be verified headlessly here; "
+                "only metadata-only monster declarations are generated (hand-write mhgu.native_rows or use "
+                "the Relink tests/forge_rows.lua + docs/RUNTIME-MODS-MONSTERS.md for native monsters)"
+            )
+        if not isinstance(native, Mapping):
+            raise ContentError(
+                f"{ctype} native must be an object with the native row fields "
+                f"({', '.join({'map': NATIVE_MAP_FIELDS, 'quest': NATIVE_QUEST_FIELDS, 'recipe': NATIVE_RECIPE_FIELDS}[ctype])})"
+            )
+        if ctype == "map":
+            native_row = _validate_native_map(native)
+            native_id = int(native_row["id"])
+            if not (name_info[0] or name_info[1]):
+                raise ContentError(
+                    "a native map row requires a non-empty name (--name or --name-locale): the backend Map row "
+                    "needs a non-empty localized name"
+                )
+        elif ctype == "quest":
+            native_row = _validate_native_quest(native)
+            native_id = int(native_row["quest_id"])
+        else:  # recipe native
+            recipe = _validate_native_recipe(native)
+    content_id, meta_num, meta_str, metadata_recipe = _validate_metadata_fields(
+        ctype, metadata, native_mode=native_mode
+    )
+    if not native_mode and ctype == "recipe":
+        recipe = metadata_recipe
+    body = _metadata_lua(
+        key,
+        ctype=ctype,
+        name=name_info,
+        description=desc_info,
+        content_id=content_id,
+        meta_num=meta_num,
+        meta_str=meta_str,
+        recipe=recipe,
+        native_row=native_row,
+        native_mode=native_mode,
+    )
+    meta_items: list[tuple[str, object]] = []
+    if content_id is not None:
+        meta_items.append(("content_id", content_id))
+    for field in META_NUM_RANGES:
+        if field in meta_num and not (ctype == "recipe" and field == "price" and not native_mode):
+            meta_items.append((field, meta_num[field]))
+    for field in META_STR_FIELDS:
+        if field in meta_str and not (ctype == "recipe" and field == "kind"):
+            meta_items.append((field, meta_str[field]))
+    return Declaration(
+        ctype,
+        native_id,
+        key,
+        body,
+        name_info,
+        desc_info,
+        None,
+        None,
+        mode="native" if native_mode else "metadata",
+        recipe=recipe,
+        native=tuple(native_row.items()) if native_row is not None else (),
+        content_id=content_id,
+        meta=tuple(meta_items),
+    )
+
+
+def validate_recipe_refs(entry: Declaration, catalog: Mapping[str, Declaration]) -> None:
+    """Cross-validate recipe references against the entries declared in the same mod.
+
+    Mirrors ``mhgu.lua`` ``finalize`` catalog cross-references (same-namespace refs
+    must be registered in this mod with an allowed kind) and the native recipe
+    rules from ``native_batch`` (target/to = native weapon, materials = native
+    item or numeric ID, upgrade/derive level within the target weapon levels).
+    ``catalog`` maps content key -> :class:`Declaration`.
+    """
+    recipe = entry.recipe
+    if recipe is None:
+        return
+    ns = entry.key.split(":", 1)[0]
+
+    def same_namespace(ref: str) -> bool:
+        return ":" in ref and ref.split(":", 1)[0] == ns
+
+    def check_key(field: str, ref: str, allowed_ctypes: set[str], what: str) -> None:
+        if not same_namespace(ref):
+            if recipe.native:
+                raise ContentError(
+                    f"{entry.key}: {field} '{ref}' must reference an entry in this mod for a native recipe "
+                    f"({what} content key registered in the same batch)"
+                )
+            return
+        target = catalog.get(ref)
+        if target is None:
+            raise ContentError(
+                f"{entry.key}: {field} '{ref}' is not registered in this mod "
+                f"(same-namespace references must point at a {what} entry in the same mod/batch)"
+            )
+        if target.ctype not in allowed_ctypes:
+            raise ContentError(
+                f"{entry.key}: {field} '{ref}' must be {what}, but that entry is type {target.ctype!r}"
+            )
+
+    def check_native_weapon(field: str, ref: str | None) -> Declaration | None:
+        if ref is None:
+            return None
+        check_key(field, ref, {"weapon"}, "a weapon")
+        return catalog.get(ref)
+
+    if recipe.native:
+        target_entry = check_native_weapon("recipe target", recipe.target)
+        if target_entry is None:
+            raise ContentError(f"{entry.key}: native recipe requires target (a native weapon content key in this mod)")
+        if recipe.level is not None:
+            levels = target_entry.level_count or 0
+            if recipe.kind == "upgrade":
+                if levels < 2 or not (1 <= recipe.level <= levels - 1):
+                    raise ContentError(
+                        f"{entry.key}: upgrade level {recipe.level} out of range 1..{max(levels - 1, 0)} "
+                        f"for target weapon '{recipe.target}' with {levels} level(s)"
+                    )
+            elif recipe.kind == "derive":
+                if not (1 <= recipe.level <= levels):
+                    raise ContentError(
+                        f"{entry.key}: derive level {recipe.level} out of range 1..{levels} "
+                        f"for target weapon '{recipe.target}' with {levels} level(s)"
+                    )
+        if recipe.to is not None:
+            check_native_weapon("recipe.to", recipe.to)
+        for index, (item, _qty) in enumerate(recipe.materials, 1):
+            if isinstance(item, str):
+                target = catalog.get(item)
+                if target is None:
+                    raise ContentError(
+                        f"{entry.key}: recipe.materials[{index}].item '{item}' is not registered in this mod "
+                        "(native recipe materials must reference a native item entry in the same batch or a numeric item ID)"
+                    )
+                if target.ctype != "item":
+                    raise ContentError(
+                        f"{entry.key}: recipe.materials[{index}].item '{item}' must be an item, but that entry is "
+                        f"type {target.ctype!r}"
+                    )
+        return
+    # Metadata-only recipe: same-namespace refs follow mhgu.lua catalog checks.
+    if recipe.target is not None:
+        check_key("recipe.target", recipe.target, {"weapon", "armor", "item"}, "a weapon/armor/item")
+    if isinstance(recipe.item, str):
+        check_key("recipe.item", recipe.item, {"item"}, "an item")
+    for index, (item, _qty) in enumerate(recipe.materials, 1):
+        if isinstance(item, str):
+            check_key(f"recipe.materials[{index}].item", item, {"item"}, "an item")
 
 
 def _item_lua(
@@ -831,17 +2371,51 @@ def _build_readme(
     level_summary: str | None,
     level_note: str | None,
     style: StyleSpec | None = None,
+    mode: str | None = None,
+    recipe: RecipeSpec | None = None,
+    native: tuple[tuple[str, object], ...] = (),
+    content_id: int | None = None,
+    meta: tuple[tuple[str, object], ...] = (),
 ) -> str:
+    def display_value(value: object) -> str:
+        if isinstance(value, bool):
+            return "`true`" if value else "`false`"
+        if isinstance(value, (int, float)):
+            return f"`{value}`"
+        if isinstance(value, str):
+            return f"`{value}`"
+        return f"`{_lua_value(value)}`"
+
+    def materials_text(materials: tuple[tuple[str | int, int], ...]) -> str:
+        return ", ".join(f"{display_value(item)} x{qty}" for item, qty in materials)
+
     name_plain, name_locales = name
     desc_plain, desc_locales = description
     if ctype == STYLE_TYPE:
-        declared = [
-            f"- Content key: `{key}`; type: `style`; native ID: none (styles have no native integer ID; `--id` is ignored)."
-        ]
+        if style is not None and style.custom:
+            declared = [
+                f"- Content key: `{key}`; type: `style` (`custom = true` native style); native row ID: `style_id = {style.style_id}`."
+            ]
+        else:
+            declared = [
+                f"- Content key: `{key}`; type: `style`; native ID: none (styles have no native integer ID; `--id` is ignored)."
+            ]
+    elif ctype in METADATA_TYPES:
+        if mode == "native":
+            if ctype == "recipe":
+                declared = [
+                    f"- Content key: `{key}`; type: `recipe`; mode: native recipe row (`mhgu.recipe(..., {{ native = true }})`)."
+                ]
+            else:
+                declared = [f"- Content key: `{key}`; type: `{ctype}`; mode: native row (`{ctype}` ID `{native_id}`)."]
+        else:
+            declared = [f"- Content key: `{key}`; type: `{ctype}`; mode: metadata-only (no native game row)."]
     else:
         declared = [f"- Content key: `{key}`; type: `{ctype}`; native ID: `{native_id}`."]
     if name_locales:
         declared.append(f"- Name: locale table with languages: {_locale_names(name_locales)} (emitted as `name = {{ ... }}`).")
+    elif not name_plain and ctype in METADATA_TYPES:
+        declared.append("- Name: not set (content_meta falls back to the content key).")
     else:
         declared.append("- Name: plain string (no locale table).")
     if desc_locales:
@@ -855,86 +2429,335 @@ def _build_readme(
     if ctype == STYLE_TYPE:
         if style is None:  # pragma: no cover - declaration() always supplies it
             raise ContentError("style declaration is missing its validated style details")
-        if style.base is not None:
-            declared.append(
-                f"- Base style: `{style.base}` (native GU index {style.base_index}; emitted as `base = \"{style.base}\"`)."
+        if style.custom:
+            controller_line = (
+                f"- Controller: `{style.controller}`"
+                + (
+                    f" with `controller_input = \"{style.controller_input}\"` (emits both a `styles` row and a matching "
+                    "`controllers` row with the same ID, weapon kind and art slots)."
+                    if style.controller == "registered"
+                    else " (no separate `controllers` row)."
+                )
             )
-        else:
-            declared.append(
-                "- Base style: not set (no `base` field; `mhgu.style` leaves `apply` false and does not patch the native style byte)."
-            )
-        if style.kinds:
-            declared.append(
+            declared += [
+                controller_line,
                 "- Weapon kinds: "
                 + ", ".join(_style_kind_label(kind) for kind in style.kinds)
-                + " (emitted as numeric `kinds = { ... }`)."
+                + " (exactly one hunter kind 7..11 / 13..21; emitted as numeric `kinds = { ... }`).",
+                f"- Global style ID: `{style.style_id}` (explicitly required for `custom=true`; emitted as "
+                f"`style_id = {style.style_id}`, claimed through `rm.content_claim` when the host provides it and "
+                "written to `style_id` content metadata).",
+                f"- Hunter Art slots: {style.art_slots} (explicitly required; emitted as `art_slots = {style.art_slots}`).",
+            ]
+            if style.arts:
+                declared.append(
+                    "- Compatible vanilla Hunter Arts filter: "
+                    + ", ".join(str(art) for art in style.arts)
+                    + f" (emitted as `arts = {{ {', '.join(str(art) for art in style.arts)} }}`; unique 1..190, only "
+                    "narrows the vanilla compatible list)."
+                )
+            else:
+                declared.append(
+                    "- Compatible vanilla Hunter Arts filter: not set (omitted `arts` keeps the vanilla compatibility list)."
+                )
+            if style.sync is not None:
+                declared.append(
+                    f"- Multiplayer sync replay: `sync = {style.sync}` (1..3; requires moves; action playback only, not full state sync)."
+                )
+            if style.motion_banks:
+                declared.append(
+                    "- Motion banks: "
+                    + ", ".join(f"`{path}`" for path in style.motion_banks)
+                    + " (emitted as `motion_banks = { ... }`; LMT resources under `player\\mot\\` must be provided by the author)."
+                )
+            else:
+                declared.append("- Motion banks: not set (base motion banks 0..7 only).")
+            declared.append(
+                f"- Moves: {len(style.moves)} declared"
+                + (
+                    " (emitted as `moves = { ... }`; includes hit/sweep/projectile/branch/air fields as provided)."
+                    if style.moves
+                    else " (no `moves` field; only the controller/art configuration is registered)."
+                )
+            )
+            declared.append(
+                f"- Hunter Arts: {len(style.hunter_arts)} declared"
+                + (
+                    " (emitted as `hunter_arts = { ... }`; IDs 191..65535, each owns a dedicated move entry)."
+                    if style.hunter_arts
+                    else " (no `hunter_arts` field; no private Hunter Arts)."
+                )
             )
         else:
-            declared.append("- Weapon kinds: not restricted (no `kinds` field; the style accepts every hunter kind 7..21).")
-        if style.art_slots is None:
-            declared.append("- Hunter Art slots: not set (no `art_slots` field; native `art_capacity` stays unchanged).")
+            if style.base is not None:
+                declared.append(
+                    f"- Base style: `{style.base}` (native GU index {style.base_index}; emitted as `base = \"{style.base}\"`)."
+                )
+            else:
+                declared.append(
+                    "- Base style: not set (no `base` field; `mhgu.style` leaves `apply` false and does not patch the native style byte)."
+                )
+            if style.kinds:
+                declared.append(
+                    "- Weapon kinds: "
+                    + ", ".join(_style_kind_label(kind) for kind in style.kinds)
+                    + " (emitted as numeric `kinds = { ... }`)."
+                )
+            else:
+                declared.append("- Weapon kinds: not restricted (no `kinds` field; the style accepts every hunter kind 7..21).")
+            if style.art_slots is None:
+                declared.append("- Hunter Art slots: not set (no `art_slots` field; native `art_capacity` stays unchanged).")
+            else:
+                declared.append(
+                    f"- Hunter Art slots: {style.art_slots} (emitted as `art_slots = {style.art_slots}`; overrides native "
+                    "`art_capacity` while the style is active, and 0 disables `art_ready`)."
+                )
+            if style.arts:
+                declared.append(
+                    "- Compatible Hunter Arts: "
+                    + ", ".join(str(art) for art in style.arts)
+                    + f" (emitted as numeric `arts = {{ {', '.join(str(art) for art in style.arts)} }}`; a non-empty list "
+                    "filters native `art_compatible` while the style is active)."
+                )
+            else:
+                declared.append("- Compatible Hunter Arts: not set (no `arts` field; native `art_compatible` stays unchanged).")
+            if style.style_id is not None:
+                declared.append(
+                    f"- Global style ID: `{style.style_id}` (emitted as `style_id = {style.style_id}`; claimed through "
+                    "`rm.content_claim` when the host provides it and written to `style_id` content metadata)."
+                )
+            else:
+                declared.append(
+                    "- Global style ID: auto-allocated at `mhgu.finalize()` from 10..65535 (host allocator when present, "
+                    "otherwise the local registry; written to `style_id` content metadata)."
+                )
+    elif ctype in METADATA_TYPES:
+        if content_id is not None:
+            declared.append(
+                f"- Catalog `content_id`: `0x{content_id:04x}` (emitted as `content_id = {content_id}`; claimed through "
+                "`rm.content_claim` when the host provides it and written to content metadata)."
+            )
         else:
             declared.append(
-                f"- Hunter Art slots: {style.art_slots} (emitted as `art_slots = {style.art_slots}`; overrides native "
-                "`art_capacity` while the style is active, and 0 disables `art_ready`)."
+                "- Catalog `content_id`: auto-allocated at `mhgu.finalize()` from `0x7000..0xffff` (host allocator when "
+                "present, otherwise the local registry; written to content metadata)."
             )
-        if style.arts:
+        shown_meta = [(field, value) for field, value in meta if field != "content_id"]
+        if shown_meta:
             declared.append(
-                "- Compatible Hunter Arts: "
-                + ", ".join(str(art) for art in style.arts)
-                + f" (emitted as numeric `arts = {{ {', '.join(str(art) for art in style.arts)} }}`; a non-empty list "
-                "filters native `art_compatible` while the style is active)."
+                "- Catalog fields: "
+                + ", ".join(f"{display_value(value)} (`{field}`)" for field, value in shown_meta)
+                + " (validated against `mhgu.lua` `validate_meta_fields` and copied into content metadata)."
             )
-        else:
-            declared.append("- Compatible Hunter Arts: not set (no `arts` field; native `art_compatible` stays unchanged).")
-        if style.style_id is not None:
+        if recipe is not None:
+            if recipe.native:
+                parts = [f"kind `{recipe.kind}`", f"target {display_value(recipe.target)}"]
+                if recipe.materials:
+                    parts.append("materials: " + materials_text(recipe.materials))
+                if recipe.level is not None:
+                    parts.append(f"level `{recipe.level}`")
+                if recipe.to is not None:
+                    parts.append(f"to {display_value(recipe.to)}")
+                declared.append(
+                    "- Native recipe: "
+                    + "; ".join(parts)
+                    + " (emitted as `native = true` plus top-level `kind`/`target`/`materials`/`level`/`to`)."
+                )
+            else:
+                parts = [f"kind `{recipe.kind}`"]
+                if recipe.target is not None:
+                    parts.append(f"target {display_value(recipe.target)}")
+                if recipe.item is not None:
+                    parts.append(f"item {display_value(recipe.item)}")
+                if recipe.price is not None:
+                    parts.append(f"price `{recipe.price}`")
+                if recipe.materials:
+                    parts.append("materials: " + materials_text(recipe.materials))
+                declared.append("- Recipe metadata: " + "; ".join(parts) + ".")
+        if mode == "native" and ctype in ("map", "quest") and native:
             declared.append(
-                f"- Global style ID: `{style.style_id}` (emitted as `style_id = {style.style_id}`; claimed through "
-                "`rm.content_claim` when the host provides it and written to `style_id` content metadata)."
-            )
-        else:
-            declared.append(
-                "- Global style ID: auto-allocated at `mhgu.finalize()` from 10..65535 (host allocator when present, "
-                "otherwise the local registry; written to `style_id` content metadata)."
+                "- Native row fields: "
+                + ", ".join(f"{display_value(value)} (`{field}`)" for field, value in native)
+                + " (emitted inside `native = { ... }` and submitted in the `maps`/`quests` native registration batch)."
             )
     elif level_summary:
         declared.append(level_summary)
 
     if ctype == STYLE_TYPE:
-        notes = [
-            "- Styles have no native game-row ID: the content key defaults to `<mod-id>:style`; `style_id` (10..65535; GU",
-            "  native styles are 0..5) is the global numeric style identity and is auto-allocated when omitted. Game IDs must",
-            "  not collide with vanilla rows, other mods or existing saves; check `docs/RUNTIME-MODS-API.md` §5.1 / §5.3.8",
-            "  and back up saves before testing.",
-            "- This builder emits a static (non-`custom`) Lua style only: `name`/`description`, optional `base`, `kinds`,",
-            "  `art_slots`, `arts` and `style_id`. It does not emit `custom=true` native style rows, `moves`/`hunter_arts`/",
-            "  `motion_banks`, a `controller`/`controller_input`, a `gauge` HUD, `commands`, `rules`, `notes` or Lua callbacks",
-            "  (`on_frame`/`on_hit`/`on_equip`/`on_unequip`/`on_damage`/`on_settle`); hand-write `mhgu.style(...)` or start",
-            "  from the `content-style-weapon` preset / `examples/regdemo` for those.",
-            "- A style declaration alone activates nothing: bind it from a hand-written non-native weapon in the same mod",
-            "  (`mhgu.weapon(..., { style = \"<key>\", ... })`; native weapons with `native = true` cannot bind a Lua style, and",
-            "  `mhgu.finalize()` validates the weapon kind against `kinds`). While that weapon is equipped, the base style index",
-            "  is patched into hunter record `+0x4d9` and restored on unequip; `art_slots`/`arts` drive the GU `art_capacity`/",
-            "  `art_ready`/`art_compatible` hooks. With no weapon in the mod, `mhgu.finalize()` installs no hooks and produces no",
-            "  native registration batch: only the `mhgu` style registry entry and `style_id` content metadata (`rm.content_meta`",
-            "  / `rm.content_list(\"style_id\")`) are produced.",
-            "- Defaults: `base` defaults to `guild` (index 0) and `kinds` defaults to `gs` (kind 7), mirroring the weapon",
-            "  builder's `gs` default. Pass `--base \"\"` (`base=None`) to omit the base override, and `--kinds \"\"` (`kinds=()`",
-            "  or an empty sequence) to omit `kinds` and allow every hunter kind 7..21.",
-            "- Builder validation follows upstream `mhgu.lua` (`STYLE_FIELDS` / `validate_style` / `check_kind_value` /",
-            "  `STYLE_IDS` / `KIND_ALIASES`): base names (case-insensitive, emitted lowercase) or indexes 0..5; `kinds` accepts",
-            "  all 14 builder aliases (`gs`, `ls`, `sns`, `db`, `hammer`, `hh`, `lance`, `gl`, `sa`, `cb`, `ig`, `lbg`, `hbg`,",
-            "  `bow`) or numeric 7..21 (`mhgu.lua` itself only accepts the verified aliases `gs`, `ls`, `hbg`, `lbg`, `gl`,",
-            "  `bow`, `cb`, so the builder resolves aliases and emits numeric kinds); `art_slots` 0..3; `arts` IDs 0..65535;",
-            "  `style_id` 10..65535. Numeric kind 12 (GU class 5) is unused by the game and by `content new --type weapon`, but",
-            "  `mhgu.lua` accepts it in `kinds`. `custom=true` styles use stricter `arts` 1..190 and are out of scope here.",
+        if style is not None and style.custom:
+            notes = [
+                "- `custom=true` native style: `mhgu.finalize()` submits a native `styles` row (and a `controllers` row for",
+                "  `controller = \"registered\"`) through `rm.register_content`; the host registers it into GU's style table.",
+                "  Game IDs must not collide with vanilla styles, other mods or existing saves; check",
+                "  `docs/RUNTIME-MODS-API.md` §5.1 / §5.3.8 and back up saves before testing (custom style IDs and custom arts",
+                "  are stored in the save extension file).",
+                "- Required native fields: explicit `style_id` 10..65535 (GU native styles 0..5 are different; `mhgu.lua` does",
+                "  **not** auto-allocate `style_id` for `custom=true` rows), explicit `art_slots` 0..3, a `controller`",
+                "  (`stock`, `swap_x_a` or `registered` + matching `controller_input`), and exactly one hunter kind",
+                "  (7..11 or 13..21; kind 12 / GU class 5 is unused and rejected by the backend).",
+                "- `custom=true` cannot mix with Lua-side style features: `base`, `apply`, `weapons`, `commands`, `gauge`,",
+                "  `rules`, `on_frame`/`on_hit`/`on_equip`/`on_unequip`/`on_damage`/`on_settle` are rejected by `mhgu.lua`.",
+                "- Validation mirrors `mhgu.lua` `validate_style` / `native_batch` and the GU backend `Binding::valid` /",
+                "  `custom::validate` / sweep / projectile validators: moves <= 256, hunter_arts <= 64, motion_banks <= 8,",
+                "  unique IDs/buttons/replace/arts, `start < end <= 3600`, `blend` 0..60, `rate` 10..400, hit windows sorted,",
+                "  non-overlapping per hand and within `start..end`, projectile limit 16, branch windows and same-button",
+                "  overlap, `next`/branch reachability (no unreachable moves, no automatic `next` loops, art/air rules),",
+                "  sweep/projectile HTS path + coordinate ranges, and every declared `motion_bank` used by bank 8+i.",
+                "- `arts` on a custom style is the vanilla Hunter Art compatibility filter (unique 1..190); private Hunter",
+                "  Arts live in `hunter_arts` (IDs 191..65535, each owns a free non-air move entry) and require `art_slots >= 1`.",
+                "  `sync` is 1..3 and requires moves; it replays matching action packets only, not full combat state.",
+                "- Author-provided assets: `motion_banks` name LMT resources under `player\\mot\\` (virtual banks 8..15);",
+                "  clips must be longer than `end` and `motion = bank*1000 + slot`; `hits[].template` is a weapon HDP row;",
+                "  `sweep.hts`/`projectile.hts` are HTS resources under `player\\hit\\` (first group: 9 rows for sweep, 1 row for",
+                "  projectile). Missing clips/shapes/HDP rows or bad HTS make the move fall back or be rejected by the game.",
+                "- `name`/`details` in the native row are resolved through `mhgu.lua` `text()` (`mhgu.locale`, default `zh`;",
+                "  fallback `zh`, `en`, `ja`, `zhT`, `ko`, then any string). Native rows store that single resolved string,",
+                "  not per-language tables; `content_meta` still records the key/style ID/kinds/arts/custom=true.",
+                "- Offline-replay verification only: the generated row shape matches the Relink `forge-bridge` example and",
+                "  `tests/forge_rows.lua`, and the generated `main.lua` is run against the real `lib/mhgu.lua` with a mock host",
+                "  in this repo's tests. Real in-game menu/action/asset behavior (GU 1.4.0) is not verified headlessly; test on",
+                "  a save copy and check `log.txt` for `[rm] register_content <id>: registered (rc=0)` and",
+                "  `mhgu: finalized: ... style(s)`.",
+                "- Install by copying this folder into `runtime_mods/<id>/` (next to the game executable), restart Relink, then",
+                "  select the style in 道具箱 →「更改风格·狩技」 (native custom styles are picked in the equipment box).",
+                "- Re-run validation: `python -m rmtool check . --relink <path-to-MHGUXX-Relink>`.",
+                "- Localized `name`/`description` tables use the same fallback as upstream `mhgu.locale`; `rmod_check` does not",
+                f"  validate locale text; the builder accepts exactly `{', '.join(LOCALES)}`.",
+            ]
+        else:
+            notes = [
+                "- Styles have no native game-row ID: the content key defaults to `<mod-id>:style`; `style_id` (10..65535; GU",
+                "  native styles are 0..5) is the global numeric style identity and is auto-allocated when omitted. Game IDs must",
+                "  not collide with vanilla rows, other mods or existing saves; check `docs/RUNTIME-MODS-API.md` §5.1 / §5.3.8",
+                "  and back up saves before testing.",
+                "- This builder emits a static (non-`custom`) Lua style only: `name`/`description`, optional `base`, `kinds`,",
+                "  `art_slots`, `arts` and `style_id`. It does not emit `custom=true` native style rows, `moves`/`hunter_arts`/",
+                "  `motion_banks`, a `controller`/`controller_input`, a `gauge` HUD, `commands`, `rules`, `notes` or Lua callbacks",
+                "  (`on_frame`/`on_hit`/`on_equip`/`on_unequip`/`on_damage`/`on_settle`); hand-write `mhgu.style(...)` or start",
+                "  from the `content-style-weapon` preset / `examples/regdemo` for those.",
+                "- A style declaration alone activates nothing: bind it from a hand-written non-native weapon in the same mod",
+                "  (`mhgu.weapon(..., { style = \"<key>\", ... })`; native weapons with `native = true` cannot bind a Lua style, and",
+                "  `mhgu.finalize()` validates the weapon kind against `kinds`). While that weapon is equipped, the base style index",
+                "  is patched into hunter record `+0x4d9` and restored on unequip; `art_slots`/`arts` drive the GU `art_capacity`/",
+                "  `art_ready`/`art_compatible` hooks. With no weapon in the mod, `mhgu.finalize()` installs no hooks and produces no",
+                "  native registration batch: only the `mhgu` style registry entry and `style_id` content metadata (`rm.content_meta`",
+                "  / `rm.content_list(\"style_id\")`) are produced.",
+                "- Defaults: `base` defaults to `guild` (index 0) and `kinds` defaults to `gs` (kind 7), mirroring the weapon",
+                "  builder's `gs` default. Pass `--base \"\"` (`base=None`) to omit the base override, and `--kinds \"\"` (`kinds=()`",
+                "  or an empty sequence) to omit `kinds` and allow every hunter kind 7..21.",
+                "- Builder validation follows upstream `mhgu.lua` (`STYLE_FIELDS` / `validate_style` / `check_kind_value` /",
+                "  `STYLE_IDS` / `KIND_ALIASES`): base names (case-insensitive, emitted lowercase) or indexes 0..5; `kinds` accepts",
+                "  all 14 builder aliases (`gs`, `ls`, `sns`, `db`, `hammer`, `hh`, `lance`, `gl`, `sa`, `cb`, `ig`, `lbg`, `hbg`,",
+                "  `bow`) or numeric 7..21 (`mhgu.lua` itself only accepts the verified aliases `gs`, `ls`, `hbg`, `lbg`, `gl`,",
+                "  `bow`, `cb`, so the builder resolves aliases and emits numeric kinds); `art_slots` 0..3; `arts` IDs 0..65535;",
+                "  `style_id` 10..65535. Numeric kind 12 (GU class 5) is unused by the game and by `content new --type weapon`, but",
+                "  `mhgu.lua` accepts it in `kinds`. `custom=true` styles use stricter `arts` 1..190 and are out of scope here.",
+                "- Install by copying this folder into `runtime_mods/<id>/` (next to the game executable), restart Relink, then check",
+                "  `log.txt` for `[rm] ... registered` / `mhgu: finalized: ... 1 style(s)` / style activation messages.",
+                "- Re-run validation: `python -m rmtool check . --relink <path-to-MHGUXX-Relink>`.",
+                "- Localized `name`/`description` tables are resolved by upstream `mhgu.lua` (`mhgu.locale`, default `zh`; fallback",
+                "  order `zh`, `en`, `ja`, `zhT`, `ko`, then any string value). `rmod_check` does not validate locale text; the",
+                f"  builder accepts exactly `{', '.join(LOCALES)}`.",
+            ]
+    elif ctype in METADATA_TYPES:
+        install_note = (
             "- Install by copying this folder into `runtime_mods/<id>/` (next to the game executable), restart Relink, then check",
-            "  `log.txt` for `[rm] ... registered` / `mhgu: finalized: ... 1 style(s)` / style activation messages.",
+            "  `log.txt` for `[rm] ... registered` / `mhgu: finalized: ... metadata entries` / `content meta set` messages.",
+        )
+        id_note = (
+            "- Catalog IDs (`content_id` 0x100..0xffff, auto-allocated 0x7000..0xffff when omitted) must not collide with",
+            "  vanilla data, other mods or existing saves; `mhgu.finalize()` claims them through `rm.content_claim` when the host",
+            "  supports it and writes `rm.content_meta`. Check `docs/RUNTIME-MODS-API.md` §5.3.3 / §5.3.8 and back up saves.",
+        )
+        common_tail = [
             "- Re-run validation: `python -m rmtool check . --relink <path-to-MHGUXX-Relink>`.",
             "- Localized `name`/`description` tables are resolved by upstream `mhgu.lua` (`mhgu.locale`, default `zh`; fallback",
-            "  order `zh`, `en`, `ja`, `zhT`, `ko`, then any string value). `rmod_check` does not validate locale text; the",
+            "  order `zh`, `en`, `ja`, `zhT`, `ko`, then any string value). Native rows and content metadata store only the",
+            "  resolved single string. `rmod_check` does not validate locale text; the",
             f"  builder accepts exactly `{', '.join(LOCALES)}`.",
         ]
+        if mode == "native" and ctype == "map":
+            notes = [
+                "- Native map row: emits `mhgu.map(..., { native = { id, areas[, names] } })`; `mhgu.finalize()` validates",
+                "  `id` 28..99 and `areas` 1..13 and submits a `maps` native batch to `rm.register_content` for the GU stage",
+                "  registry. `name` is emitted from the content name; `names` (optional) must contain all 9 language slots",
+                "  (jpn,eng,fre,spa,ger,ita,kor,chT,chS) because Lua tables cannot carry JSON `null` fallbacks — omit `names` to",
+                "  use `name` for every language.",
+                "- Author-provided assets are required for playable maps (stage/area ARC data etc.); the builder emits only the",
+                "  registration row. Offline-replay verification only: the row mirrors `tests/forge_rows.lua` and the GU backend",
+                "  `Map` struct (`runtime/gu/src/registry.rs`); real in-game map loading/navigation was not verified headlessly.",
+                "- Native rows and metadata fields in the same declaration are independent: catalog fields (content_id etc.) are",
+                "  exported to `rm.content_meta`; native row fields are submitted in the `maps` batch. Check `log.txt` for",
+                "  `[rm] register_content <id>: registered (rc=0)` and `[gu]` errors on rejection.",
+                *id_note,
+                *install_note,
+                *common_tail,
+            ]
+        elif mode == "native" and ctype == "quest":
+            notes = [
+                "- Native quest row: emits `mhgu.quest(..., { native = { quest_id, category, star, group, unlock?, ... } })`;",
+                "  `mhgu.finalize()` validates `quest_id >= 10000000` and submits a `quests` native batch to `rm.register_content`.",
+                "  The builder mirrors the GU backend `JsonQuest` / `prepare` rules: category `village|hub|arena|training|special_permit`,",
+                "  category-specific `star` (village 1..10, hub 1..7 or 11..14, arena 0, training 1..3, special_permit 1..18),",
+                "  `group` of 3 bytes (0..255), `unlock` `always`/`locked`/`mirror` (mirror target must be non-zero and not itself),",
+                "  `required_species` (single 0..65535 or array of non-zero IDs, deduplicated), `required_map` custom map 28..99,",
+                "  `prowler` and `player_start_area` 0..12. `intro` cutscenes and `icons` are not emitted by the builder",
+                "  (hand-write `mhgu.quest` for those).",
+                "- Author-provided quest/map/species resources are required for playable content; registration alone does not add",
+                "  quest arcs, rewards, or map data. Offline-replay verification only: the row mirrors `tests/forge_rows.lua` and",
+                "  the GU backend `JsonQuest` (`runtime/gu/src/quest/manifest.rs`); real in-game acceptance/progress was not verified",
+                "  headlessly. Requirements/progress use `quest_id`; unregistered IDs keep the numeric rules.",
+                "- Native rows and metadata fields in the same declaration are independent: catalog fields (content_id etc.) are",
+                "  exported to `rm.content_meta`; native row fields are submitted in the `quests` batch. Check `log.txt` for",
+                "  `[rm] register_content <id>: registered (rc=0)` and `[gu]` errors on rejection.",
+                *id_note,
+                *install_note,
+                *common_tail,
+            ]
+        elif mode == "native" and ctype == "recipe":
+            notes = [
+                "- Native recipe: emits `mhgu.recipe(..., { native = true, kind, target, materials?, level?, to? })`. It attaches",
+                "  native trade data to a native weapon declared in the **same mod/batch**: `shop` sets the weapon shop flag;",
+                "  `forge` attaches a forge recipe; `upgrade` attaches a recipe to source level `1..levels-1`; `derive` attaches",
+                "  a derivation from source level `1..levels` to another native weapon `to` in the mod. Price comes from the",
+                "  weapon row, not the recipe.",
+                "- `mhgu.lua` requires the target (and derive `to`) to be native weapons in this mod (`native = true`, which the",
+                "  weapon builder emits) and materials to be native items in this mod or numeric item IDs 1..65534 (qty 1..255).",
+                "  Because at least one weapon must be declared alongside the recipe, native recipes are generated with",
+                "  `content batch` (or hand-written Lua); `content new --type recipe --native` is rejected with an explanation.",
+                "  Duplicate `shop`/`forge` and duplicate `upgrade` levels for the same target are rejected by the builder.",
+                "- Offline-replay verification only: the shape mirrors `mhgu.lua` `native_batch` and `tests/forge_rows.lua` /",
+                "  `forge-bridge`; real in-game shop/forge/upgrade/derive UI behavior was not verified headlessly. Check `log.txt`",
+                "  for `[rm] register_content <id>: registered (rc=0)` and back up saves.",
+                *id_note,
+                *install_note,
+                *common_tail,
+            ]
+        else:
+            extra = ""
+            if ctype == "recipe":
+                extra = (
+                    " `kind` is required and must be `shop`, `forge`, `upgrade` or `derive`; same-namespace `target`/`item`/"
+                    "`materials` references must point at entries registered in the same mod (batch), and `price` is copied to"
+                    " content metadata."
+                )
+            notes = [
+                f"- **Metadata-only** declaration: emits `mhgu.{ctype}(...)` metadata accepted by `mhgu.lua` `validate_extras` /",
+                "  `validate_meta_fields`; `mhgu.finalize()` claims/allocates `content_id` and writes `rm.content_meta`.",
+                "  It does **not** register a native game row: no playable quest/map/monster/recipe is created without a native row",
+                "  (`mhgu.native_rows` / native batch, or hand-written Lua). Metadata is useful for cross-mod catalogs, UIs, tools",
+                f"  and `rm.content_list`/`rm.content_meta_get` consumers.{extra}",
+                *id_note,
+                *install_note,
+                *common_tail,
+            ]
+        if ctype == "monster":
+            notes[1:1] = [
+                "- Native monster rows are not generated by the builder: `monsters` native rows need species resources,",
+                "  template/behavior or controller data plus asset files and can fail at registration for reasons a static",
+                "  generator cannot verify headlessly. Only metadata is emitted; hand-write `mhgu.native_rows` / native batches",
+                "  using `docs/RUNTIME-MODS-MONSTERS.md`, `tests/forge_rows.lua` and `tests/lua_monster_mod.lua` for playable monsters.",
+            ]
     else:
         notes = [
             f"- Native ID used: `{native_id}`. Game IDs must not collide with vanilla rows, other mods or existing saves; check",
@@ -991,12 +2814,21 @@ def declaration(
     kire_levels: int | Sequence[int] | None = None,
     slots: int | Sequence[int] | None = None,
     affinities: int | Sequence[int] | None = None,
-    base: str | int | None = DEFAULT_STYLE_BASE,
+    base: object = _STYLE_BASE_DEFAULT,
     kinds: str | Sequence[str | int] | None = DEFAULT_STYLE_KINDS,
     weapon_kinds: str | Sequence[str | int] | None = None,
     art_slots: int | str | None = None,
     arts: int | Sequence[int] | str | None = None,
     style_id: int | str | None = None,
+    custom: bool = False,
+    controller: object = None,
+    controller_input: object = None,
+    moves: object = None,
+    hunter_arts: object = None,
+    motion_banks: object = None,
+    sync: object = None,
+    metadata: Mapping[str, object] | None = None,
+    native: Mapping[str, object] | None = None,
     native_limits: bool = True,
 ) -> Declaration:
     """Render a validated registration. Batches also enforce GU backend limits.
@@ -1004,11 +2836,50 @@ def declaration(
     ``item`` / ``armor`` / ``weapon`` require ``native_id`` (the native game
     row / weapon ``data_id``).  ``style`` ignores ``native_id`` (styles have no
     native integer row ID) and validates ``base`` / ``kinds`` / ``art_slots`` /
-    ``arts`` / ``style_id`` instead; see :func:`create_content_mod` for the
-    parameter documentation.
+    ``arts`` / ``style_id`` instead; with ``custom=True`` it validates the
+    native custom-style fields (``controller``/``controller_input``,
+    ``moves``/``hunter_arts``/``motion_banks``/``sync``) and requires explicit
+    ``style_id``/``art_slots``.  ``quest``/``map``/``monster``/``recipe`` use
+    ``metadata`` (catalog fields) and ``native`` (native row body for
+    map/quest/recipe; monster native rows are rejected); see
+    :func:`create_content_mod` for the parameter documentation.
     """
+    if ctype in METADATA_TYPES:
+        if native_id is not None:
+            raise ContentError(
+                f"--id is not a native row ID for {ctype}; pass native row fields under native={{...}} "
+                "(map id / quest_id) or use --content-id for catalog IDs"
+            )
+        if custom or controller is not None or controller_input is not None or moves is not None or hunter_arts is not None or motion_banks is not None or sync is not None:
+            raise ContentError(
+                f"--custom/--controller/--moves/--hunter-arts/--motion-banks/--sync are only valid with --type style "
+                f"(got --type {ctype})"
+            )
+        return _prepare_content_declaration(
+            mod_id,
+            ctype=ctype,
+            name=name,
+            description=description,
+            name_locales=name_locales,
+            description_locales=description_locales,
+            content_key=content_key,
+            metadata=metadata,
+            native=native,
+        )
+    if metadata is not None or native is not None:
+        raise ContentError(
+            f"metadata/native fields are only supported for {', '.join(METADATA_TYPES)} declarations (got --type {ctype})"
+        )
     if ctype not in CONTENT_TYPES:
-        raise ContentError("--type must be one of: " + ", ".join(CONTENT_TYPES))
+        raise ContentError("--type must be one of: " + ", ".join(BUILDER_TYPES))
+    if custom and ctype != STYLE_TYPE:
+        raise ContentError("--custom=true is only valid with --type style")
+    if ctype != STYLE_TYPE and any(
+        value is not None for value in (controller, controller_input, moves, hunter_arts, motion_banks, sync)
+    ):
+        raise ContentError(
+            "--controller/--controller-input/--moves/--hunter-arts/--motion-banks/--sync require --type style --custom"
+        )
     if ctype != STYLE_TYPE and native_id is None:
         raise ContentError("--id is required for item/armor/weapon content")
     name_info = _prepare_name(name, name_locales)
@@ -1019,6 +2890,7 @@ def declaration(
     style_info: StyleSpec | None = None
     level_summary: str | None = None
     level_note: str | None = None
+    weapon_level_count: int | None = None
 
     if ctype == "item":
         native_id_v = _require_int("id", native_id, 2991, 65534)
@@ -1097,6 +2969,7 @@ def declaration(
                 _require_int("kire-type", row["kire_type"], 0, 163)
                 if "kire_level" in row:
                     _require_int("kire-level", row["kire_level"], 0, 12)
+        weapon_level_count = len(weapon_levels)
         body = _weapon_lua(
             key,
             name=name_info,
@@ -1126,14 +2999,27 @@ def declaration(
             "  `defense <= 255`, and 1..255 levels; builder validation uses the mhgu metadata ranges (e.g. `kire_level` 0..20)."
         )
     else:
-        # Static (non-custom) mhgu.style declaration; no native integer row ID.
+        # Style declaration: static (non-custom) metadata or custom=true native row.
+        base_arg = base
+        if base is _STYLE_BASE_DEFAULT:
+            base_arg = None if custom else DEFAULT_STYLE_BASE
+        if custom:
+            _check_text_nul("name", name_info[0], name_info[1])
+            _check_text_nul("description", description_info[0], description_info[1])
         style_info = _prepare_style(
-            base=base,
+            base=base_arg,
             kinds=kinds,
             weapon_kinds=weapon_kinds,
             art_slots=art_slots,
             arts=arts,
             style_id=style_id,
+            custom=custom,
+            controller=controller,
+            controller_input=controller_input,
+            moves=moves,
+            hunter_arts=hunter_arts,
+            motion_banks=motion_banks,
+            sync=sync,
         )
         native_id_v = None
         body = _style_lua(
@@ -1143,7 +3029,8 @@ def declaration(
             style=style_info,
         )
     return Declaration(ctype, native_id_v, key, body, name_info, description_info,
-                       level_summary, level_note, part_v, armor_series, style=style_info)
+                       level_summary, level_note, part_v, armor_series, style=style_info,
+                       level_count=weapon_level_count)
 
 
 def write_mod(
@@ -1187,10 +3074,26 @@ def write_mod(
         f"-- Generated by `rmtool content {command}` (M3 content builder).\n"
         "-- Declarative content via the upstream mhgu helper library; IDs must not collide with vanilla or other mods.\n"
     )
-    if any(entry.ctype == STYLE_TYPE for entry in entries):
+    if any(entry.ctype == STYLE_TYPE and not (entry.style and entry.style.custom) for entry in entries):
         header += (
             "-- Styles have no native integer ID: `style_id` (10..65535) is the global style identity, auto-allocated when omitted.\n"
         )
+    if any(entry.ctype == STYLE_TYPE and entry.style and entry.style.custom for entry in entries):
+        header += (
+            "-- custom=true styles use explicit style_id (10..65535) and submit a native styles/controllers batch; "
+            "IDs must not collide with vanilla styles, other mods or saves.\n"
+        )
+    if any(entry.ctype in METADATA_TYPES for entry in entries):
+        if any(entry.mode == "native" for entry in entries):
+            header += (
+                "-- native quest/map/recipe rows are submitted through mhgu.finalize(); metadata-only entries only claim "
+                "content_id and export rm.content_meta.\n"
+            )
+        else:
+            header += (
+                "-- Metadata-only declarations: content_id (0x100..0xffff) is claimed and exported via rm.content_meta; "
+                "no native rows are registered.\n"
+            )
     main_lua = (
         header
         + "local mhgu = assert(load(rm.asset_read('lib/mhgu.lua')))()\n\n"
@@ -1211,13 +3114,30 @@ def write_mod(
             level_summary=entry.level_summary,
             level_note=entry.level_note,
             style=entry.style,
+            mode=entry.mode,
+            recipe=entry.recipe,
+            native=entry.native,
+            content_id=entry.content_id,
+            meta=entry.meta,
         )
     else:
-        inventory = "\n".join(
-            f"- {entry.ctype} `{entry.key}`"
-            + (f" (native ID `{entry.native_id}`)" if entry.native_id is not None else " (no native ID)")
-            for entry in entries
-        )
+        def inventory_line(entry: Declaration) -> str:
+            label = f"- {entry.ctype} `{entry.key}`"
+            if entry.ctype == STYLE_TYPE and entry.style is not None and entry.style.custom:
+                return label + f" (custom style native row; style_id `{entry.style.style_id}`)"
+            if entry.mode == "metadata":
+                return label + " (metadata-only; no native row)"
+            if entry.mode == "native":
+                if entry.recipe is not None:
+                    return label + f" (native recipe `{entry.recipe.kind}`)"
+                if entry.native_id is not None:
+                    return label + f" (native row ID `{entry.native_id}`)"
+                return label + " (native row)"
+            if entry.native_id is not None:
+                return label + f" (native ID `{entry.native_id}`)"
+            return label + " (no native ID)"
+
+        inventory = "\n".join(inventory_line(entry) for entry in entries)
         readme = f"""# {mod_display}
 
 Generated by `rmtool content {command}`. Directory: `{mod_id}`.
@@ -1275,12 +3195,21 @@ def create_content_mod(
     kire_levels: int | Sequence[int] | None = None,
     slots: int | Sequence[int] | None = None,
     affinities: int | Sequence[int] | None = None,
-    base: str | int | None = DEFAULT_STYLE_BASE,
+    base: object = _STYLE_BASE_DEFAULT,
     kinds: str | Sequence[str | int] | None = DEFAULT_STYLE_KINDS,
     weapon_kinds: str | Sequence[str | int] | None = None,
     art_slots: int | str | None = None,
     arts: int | Sequence[int] | str | None = None,
     style_id: int | str | None = None,
+    custom: bool = False,
+    controller: object = None,
+    controller_input: object = None,
+    moves: object = None,
+    hunter_arts: object = None,
+    motion_banks: object = None,
+    sync: object = None,
+    metadata: Mapping[str, object] | None = None,
+    native: Mapping[str, object] | None = None,
 ) -> int:
     """Create a content mod and run upstream rmod_check; returns exit code.
 
@@ -1291,7 +3220,8 @@ def create_content_mod(
     Args:
         repo: Located MHGUXX-Relink checkout whose SDK ``lib/`` exists.
         mod_id: Mod id / output directory name (``[A-Za-z0-9._-]{1,48}``).
-        ctype: ``item``, ``armor``, ``weapon`` or ``style``.
+        ctype: ``item``, ``armor``, ``weapon``, ``style``, ``quest``, ``map``,
+            ``monster`` or ``recipe``.
         native_id: Native game row id (item 2991..65534, armor 1287..65535,
             weapon ``data_id`` 256..65535).  Optional and ignored for
             ``style`` (styles have no native integer row ID; content key
@@ -1358,7 +3288,40 @@ def create_content_mod(
             are 0..5); emitted as ``style_id = N`` and claimed through
             ``rm.content_claim`` when the host provides it.  ``None`` or an
             empty string omits it and ``mhgu.finalize()`` auto-allocates one
-            from 10..65535.  Style only.
+            from 10..65535.  Style only; required (not auto-allocated) for
+            ``custom=True``.
+        custom: Style only: emit a ``custom=true`` native style row.  Requires
+            explicit ``style_id``, ``art_slots`` and ``controller``; ``base``
+            must be omitted (``None``); ``kinds`` must contain exactly one
+            hunter kind; ``arts`` is then the unique 1..190 vanilla
+            compatibility filter.  ``moves``/``hunter_arts`` are arrays of
+            move/art objects (same schema as ``docs/RUNTIME-MODS-API.md``
+            §5.3.8 / ``custom::validate``), ``motion_banks`` is a path list
+            under ``player\\mot\\`` and ``sync`` is 1..3 (requires moves).
+        controller: Custom style controller ``stock``, ``swap_x_a`` or
+            ``registered`` (required for ``custom=True``).
+        controller_input: Local input mode ``stock`` or ``swap_x_a``; required
+            with ``controller="registered"`` and invalid otherwise.
+        moves: Custom style moves array (validated against the GU backend
+            move graph rules; see AUTHORING).
+        hunter_arts: Custom style private Hunter Arts array (IDs 191..65535;
+            each owns a free non-air move entry; requires ``art_slots >= 1``).
+        motion_banks: Custom style private LMT paths under ``player\\mot\\``
+            (max 8, unique, each bank 8+i must be used by a move).
+        sync: Optional custom-style multiplayer action replay version 1..3
+            (requires at least one move).
+        metadata: ``quest``/``map``/``monster``/``recipe`` catalog metadata:
+            ``content_id`` (0x100..0xffff), ``base_id``/``rarity``/``price``/
+            ``slots``/``level``/``defense``/``attack``/``duration``/``count``/
+            ``grade``/``rank``/``stack``, ``category``/``slot``/``size``/
+            ``kind``, and recipe ``target``/``item``/``materials`` (recipe
+            requires ``kind`` unless ``native`` supplies it).
+        native: Native row body: map ``{id,areas,names?}``, quest
+            ``{quest_id,category,star,group,prowler?,unlock?,required_species?,
+            required_map?,player_start_area?}``, recipe ``{kind,target,
+            materials?,level?,to?}`` (recipe native requires a native weapon in
+            the same mod; use ``content batch``).  Native monster rows are
+            rejected.
 
     Style declarations are static (non-``custom``) ``mhgu.style`` entries:
     they cover ``name``/``description``, ``base``, ``kinds``, ``art_slots``,
@@ -1388,8 +3351,18 @@ def create_content_mod(
         kire_types=kire_types, kire_levels=kire_levels, slots=slots, affinities=affinities,
         base=base, kinds=kinds, weapon_kinds=weapon_kinds,
         art_slots=art_slots, arts=arts, style_id=style_id,
+        custom=custom, controller=controller, controller_input=controller_input,
+        moves=moves, hunter_arts=hunter_arts, motion_banks=motion_banks, sync=sync,
+        metadata=metadata, native=native,
         native_limits=False,
     )
+    if entry.recipe is not None and entry.recipe.native:
+        raise ContentError(
+            "native recipes need a native weapon (and optionally native items) in the same mod; `content new` builds "
+            "one declaration — use `content batch` with a weapon entry + native recipe entry, or hand-write "
+            "mhgu.recipe(..., { native = true, ... })"
+        )
+    validate_recipe_refs(entry, {entry.key: entry})
     try:
         out = write_mod(repo, Path(dest or ".").expanduser(), mod_id, [entry], command="new",
                         mod_name=mod_name, author=author, mod_description=mod_description)
@@ -1400,13 +3373,28 @@ def create_content_mod(
         return int(result.returncode)
     if entry.ctype == STYLE_TYPE and entry.style is not None:
         style = entry.style
-        base_text = style.base if style.base is not None else "none"
         kinds_text = ", ".join(_style_kind_label(kind) for kind in style.kinds) if style.kinds else "all"
-        style_id_text = str(style.style_id) if style.style_id is not None else "auto"
-        print(
-            f"created {out} (style content mod; key={entry.key}, base={base_text}, "
-            f"kinds={kinds_text}, style id={style_id_text})"
-        )
+        if style.custom:
+            print(
+                f"created {out} (custom style content mod; key={entry.key}, controller={style.controller}, "
+                f"kinds={kinds_text}, style id={style.style_id}, art_slots={style.art_slots}, "
+                f"moves={len(style.moves)}, hunter arts={len(style.hunter_arts)})"
+            )
+        else:
+            base_text = style.base if style.base is not None else "none"
+            style_id_text = str(style.style_id) if style.style_id is not None else "auto"
+            print(
+                f"created {out} (style content mod; key={entry.key}, base={base_text}, "
+                f"kinds={kinds_text}, style id={style_id_text})"
+            )
+    elif entry.ctype in METADATA_TYPES:
+        if entry.mode == "native":
+            print(
+                f"created {out} ({entry.ctype} native-row content mod; key={entry.key}, "
+                f"native id={entry.native_id if entry.native_id is not None else 'n/a'})"
+            )
+        else:
+            print(f"created {out} ({entry.ctype} metadata-only content mod; key={entry.key})")
     else:
         print(f"created {out} ({entry.ctype} content mod; key={entry.key}, native id={entry.native_id})")
     return 0

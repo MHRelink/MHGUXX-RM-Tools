@@ -267,6 +267,61 @@ mhgu.finalize()
 - **批量 style（2026-12-30 起支持）**：`content batch` 现在接受 `type: "style"` 条目（可混合或纯 style），示例 `examples/workshop-kit-style.json`：`{"type":"style","id":"valor-ls",...}` → 键 `workshop-kit-style:style/valor-ls`；省略键的条目默认 `<mod>:style/<n>`（第 n 个 style 条目，1 起，示例第二个为 `workshop-kit-style:style/2`）；也可用 `content_key`/`key` 显式完整键。批量风格字段与 `content new --type style` 相同（`base` 默认 `guild`、`kinds` 默认 `gs`；显式 `null`/`""`/`[]` 省略）；数值 `id` 被拒绝（style 无原生整数 ID）；item/armor/weapon 字段不可混用。**静态 style 的限制不变**（单独声明不激活，需同模组非 native 武器绑定 `style = "<key>"`）。Workbench 的单条内容表单仍只覆盖 item/armor/weapon（style 用 JSON 批量或 CLI）。
 - 错误（均退出码 2，`rmtool: error: …`）：`--base foo` → `--base must be one of guild, striker, alchemy, aerial, adept, valor or an integer 0..5 …`；`--kinds nope` → `--kinds: unknown weapon kind alias 'nope' …`；`--style-id 5` → `--style-id out of range 10..65535: 5`；`--art-slots 4` → `--art-slots out of range 0..3: 4`；`--arts 70000` → `--arts out of range 0..65535: 70000`。
 
+**自定义原生风格 / `--type style --custom`**：带 `--custom` 时生成 `custom=true` 原生 `mhgu.style`（`mhgu.finalize()` 提交 `styles` 原生批次；`controller=registered` 时同时提交匹配的 `controllers` 行）。`--style-id`（10..65535，**显式必填**；`mhgu.lua` 不会为原生风格自动分配）、`--art-slots`（0..3，**必填**）、`--controller`（`stock|swap_x_a|registered`，**必填**）缺一即 exit 2；`--base` 与 `custom=true` 互斥。`--kinds` 必须恰好一个武器种类（`gs` 等或 7–11/13–21；kind 12 被拒绝）；`--arts` 在 custom 下是原版兼容狩技过滤表（1..190 去重），不是静态 style 的 0..65535。动作/狩技通过 `--moves-file`/`--hunter-arts-file`（JSON 数组，字段与 §5.3.8 `moves[]`/`hunter_arts[]` 相同）或批量 `moves`/`hunter_arts` 提供；`--motion-banks 'player\mot\extra'`、`--sync 1..3`（必须有 `moves`）。实测最小命令：
+
+```sh
+python3 -B -m rmtool content new demo-custom --type style --custom --name "Tutorial Custom" \
+  --controller stock --style-id 60001 --art-slots 0 --kinds gs \
+  --dest .work/tutorial/rmtool-out --relink "$RELINK"
+```
+
+```text
+created .work/tutorial/rmtool-out/demo-custom (custom style content mod; key=demo-custom:style, controller=stock, kinds=7 (gs), style id=60001, art_slots=0, moves=0, hunter arts=0)
+```
+
+生成片段：
+
+```lua
+mhgu.style("demo-custom:style", {
+    name = "Tutorial Custom",
+    custom = true,
+    controller = "stock",
+    style_id = 60001,
+    kinds = { 7 },
+    art_slots = 0,
+})
+```
+
+- 校验规则按 `mhgu.lua` `validate_style`/`native_batch` 与 GU 后端 `Binding::valid`/`custom::validate`/sweep/projectile 校验器镜像实现：`moves`（≤256）的 `id/motion/button/replace/start/end/blend/rate/stamina/steer/upright/art_cancel/hits/branches/next/air`、命中窗口/排序/不重叠、`sweep`/`projectile` 的 `hts` 路径与坐标/半径/关节/rails/spine/near、`branch` 窗口与同键重叠、`next` 链终止与可达性（不允许不可达招式）、`hunter_arts`（≤64；id 191–65535；1–63 字节名；`cost`；可选 `sp`；独占非空中入口且需 `art_slots>=1`）、`motion_banks`（≤8、去重、必须被 bank 8+i 使用）、`sync`（1–3 且需 `moves`）。完整字段与范围见 [AUTHORING 自定义原生风格](AUTHORING.md#自定义原生风格customtrue--custom-native-styles)。
+- **重要边界**：`custom=true` 不生成 `gauge`/`commands`/Lua 回调（仍手写）；`name`/`description` 的 locale 表只用于 Lua 侧解析，原生 `styles` 行与 `content_meta` 保存 `mhgu.lua` `text()` 解析后的单一字符串（默认 `zh`，回退 `zh,en,ja,zhT,ko`）；`moves`/`motion_banks`/`sweep`/`projectile` 的 LMT/HTS/HDP 资源由作者自备（缺资源时游戏回退/拒绝该招）；`custom` 风格 ID 与 `custom_arts` 会写入存档扩展档，先备份存档。真实 `rmod_check` 0/0 + 真实 `mhgu.lua` mock host 验证原生批次 JSON（`tests/test_content_custom.py`）；**真实游戏内逐屏/逐招未验收**。
+- 错误示例：`--custom` 缺 `--style-id` → `--style-id is required for custom=true style (10..65535) …`；缺 `--art-slots`/`--controller` 同理；`--base guild --custom` → `custom=true style cannot use --base …`；`--kinds gs,ls --custom` → `custom=true style requires exactly one hunter kind …`；`--controller registered` 缺 `--controller-input` → `--controller-input is required when --controller registered …`；`--arts 191 --custom` → 提示 custom 的 `arts` 只接受 1..190；`moves` 错误如重复按钮/不可达招式/命中窗口越界/超范围等均 exit 2，且不写出目标目录。
+
+**任务 / 地图 / 怪物 / 配方（元数据或原生行）**：`content new --type quest|map|monster|recipe` 与 `content batch` 的对应 `type` 默认生成**仅元数据**声明（`mhgu.quest/map/monster/recipe` 元数据；`content_id` 0x100–0xffff 可显式，省略自动 0x7000–0xffff；`--meta KEY=VALUE` 传 `category`/`slot`/`size`/`kind`/`base_id`/`rarity`/`price`/`slots`/`level`/`defense`/`attack`/`duration`/`count`/`grade`/`rank`/`stack`；`recipe` 元数据必填 `kind=shop|forge|upgrade|derive`，可选 `target`/`item`/`price`/`materials`）。**元数据不会注册可玩内容**：没有原生行就没有任务、地图、怪物或交易行为；仅 `content_meta` 可读。`name` 可省略（`content_meta.name` 回落为内容键）；locale 表同样只保留解析后的单字符串。
+
+```sh
+# 仅元数据（不注册原生行）
+python3 -B -m rmtool content new demo-quest --type quest --name "Ridge Trial" \
+  --content-id 0x7001 --meta category=hub --meta slot=main --meta rank=3 \
+  --dest .work/tutorial/rmtool-out --relink "$RELINK"
+# 原生 map / 原生 quest（--native）
+python3 -B -m rmtool content new demo-map --type map --native --id 71 --areas 2 --name "Ridge" \
+  --content-id 0x7002 --dest .work/tutorial/rmtool-out --relink "$RELINK"
+python3 -B -m rmtool content new demo-nquest --type quest --native --name "Ridge hunt" \
+  --quest-id 11000021 --category hub --star 3 --group 0,0,0 \
+  --required-species 0x0b39 --required-map 71 --unlock always \
+  --dest .work/tutorial/rmtool-out --relink "$RELINK"
+```
+
+```text
+created .work/tutorial/rmtool-out/demo-quest (quest metadata-only content mod; key=demo-quest:quest)
+created .work/tutorial/rmtool-out/demo-map (map native-row content mod; key=demo-map:map, native id=71)
+created .work/tutorial/rmtool-out/demo-nquest (quest native-row content mod; key=demo-nquest:quest, native id=11000021)
+```
+
+原生 `map` 字段：`--id` 28–99、`--areas` 1–13、可选 `--map-names`（9 个语言的 JSON 数组，全部非空；Lua 表无法表达 JSON `null`，省略即全部用 `name`）；`name` 必填。原生 `quest` 字段：`--quest-id` ≥10000000、`--category`、`--star`（按类别：village 1–10、hub 1–7 或 11–14、arena 0、training 1–3、special_permit 1–18）、`--group` 三个 0–255 字节、`--unlock always|locked|mirror:ID`、`--required-species` 单个 0–65535 或逗号列表（去重、非零）、`--required-map` 28–99、`--player-start-area` 0–12、`--prowler`。`intro`/`icons` 未生成，需手写 `mhgu.quest`。**原生 `monster` 行不支持**（`--native`/`native` 明确报错：需要物种资源/模板/动作图与资源文件，无法在无头环境验证；仅生成元数据）；**原生 `recipe` 行只在 `content batch` 中支持**：`native: {"kind":"forge","target":"<同批武器键>","materials":[{"item":"<同批 item 键或 1–65534 数字>","qty":1..255}]}`；`shop` 无 `materials`；`upgrade` 需 `level`（1..目标等级数-1）；`derive` 需 `level`（1..目标等级数）与 `to`（同批另一原生武器键）；`content new --type recipe --native` 会提示改用 batch。批量原生配方需要同批 `weapon`（构建器的 weapon 行就是 `native=true`）与可选 `item`；示例见 `tests/test_content_metadata.py` 的 `_recipe_kit_entries()`。同模板的 `shop`/`forge`/同等级 `upgrade` 重复、目标缺失或类型不符会在生成前报错。
+
+**未支持的构建器（手写）**：`amulet`（原生 `amulets` 是 `tiers`+`skill_pools`+`slot_pools` 单对象，需先确定 bundle 形态；可手写 `mhgu.native_rows({amulets={...}})`，参考 `tests/forge_rows.lua`）、RM 效果/特性预设 `effect_presets`/`trait_presets`（只保存模板引用，仍需模板提供者；`rmtool preset` 是代码片段库，不是 RM 内容预设）、独立 `controller`（后端拒绝未绑定控制器；只随 `custom=true` + `registered` 生成）、原生怪物、`gauge`/`commands`/Lua 回调。详见 [AUTHORING](AUTHORING.md#任务--地图--怪物--配方元数据与原生行--quests-maps-monsters-recipes) 与[证据](evidence/2026-12-30-content-builders.md)。
+
 ### 2.3 生成了什么 / Generated layout
 
 ```sh
@@ -1181,7 +1236,7 @@ validation: FAILED (2 error(s))
 
 **本次验证确认的限制 / Limits confirmed in this validation**
 
-- **内容构建器范围**：`content batch` 支持 `item`/`armor`/`weapon`（严格原生上限）与 `style` 条目（可混合或纯 style；显式 `content_key`/`key`/slug `id` 或默认 `<mod>:style/<n>`；`base`/`kinds`/`art_slots`/`arts`/`style_id`；静态元数据）；`content new` 支持 `item`/`armor`/`weapon`（较宽 `mhgu` 元数据范围）与静态 `style`（`--type style`：`--base`/`--kinds`/`--art-slots`/`--arts`/`--style-id`，无原生 ID，`--id` 被忽略）。style 只生成静态 `mhgu.style` 元数据，不含 `custom=true` 原生风格行、动作/控制器/gauge/回调，且单独声明不激活——需同模组手写非 native 武器绑定 `style = "<key>"`。复杂内容（custom 风格、控制器、任务、地图、怪物、护石、预设等）仍需手写内容或后续构建器；Workbench 单条内容表单目前未暴露 style（JSON 批量已支持）。`--type style` 与批量 style 是并行改动接入的（已实测，见第 2 步与 evidence）；最终参数以 `rmtool content new --help` / `content batch --help` 为准。
+- **内容构建器范围（2026-12-30 content-builders 批次更新）**：`content batch`/`content new` 支持 `item`/`armor`/`weapon`（沿用原范围与限制）、静态 `style`（`--type style`；`base`/`kinds`/`art_slots`/`arts`/`style_id`；单独声明不激活，需同模组非 native 武器绑定）、**`custom=true` 原生风格**（`--type style --custom`/批量 `"custom": true`；显式 `style_id`、`art_slots`、`controller`/`controller_input`、恰好一个 kind、`arts` 1–190 过滤表、`moves`/`hunter_arts`/`motion_banks`/`sync`；生成 `styles`/`controllers` 原生批次；不含 `gauge`/`commands`/Lua 回调），以及 `quest`/`map`/`monster`/`recipe`（默认**仅元数据**；`map`/`quest` 支持 `--native`/`native:{...}` 原生行；`recipe` 原生行仅批量且需同批原生武器；`monster` 原生行不支持）。`amulet`、RM 原生 `effect_presets`/`trait_presets` 预设（与 `rmtool preset` 代码片段库无关）、独立 `controller`、原生怪物仍手写。Workbench 单条内容表单目前仍只覆盖 item/armor/weapon（新类型用 JSON 批量或 CLI；旧版 README/ROADMAP 尚未同步）。`custom=true` 与 `quest`/`map`/`monster`/`recipe` 的**真实游戏内**逐屏/逐招/任务加载/地图加载/怪物与预设行为未验收；无头验证仅覆盖 `rmod_check` 0/0、真实 `mhgu.lua` mock host `finalize()` 与原生批次 JSON、`content_meta`/claim（见 `docs/evidence/2026-12-30-content-builders.md`）。最终参数以 `rmtool content new --help` / `content batch --help` 为准。
 - **`rmod_check` 是静态检查**：不执行模组、不验证原生注册上限（武器 `kire_level <= 12`、`kire_type < 164` 无精确斩味表时、`rarity` 1..11、防具 `defense <= 255`、`kire_type` 对应斩味表等）、不验证真实 ID 冲突与游戏内行为。批量模式提前拦截原生上限；`content new` 不拦截；最终以游戏内为准。
 - **audit 风险**：构建器生成的内容模组因捆绑上游 `lib/` 命中而报 `risk: high`；`lua-f1` 模板报 `risk: medium`。release 的 medium/high 只警告不阻断；请人工复核 `hits`（`file:line`）并做游戏内冒烟。
 - **本地化**：`locale report` 比 `rmod_check` 覆盖更广（空值、重复键、多余键、未知语言、缺失语言文件）；`rmod_check` 对无 section 的 `locales/*.ini` 的空值/重复键实测不报错（重复 `name`/`label.greet` 仍 0/0），只对 F1 引用键缺失等给 warning。`explain --check` 的 `locale` 主题只映射后者。
