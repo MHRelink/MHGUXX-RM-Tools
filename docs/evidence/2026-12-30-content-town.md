@@ -292,3 +292,9 @@ English suggestion:
 
 - 新增 [`docs/evidence/2026-12-30-content-town.md`](2026-12-30-content-town.md)（支持矩阵、字段/校验来源、真实 `rmod_check`/Lua 输出、静态输出对比、限制、建议文字）。
 - 前序证据 [`docs/evidence/2026-12-30-content-amulet-presets.md`](2026-12-30-content-amulet-presets.md)、[`docs/evidence/2026-12-30-content-item-weapon-bindings.md`](2026-12-30-content-item-weapon-bindings.md) 中“town 不支持/未实现”的状态由本轮更新；其余 `custom=true`、原生 quest/map/recipe、amulet/预设/绑定、monster/controller 结论仍有效。
+
+## 合并后 Windows CI 修复与跨平台 CI（提交 `42c05c5`，临时镜像 `MEKCCK/rm-tools-ci`，已删）
+
+- 合并后首次 CI（`f2088f9`）Windows 3 个 Python job 失败：`check_town_assets` 缺失资源错误把 `Path` 直接格式化为 Windows 反斜杠（`kit\port\npc.arc`），测试/文档期望 POSIX 路径。修复：缺失列表改为 `path.relative_to(base).as_posix()`（错误消息跨平台稳定；Linux/macOS 行为不变）。
+- 修复后 CI（`42c05c5`）：`RM tools tests` run **`52788054489`** **6/6 success**（ubuntu/windows × Python 3.10/3.12/3.13；**727 tests**）；`RM Workbench build` run **`52788054620`** **ubuntu+windows success**。
+- 本地：`python3 -m unittest tests.test_content_town` 24 OK（默认，4 skipped）；全量 727 tests OK（默认 46 skipped）；真实 `MHGUXX_RELINK` 下 727 OK（0 skipped）；`--self-test` 含 `archive=ok`、`find=ok` 等全部通过；`git diff --check` 干净；临时仓库已删。

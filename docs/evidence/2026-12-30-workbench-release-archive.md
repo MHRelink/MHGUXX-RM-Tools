@@ -230,3 +230,8 @@ MHGUXX_RELINK="$RELINK" TMPDIR=$PWD/.work/tmp python3 -B -m unittest discover -s
 - `README.md`：Workbench 发布功能行（`打包发布归档`/`校验发布归档`/bundle）、`--find` 附近新增 `--verify-archive`/`--release-archive-demo`/`--archive-name` 与自检 token、新增“Workbench 发布归档/校验（2026-12-30 第十四批）”条目（功能/自检/验证/限制/证据）。
 - `docs/ROADMAP.md`：发布/审核流水线中 Workbench 发布页更新（含归档/校验）；第十二批限制“Workbench 发布页未接 `--archive`”更新；新增第十四批条目；仍待做补充进度条/取消/超大归档与 `--with-index`/签名归档 UI。
 - `docs/TUTORIAL.md`：5.2 表“第 6 步 发布/索引/安装”更新；只读/写入边界与启动参数更新；English 摘要；6.3.1 末尾新增“Workbench 发布页对应 UI”块（`--archive`/`--verify-archive` 映射、无签名 UI、只读校验边界、同步/大归档/状态清理）。
+
+## 合并后跨平台 CI（提交 `42c05c5`，临时镜像 `MEKCCK/rm-tools-ci`，已删）
+
+- 合并 `feat/workbench-archive` + `feat/content-town` 后：`RM tools tests` run **`52788054489`** **6/6 success**（ubuntu/windows × Python 3.10/3.12/3.13；**727 tests**）；`RM Workbench build` run **`52788054620`** **ubuntu-latest + windows-latest 均 success**（含发布页归档/校验 UI、`archive=ok`）。
+- 本地合并后重建 `.work/build-final`（Release + 系统 SDL3）并复核：`--self-test --ports` → `... find=ok archive=ok`；`--self-test-authoring` `mods=20 ready=19 ... problems=1`（上游 `examples/town` 既有，rc0）；`--self-test-locale/install` 通过；全量 `python3 -m unittest discover -s tests` → **727 tests OK（46 skipped）**；设 `MHGUXX_RELINK` → **727 OK（0 skipped）**；未在真实 Windows/macOS 桌面点击验证（仅 CI 构建/自检 + Linux 离屏）；临时仓库已删。
