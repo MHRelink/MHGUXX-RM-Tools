@@ -275,3 +275,13 @@ MHGUXX_RELINK="$RELINK" TMPDIR=$PWD/.work/tmp python3 -B -m unittest discover -s
 - 全量 Python（未改 Python/测试）：默认 **743 tests OK（46 skipped）**；`MHGUXX_RELINK` 下 **743 OK（0 skipped）**（Relink `59585756`+，22 顶层/23 递归示例）；文档/示例相对链接 0 断链；`git diff --check` 干净。
 - 合并冲突：仅 `workbench/README.md`（第十六批截图/说明 vs 上游 PR #83/#84 的 `--self-test-authoring mods=23` 行），保留两侧并更正为实测 `mods=23 ready=21 ... problems=2`。
 - **Actions（公开仓库）**：见下方最新记录（`92c2632` 合并后运行）。
+
+## 跨平台 CI 与 Windows 路径修复（`a9e94c5`，公开仓库 Actions）
+
+- 合并后首次 CI（`c1bf988`）：Linux tests/Workbench 通过；**Windows Workbench** 在 `archive_sign` 之后的 `release_complete` 自检失败 `default keygen dir from workspace mismatch`。原因：自检纯断言用 POSIX 字符串比较 `fs::path` 结果（Windows 原生反斜杠；`/keys/x` 无盘符时非绝对路径）。
+- 修复迭代（均仅改 `workbench/src/main.cpp` 自检断言/期望串，不改功能）：
+  1. `963aa62`：纯断言改用 `generic_u8string()` + 平台绝对路径；
+  2. `75b11ba`：`fresh` keygen 路径、`resolve_abs_path_field`/`derived_index_verify_sig`、keygen/command 期望改用 `format_command_line`；`--force` 负向断言简化；
+  3. `a9e94c5`：命令回显中的**选中模组路径**（`state.mods[selected]` 是完整路径）在 Windows 含反斜杠会被 `quote_port_arg` 单引号包裹，期望串改为 `format_command_line({mod})`（pack-only 与签名归档两处）；并加失败时打印 expected/actual 的诊断（仅失败时 stderr）。
+- 最终 CI（`a9e94c5`）：`RM tools tests` run **`52831991615`** **6/6 success**（ubuntu/windows × Python 3.10/3.12/3.13；743 tests）；`RM Workbench build` run **`52831991652`** **ubuntu-latest + windows-latest 均 success**（含 `release_pack=ok index_verify=ok` 真实 keygen/签名/校验流程）。
+- 说明：Windows 上 `quote_port_arg` 对含 `\` 的参数加单引号；`--self-test` 纯断言比较路径需用 generic/native 一致形式；真实功能（归档/只打包/密钥/index-verify）在 Linux 离屏与 Windows CI 自检均通过；仍未真实 Windows/macOS 桌面点击新按钮/对话框。

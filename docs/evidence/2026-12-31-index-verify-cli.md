@@ -54,3 +54,8 @@ rc=0
 - README 命令/测试/文件树、ROADMAP（M4/仍待做）、TUTORIAL（6.3.1/6.4）、CHANGELOG 已加 `index-verify`；本证据入库。
 - 限制：只验证索引签名与结构，不验证归档/内容（见 warning）；需要 `cryptography`（无则 exit 2）；不解析/不校验 index 条目字段的完整性（交给 `install`/`index`/上游）；不检查证书链/密钥信任（信任来自你 pin 的 `--pub`）；不自动读取 `--sig-out` 之外的命名约定（默认 `INDEX.sig`）；不写任何文件（无 `--force`/输出选项）。
 - 后续：Workbench 发布校验面板可接入 `index-verify` 做独立签名验证（当前 `--verify-archive` 对归档/索引签名仍只做格式检查）；`--siblings`/只打包不归档、keygen UI/`Use Pack key` 仍为 Workbench 侧剩余项。
+
+## Workbench 集成与最终验证（2026-12-31）
+
+- Workbench 发布页新增独立 `校验索引签名` 面板（`1084e43` → merge `92c2632`；见 `docs/evidence/2026-12-31-workbench-release-complete.md`）：`index-verify` 集成在 `--self-test` 末尾追加 `index_verify=ok`；真实流程覆盖 OK/篡改（rc1）/缺签名/invalid index/缺 `--pub`（rc2）/只读不写/清状态保留选项。CLI 契约未变（743 tests：727 + `test_index_verify` 16）。
+- 最终 CI：`RM tools tests` `52831991615` **6/6 success**；`RM Workbench build` `52831991652` **ubuntu+windows success**（`a9e94c5`）。
