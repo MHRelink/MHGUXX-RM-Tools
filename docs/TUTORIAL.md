@@ -958,7 +958,20 @@ verify-archive: OK
 - **限制**：`--verify-archive` 不验证 Ed25519 签名（只检查格式并警告）；`SHA256SUMS` 是完整性清单而非发布者身份证明——能整体重写 ZIP 与 `SHA256SUMS` 的攻击者仍可通过。需要身份保证时仍用 pin 的公钥执行 `pack verify <rmod> --ed25519-pub` / `install ... --index-sig ... --pub`。归档不改变 `.rmod`/索引签名格式，也不替代 mock/真实游戏内冒烟。
 - **Workbench 发布页对应 UI（2026-12-30 第十四批，见 [`evidence/2026-12-30-workbench-release-archive.md`](evidence/2026-12-30-workbench-release-archive.md)）**：`--archive`/`--archive-name` 由发布页工具栏 `打包发布归档（--archive）` 复选框 + 勾选后第二行 `归档名（--archive-name）` 暴露；`--out`（留空 = CLI 默认 `dist`，相对 Workbench 工作目录）与 `--force`（覆盖已有产物）也在该行；主按钮在未勾选时为只读 `Run release review`（`--report-only`，进入页面/切换模组的自动检查始终只读），勾选后为 `Run release archive`（显式点击才写文件）。`--verify-archive FILE` 由下方可折叠 `校验发布归档` 面板暴露（路径输入/`…` 文件选择/`校验归档`；运行 `release --verify-archive FILE --json`，不传 MOD_DIR；无需 Relink 或选中模组，不写文件；OK/失败卡片显示 bundle/`mod`/`.rmod`/索引与 errors/warnings）。`--archive` 与 `--report-only` 不可组合（UI 不会同时传；CLI 仍会以退出码 2 拒绝，自检用真实 CLI 验证两种致命组合均不写文件）。**边界**：工作台不暴露 `--key`/`--pub`/`--with-index`/`--siblings`（签名发布/索引写入仍用 CLI 或下方 Index/Install 区块；密钥/签名 UI 未改）；`--verify-archive` 只读校验不认证签名；归档/校验同步执行，无进度条/取消，大归档未做性能测试；改 `--archive-name` 不清理旧名 ZIP；工作区重扫/切换模组/保存会清除归档与校验结果（可编辑选项保留）。
 
-独立验证签名（可选；不需要 `rmtool`）：
+**独立校验索引签名（只读，无需 Relink/模组）**：
+
+```sh
+python3 -B -m rmtool index-verify .work/tutorial/dist/index.json --pub .work/tutorial/keys/ed25519.pub
+# index-verify: …/dist/index.json
+#   sha256: … (N bytes, 1 mod(s))
+#   signature: …/dist/index.json.sig (ed25519)
+#   public key: …/keys/ed25519.pub
+# index-verify: OK (ed25519 signature verified over the exact index bytes)
+```
+
+- `--sig FILE` 可指定非默认签名文件（默认 `<INDEX>.sig`）；`--json` 输出 `ok/index/signature/errors/warnings` 等。exit 0 有效 / 1 校验失败（缺签名、格式/公钥/不匹配、索引结构非法）/ 2 致命（缺 INDEX/`--pub`/`cryptography`）。它**只**校验索引签名与结构，不验证归档签名/SHA-256/内容（归档用 `pack verify`/`index --pub`/`install`）；`release --verify-archive` 对归档/索引签名仍只做格式检查。
+
+独立验证归档签名（可选；不需要 `rmtool`）：
 
 ```sh
 python3 -B -m rmtool pack verify .work/tutorial/dist/workshop-kit-localized-1.0.0.rmod \

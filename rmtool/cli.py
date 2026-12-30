@@ -336,6 +336,10 @@ def cmd_install(args: argparse.Namespace) -> int:
     return distribution_mod.run_install(args, _relink)
 
 
+def cmd_index_verify(args: argparse.Namespace) -> int:
+    return distribution_mod.run_index_verify(args)
+
+
 # --------------------------------------------------------------------------- author CI workflow (M4)
 
 
@@ -1471,6 +1475,28 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true", help="verify the archive and report the planned target; write nothing")
     p.add_argument("--json", action="store_true", help="machine-readable report")
     p.set_defaults(func=cmd_install)
+
+    p = sub.add_parser(
+        "index-verify",
+        help="M4: verify a detached Ed25519 signature over an index.json (read-only; no Relink checkout needed)",
+        description=(
+            "Verify the detached Ed25519 signature (ed25519:<base64>, default INDEX.sig = index.json.sig) "
+            "over the exact INDEX bytes with --pub PUBLIC.pem, and check the index structure (format 1, "
+            "mods list). Read-only: writes nothing, needs no Relink checkout and does not verify archive "
+            "signatures, SHA-256 entries or mod contents. Exit 0 valid, 1 verification failure (missing/"
+            "malformed signature, bad public key, mismatch, invalid index), 2 fatal (missing INDEX, "
+            "missing --pub, missing cryptography, usage errors)."
+        ),
+    )
+    p.add_argument("index", metavar="INDEX", help="index.json file produced by rmtool index / release --with-index")
+    p.add_argument(
+        "--sig",
+        metavar="FILE",
+        help="detached Ed25519 index signature file (default: <INDEX>.sig, e.g. index.json.sig)",
+    )
+    p.add_argument("--pub", metavar="PUBLIC.pem", help="Ed25519 public key PEM used to verify the index signature (required)")
+    p.add_argument("--json", action="store_true", help="machine-readable report")
+    p.set_defaults(func=cmd_index_verify)
 
     ci_p = sub.add_parser(
         "ci",

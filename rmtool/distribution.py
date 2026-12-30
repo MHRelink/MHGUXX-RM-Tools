@@ -1477,3 +1477,148 @@ def run_install(args: Any, relink_resolver: Callable[[Any], RelinkRepo]) -> int:
     if detail:
         message += f": {detail}"
     return _emit_install_fatal(state, message, as_json)
+
+
+# --------------------------------------------------------------------------- index-verify (read-only)
+
+
+class _IndexVerifyState:
+    """Mutable report state for ``rmtool index-verify``."""
+
+    def __init__(self) -> None:
+        self.index: dict[str, Any] | None = None
+        self.signature: dict[str, Any] | None = None
+        self.public_key: str | None = None
+        self.errors: list[str] = []
+        self.warnings: list[str] = []
+        self.ok = False
+
+    def payload(self) -> dict[str, Any]:
+        return {
+            "tool": TOOL_VERSION,
+            "command": "index-verify",
+            "tool_version": __version__,
+            "ok": self.ok,
+            "mode": "index-verify",
+            "index": self.index,
+            "signature": self.signature,
+            "public_key": self.public_key,
+            "errors": self.errors,
+            "warnings": self.warnings,
+        }
+
+
+def _format_index_verify_text(payload: dict[str, Any]) -> str:
+    """Human summary for ``rmtool index-verify``."""
+    lines: list[str] = []
+    index = payload.get("index") if isinstance(payload.get("index"), dict) else {}
+    signature = payload.get("signature") if isinstance(payload.get("signature"), dict) else {}
+    lines.append(f"index-verify: {index.get('path') or '?'}")
+    if index.get("sha256"):
+        lines.append(f"  sha256: {index.get('sha256')} ({index.get('size')} bytes, {index.get('count')} mod(s))")
+    lines.append(
+        f"  signature: {signature.get('path') or '?'} ({signature.get('algorithm') or INDEX_SIGNATURE_ALG})"
+    )
+    lines.append(f"  public key: {payload.get('public_key') or '?'}")
+    for message in payload.get("warnings", []):
+        if not lines or lines[-1] != "warnings:":
+            lines.append("warnings:")
+        lines.append(f"  - {message}")
+    if payload.get("errors"):
+        lines.append("errors:")
+        for message in payload["errors"]:
+            lines.append(f"  - {message}")
+    if payload.get("ok"):
+        lines.append("index-verify: OK (ed25519 signature verified over the exact index bytes)")
+    else:
+        lines.append(f"index-verify: FAILED ({len(payload.get('errors', []))} error(s))")
+    return "\n".join(lines)
+
+
+def _emit_index_verify(state: _IndexVerifyState, as_json: bool) -> int:
+    payload = state.payload()
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(_format_index_verify_text(payload))
+    return 0 if payload["ok"] else 1
+
+
+def run_index_verify(args: Any) -> int:
+    """Execute ``rmtool index-verify``; returns 0 valid, 1 verification failure, 2 fatal.
+
+    Read-only: verifies a detached Ed25519 signature (``ed25519:<base64>``) over
+    the exact ``index.json`` bytes with ``--pub`` and checks the index document's
+    basic structure.  Needs no Relink checkout, never writes files and never
+    authenticates archives or mod contents.
+    """
+    as_json = bool(getattr(args, "json", False))
+    state = _IndexVerifyState()
+    state.warnings.append(
+        "index-verify only checks the detached Ed25519 signature over the exact index bytes and "
+        "the index structure; it does not verify archive signatures, SHA-256 entries or mod contents"
+    )
+    try:
+        raw_index = getattr(args, "index", None)
+        index_text = "" if raw_index is None else str(raw_index).strip()
+        if not index_text:
+            raise FatalError("INDEX is required")
+        index_path = _resolve_path(index_text, "INDEX")
+        state.index = {"path": str(index_path), "sha256": None, "size": None, "count": 0}
+        if not os.path.lexists(index_path):
+            raise FatalError(f"index not found: {index_path}")
+        if not index_path.is_file():
+            raise FatalError(f"index is not a file: {index_path}")
+
+        raw_pub = getattr(args, "pub", None)
+        pub_text = "" if raw_pub is None else str(raw_pub).strip()
+        if not pub_text:
+            raise FatalError("--pub PUBLIC.pem is required to verify an index signature")
+        pub = _resolve_path(pub_text, "--pub")
+        state.public_key = str(pub)
+
+        raw_sig = getattr(args, "sig", None)
+        if raw_sig is None or not str(raw_sig).strip():
+            sig = default_index_sig_path(index_path)
+        else:
+            sig = _resolve_path(str(raw_sig), "--sig")
+        state.signature = {"path": str(sig), "algorithm": INDEX_SIGNATURE_ALG, "verified": False}
+
+        try:
+            index_bytes = index_path.read_bytes()
+        except OSError as exc:
+            raise FatalError(f"cannot read index {index_path}: {exc}") from exc
+        state.index["sha256"] = hashlib.sha256(index_bytes).hexdigest()
+        state.index["size"] = len(index_bytes)
+
+        mods, index_errors = parse_index_document(index_bytes)
+        state.index["count"] = len(mods)
+        if index_errors:
+            state.errors.append(f"invalid index {index_path}: {'; '.join(index_errors)}")
+            return _emit_index_verify(state, as_json)
+
+        try:
+            loaded = _load_ed25519()
+        except CryptoUnavailable as exc:
+            raise FatalError(str(exc)) from exc
+
+        try:
+            sig_bytes = sig.read_bytes()
+        except FileNotFoundError:
+            state.errors.append(f"index signature not found: {sig}")
+            return _emit_index_verify(state, as_json)
+        except OSError as exc:
+            state.errors.append(f"index signature: cannot read file {sig}: {exc}")
+            return _emit_index_verify(state, as_json)
+
+        try:
+            _verify_index_signature_loaded(index_bytes, sig_bytes, pub, loaded)
+        except SignatureError as exc:
+            state.errors.append(str(exc))
+            return _emit_index_verify(state, as_json)
+        state.signature["verified"] = True
+        state.ok = True
+        return _emit_index_verify(state, as_json)
+    except FatalError as exc:
+        _print_error(str(exc))
+        return 2
