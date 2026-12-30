@@ -18,6 +18,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
 #include <map>
 #include <sstream>
@@ -606,6 +607,39 @@ struct AppState {
     std::string builder_style_art_slots;
     std::string builder_style_arts;
     std::string builder_style_id;
+    // Extended single-entry builder fields (quest/map/monster/recipe/amulet/
+    // effect_preset/trait_preset/town).  Defaults mirror the CLI defaults or a
+    // valid safe entry; legacy item/armor/weapon/style fields above are kept
+    // untouched so their argv/behavior stays identical.
+    std::string builder_town_key = "my_town";
+    std::string builder_carrier = "1";
+    bool builder_npc = false;
+    std::string builder_assets_dir;
+    std::string builder_content_id;
+    bool builder_quest_native = true;
+    std::string builder_quest_id = "11000021";
+    std::string builder_category = "hub";
+    std::string builder_star = "3";
+    std::string builder_group = "0,0,0";
+    std::string builder_unlock = "always";
+    std::string builder_required_species;
+    std::string builder_required_map;
+    std::string builder_player_start_area;
+    bool builder_prowler = false;
+    bool builder_map_native = true;
+    std::string builder_map_id = "71";
+    std::string builder_areas = "2";
+    std::string builder_map_names;
+    std::string builder_base_id;
+    std::string builder_grade;
+    std::string builder_recipe_kind = "shop";
+    std::string builder_recipe_target;
+    std::string builder_recipe_item;
+    std::string builder_recipe_materials;
+    std::string builder_amulet_file;
+    std::string builder_template;
+    std::string builder_preset;
+    std::string builder_params;
     std::string builder_output;
     bool auto_refresh_log = true;
     double last_log_refresh = 0.0;
@@ -658,6 +692,8 @@ enum class DialogTarget {
     IndexVerifyIndex,
     IndexVerifySig,
     IndexVerifyPub,
+    BuilderAssetsDir,
+    BuilderAmuletFile,
 };
 SDL_Window* g_window = nullptr;
 
@@ -703,6 +739,8 @@ void apply_selection(AppState& state, DialogTarget target, const std::string& ch
     else if (target == DialogTarget::IndexVerifyIndex) state.release_index_verify_index = chosen;
     else if (target == DialogTarget::IndexVerifySig) state.release_index_verify_sig = chosen;
     else if (target == DialogTarget::IndexVerifyPub) state.release_index_verify_pub = chosen;
+    else if (target == DialogTarget::BuilderAssetsDir) state.builder_assets_dir = chosen;
+    else if (target == DialogTarget::BuilderAmuletFile) state.builder_amulet_file = chosen;
     state.status = "path selected";
 }
 
@@ -714,6 +752,7 @@ void pick_folder(AppState& state, DialogTarget target) {
     else if (target == DialogTarget::Ports) initial = state.bridge.ports;
     else if (target == DialogTarget::GameDir) initial = state.game_dir;
     else if (target == DialogTarget::BuilderDest) initial = state.builder_dest;
+    else if (target == DialogTarget::BuilderAssetsDir) initial = state.builder_assets_dir.empty() ? state.workspace : state.builder_assets_dir;
     else if (target == DialogTarget::CiRepo) initial = state.release_ci_repo;
     else if (target == DialogTarget::ReleaseSiblings) initial = state.release_siblings.empty() ? state.workspace : state.release_siblings;
     else if (target == DialogTarget::ReleaseKeygenDir) initial = state.release_archive_keygen_dir.empty() ? state.workspace : state.release_archive_keygen_dir;
@@ -4391,15 +4430,59 @@ bool parse_locale_list(const char* flag, const std::string& raw, std::vector<std
     return true;
 }
 
+// Content types accepted by the single-entry Builder, in the same order as
+// `rmtool content new --type` (`rmtool.content.BUILDER_TYPES`).  The first four
+// are the original item/armor/weapon/style entries; the remaining types are
+// the 2026-12-31 expansion (quest/map/monster/recipe/amulet/presets/town).
+const char* const kContentBuilderTypes[] = {
+    "item", "armor", "weapon", "style", "quest", "map", "monster", "recipe",
+    "amulet", "effect_preset", "trait_preset", "town",
+};
+constexpr int kContentBuilderTypeCount = 12;
+
+bool is_metadata_builder_type(const std::string& type) {
+    return type == "quest" || type == "map" || type == "monster" || type == "recipe";
+}
+
+bool is_preset_builder_type(const std::string& type) {
+    return type == "effect_preset" || type == "trait_preset";
+}
+
+bool is_content_builder_type(const std::string& type) {
+    for (int i = 0; i < kContentBuilderTypeCount; ++i) {
+        if (type == kContentBuilderTypes[i]) return true;
+    }
+    return false;
+}
+
+// Which shared form fields apply to a type.  The CLI rejects irrelevant flags
+// (e.g. town has no content key/description/locales; amulet/presets have no
+// name/description/locales; town has no native ID), so the UI hides/omits them.
+bool builder_type_has_name(const std::string& type) { return type != "amulet" && !is_preset_builder_type(type); }
+bool builder_type_has_description(const std::string& type) {
+    return type == "item" || type == "armor" || type == "weapon" || type == "style" || is_metadata_builder_type(type);
+}
+bool builder_type_has_content_key(const std::string& type) { return type != "town"; }
+bool builder_type_has_locales(const std::string& type) { return builder_type_has_description(type); }
+
 // Pure argv builder for `rmtool --relink R content new ...` (asserted by
-// --self-test).  Legacy item/armor/weapon invocations keep the original flag
-// order and defaults; new options are appended only when set:
+// --self-test).  Legacy item/armor/weapon/style invocations keep the original
+// flag order and defaults; new options are appended only when set:
 //  - weapon: --kire-level, --slots, --affinity (comma lists; --attack /
 //    --kire-type / --defense already accept comma lists and pass through)
 //  - style: --base / --kinds (always passed so an explicit empty value keeps
 //    the CLI's "omit base" / "all kinds" meaning), --art-slots, --arts,
 //    --style-id; --id is omitted (styles have no native integer ID)
 //  - localization: repeated --name-locale / --description-locale entries
+//  - town: --town-key/--carrier/--name required, optional --npc/--assets-dir;
+//    no --id/--content-key/--description/--*-locale (the CLI rejects them)
+//  - quest/map: --native row fields or metadata-only (--native omitted);
+//    --id is only valid for a native map row, never for quest/metadata
+//  - monster/recipe: metadata-only --content-id plus --meta KEY=VALUE items
+//    (--id is not a native target for these types; native monster/recipe rows
+//    need hand-written mhgu.native_rows / content batch)
+//  - amulet: --amulet-file FILE (+ optional --content-key local label)
+//  - effect_preset/trait_preset: --template XOR --preset, optional --params
 bool build_content_builder_args(const AppState& state, const std::vector<std::string>& name_locales,
                                 const std::vector<std::string>& description_locales, std::vector<std::string>& args,
                                 std::string& error) {
@@ -4410,109 +4493,310 @@ bool build_content_builder_args(const AppState& state, const std::vector<std::st
         error = "relink path not set";
         return false;
     }
-    if (type != "item" && type != "armor" && type != "weapon" && type != "style") {
-        error = "--type must be item, armor, weapon or style: '" + type + "'";
+    if (!is_content_builder_type(type)) {
+        error = "--type must be one of: item, armor, weapon, style, quest, map, monster, recipe, amulet, effect_preset, "
+                "trait_preset, town: '" +
+                type + "'";
         return false;
     }
-    const bool style = type == "style";
-    const bool weapon = type == "weapon";
     const std::string mod_id = trim_copy(state.builder_mod_id);
-    const std::string native_id = trim_copy(state.builder_native_id);
     if (mod_id.empty()) {
         error = "mod id is required";
         return false;
     }
-    if (!style && native_id.empty()) {
-        error = "native id is required for item/armor/weapon content";
-        return false;
-    }
-    if (trim_copy(state.builder_name).empty() && name_locales.empty()) {
-        error = "name (or at least one --name-locale entry) is required";
-        return false;
-    }
     args = {"--relink", state.bridge.relink, "content", "new", mod_id, "--type", type};
-    if (!style) {
-        args.push_back("--id");
-        args.push_back(native_id);
-    }
-    if (!state.builder_name.empty()) {
-        args.push_back("--name");
-        args.push_back(state.builder_name);
-    }
-    args.push_back("--dest");
-    args.push_back(abs_from_cwd(state.builder_dest).u8string());
-    args.push_back("--icon-type");
-    args.push_back(state.builder_icon_type);
-    args.push_back("--rarity");
-    args.push_back(state.builder_rarity);
-    args.push_back("--sell-price");
-    args.push_back(state.builder_sell_price);
-    args.push_back("--max-carry");
-    args.push_back(state.builder_max_carry);
-    args.push_back("--part");
-    args.push_back(state.builder_part);
-    args.push_back("--model-id");
-    args.push_back(state.builder_model_id);
-    args.push_back("--price");
-    args.push_back(state.builder_price);
-    args.push_back("--defense");
-    args.push_back(state.builder_defense);
-    args.push_back("--weapon-kind");
-    args.push_back(state.builder_weapon_kind);
-    args.push_back("--attack");
-    args.push_back(state.builder_attack);
-    args.push_back("--kire-type");
-    args.push_back(state.builder_kire_type);
-    if (!state.builder_description.empty()) {
-        args.push_back("--description");
-        args.push_back(state.builder_description);
-    }
-    if (!state.builder_content_key.empty()) {
-        args.push_back("--content-key");
-        args.push_back(state.builder_content_key);
-    }
-    if (weapon) {
-        const std::pair<const char*, const std::string*> optional[] = {
-            {"--kire-level", &state.builder_kire_level},
-            {"--slots", &state.builder_slots},
-            {"--affinity", &state.builder_affinity},
-        };
-        for (const auto& [flag, value] : optional) {
-            const std::string trimmed = trim_copy(*value);
-            if (trimmed.empty()) continue;
-            args.push_back(flag);
-            args.push_back(trimmed);
+    const std::string dest = abs_from_cwd(state.builder_dest).u8string();
+    auto push = [&](const char* flag, const std::string& value) {
+        args.push_back(flag);
+        args.push_back(value);
+    };
+    auto push_if = [&](const char* flag, const std::string& value) -> bool {
+        const std::string trimmed = trim_copy(value);
+        if (trimmed.empty()) return false;
+        args.push_back(flag);
+        args.push_back(trimmed);
+        return true;
+    };
+    auto append_common_tail = [&]() {
+        if (!builder_type_has_description(type)) return;
+        if (!state.builder_description.empty()) {
+            args.push_back("--description");
+            args.push_back(state.builder_description);
         }
-    }
-    if (style) {
-        // Always pass base/kinds: an empty base means "omit base" and empty
-        // kinds means "all kinds" in the CLI; omitting them would silently
-        // fall back to the CLI defaults (guild / gs).
-        args.push_back("--base");
-        args.push_back(trim_copy(state.builder_style_base));
-        args.push_back("--kinds");
-        args.push_back(trim_copy(state.builder_style_kinds));
-        const std::pair<const char*, const std::string*> optional[] = {
-            {"--art-slots", &state.builder_style_art_slots},
-            {"--arts", &state.builder_style_arts},
-            {"--style-id", &state.builder_style_id},
-        };
-        for (const auto& [flag, value] : optional) {
-            const std::string trimmed = trim_copy(*value);
-            if (trimmed.empty()) continue;
-            args.push_back(flag);
-            args.push_back(trimmed);
+        if (builder_type_has_content_key(type)) push_if("--content-key", state.builder_content_key);
+        if (!builder_type_has_locales(type)) return;
+        for (const std::string& entry : name_locales) {
+            args.push_back("--name-locale");
+            args.push_back(entry);
         }
+        for (const std::string& entry : description_locales) {
+            args.push_back("--description-locale");
+            args.push_back(entry);
+        }
+    };
+
+    if (type == "item" || type == "armor" || type == "weapon" || type == "style") {
+        // Legacy item/armor/weapon/style: identical flag order/defaults as before.
+        const bool style = type == "style";
+        const bool weapon = type == "weapon";
+        const std::string native_id = trim_copy(state.builder_native_id);
+        if (!style && native_id.empty()) {
+            error = "native id is required for item/armor/weapon content";
+            return false;
+        }
+        if (trim_copy(state.builder_name).empty() && name_locales.empty()) {
+            error = "name (or at least one --name-locale entry) is required";
+            return false;
+        }
+        if (!style) {
+            args.push_back("--id");
+            args.push_back(native_id);
+        }
+        if (!state.builder_name.empty()) {
+            args.push_back("--name");
+            args.push_back(state.builder_name);
+        }
+        args.push_back("--dest");
+        args.push_back(dest);
+        args.push_back("--icon-type");
+        args.push_back(state.builder_icon_type);
+        args.push_back("--rarity");
+        args.push_back(state.builder_rarity);
+        args.push_back("--sell-price");
+        args.push_back(state.builder_sell_price);
+        args.push_back("--max-carry");
+        args.push_back(state.builder_max_carry);
+        args.push_back("--part");
+        args.push_back(state.builder_part);
+        args.push_back("--model-id");
+        args.push_back(state.builder_model_id);
+        args.push_back("--price");
+        args.push_back(state.builder_price);
+        args.push_back("--defense");
+        args.push_back(state.builder_defense);
+        args.push_back("--weapon-kind");
+        args.push_back(state.builder_weapon_kind);
+        args.push_back("--attack");
+        args.push_back(state.builder_attack);
+        args.push_back("--kire-type");
+        args.push_back(state.builder_kire_type);
+        if (!state.builder_description.empty()) {
+            args.push_back("--description");
+            args.push_back(state.builder_description);
+        }
+        if (!state.builder_content_key.empty()) {
+            args.push_back("--content-key");
+            args.push_back(state.builder_content_key);
+        }
+        if (weapon) {
+            const std::pair<const char*, const std::string*> optional[] = {
+                {"--kire-level", &state.builder_kire_level},
+                {"--slots", &state.builder_slots},
+                {"--affinity", &state.builder_affinity},
+            };
+            for (const auto& [flag, value] : optional) {
+                const std::string trimmed = trim_copy(*value);
+                if (trimmed.empty()) continue;
+                args.push_back(flag);
+                args.push_back(trimmed);
+            }
+        }
+        if (style) {
+            // Always pass base/kinds: an empty base means "omit base" and empty
+            // kinds means "all kinds" in the CLI; omitting them would silently
+            // fall back to the CLI defaults (guild / gs).
+            args.push_back("--base");
+            args.push_back(trim_copy(state.builder_style_base));
+            args.push_back("--kinds");
+            args.push_back(trim_copy(state.builder_style_kinds));
+            const std::pair<const char*, const std::string*> optional[] = {
+                {"--art-slots", &state.builder_style_art_slots},
+                {"--arts", &state.builder_style_arts},
+                {"--style-id", &state.builder_style_id},
+            };
+            for (const auto& [flag, value] : optional) {
+                const std::string trimmed = trim_copy(*value);
+                if (trimmed.empty()) continue;
+                args.push_back(flag);
+                args.push_back(trimmed);
+            }
+        }
+        for (const std::string& entry : name_locales) {
+            args.push_back("--name-locale");
+            args.push_back(entry);
+        }
+        for (const std::string& entry : description_locales) {
+            args.push_back("--description-locale");
+            args.push_back(entry);
+        }
+        return true;
     }
-    for (const std::string& entry : name_locales) {
-        args.push_back("--name-locale");
-        args.push_back(entry);
+
+    const std::string name = trim_copy(state.builder_name);
+    if (type == "town") {
+        const std::string town_key = trim_copy(state.builder_town_key);
+        const std::string carrier = trim_copy(state.builder_carrier);
+        if (name.empty()) {
+            error = "town name is required";
+            return false;
+        }
+        if (town_key.empty()) {
+            error = "town key is required";
+            return false;
+        }
+        if (carrier.empty()) {
+            error = "town carrier is required";
+            return false;
+        }
+        push("--name", name);
+        push("--dest", dest);
+        push("--town-key", town_key);
+        push("--carrier", carrier);
+        if (state.builder_npc) args.push_back("--npc");
+        const std::string assets = trim_copy(state.builder_assets_dir);
+        if (!assets.empty()) push("--assets-dir", abs_from_cwd(assets).u8string());
+        return true;
     }
-    for (const std::string& entry : description_locales) {
-        args.push_back("--description-locale");
-        args.push_back(entry);
+
+    if (type == "quest") {
+        if (!name.empty()) push("--name", name);
+        push("--dest", dest);
+        push_if("--content-id", state.builder_content_id);
+        if (state.builder_quest_native) {
+            const std::string quest_id = trim_copy(state.builder_quest_id);
+            const std::string category = trim_copy(state.builder_category);
+            const std::string star = trim_copy(state.builder_star);
+            const std::string group = trim_copy(state.builder_group);
+            if (quest_id.empty()) {
+                error = "quest id is required for a native quest";
+                return false;
+            }
+            if (category.empty()) {
+                error = "category is required for a native quest";
+                return false;
+            }
+            if (star.empty()) {
+                error = "star is required for a native quest";
+                return false;
+            }
+            if (group.empty()) {
+                error = "group is required for a native quest";
+                return false;
+            }
+            args.push_back("--native");
+            push("--quest-id", quest_id);
+            push("--category", category);
+            push("--star", star);
+            push("--group", group);
+            push_if("--unlock", state.builder_unlock);
+            push_if("--required-species", state.builder_required_species);
+            push_if("--required-map", state.builder_required_map);
+            push_if("--player-start-area", state.builder_player_start_area);
+            if (state.builder_prowler) args.push_back("--prowler");
+        } else {
+            // Metadata-only quest: --category is the catalog category field and
+            // native-only flags (--star/--group/--quest-id/...) must be omitted.
+            push_if("--category", state.builder_category);
+        }
+        append_common_tail();
+        return true;
     }
-    return true;
+
+    if (type == "map") {
+        if (!name.empty()) push("--name", name);
+        push("--dest", dest);
+        push_if("--content-id", state.builder_content_id);
+        if (state.builder_map_native) {
+            const std::string map_id = trim_copy(state.builder_map_id);
+            const std::string areas = trim_copy(state.builder_areas);
+            if (name.empty() && name_locales.empty()) {
+                error = "map name (or at least one --name-locale entry) is required for a native map";
+                return false;
+            }
+            if (map_id.empty()) {
+                error = "map id is required for a native map";
+                return false;
+            }
+            if (areas.empty()) {
+                error = "areas is required for a native map";
+                return false;
+            }
+            args.push_back("--native");
+            push("--id", map_id);
+            push("--areas", areas);
+            push_if("--map-names", state.builder_map_names);
+        }
+        append_common_tail();
+        return true;
+    }
+
+    if (type == "monster") {
+        if (!name.empty()) push("--name", name);
+        push("--dest", dest);
+        push_if("--content-id", state.builder_content_id);
+        const std::string base_id = trim_copy(state.builder_base_id);
+        if (!base_id.empty()) push("--meta", "base_id=" + base_id);
+        const std::string grade = trim_copy(state.builder_grade);
+        if (!grade.empty()) push("--meta", "grade=" + grade);
+        append_common_tail();
+        return true;
+    }
+
+    if (type == "recipe") {
+        if (!name.empty()) push("--name", name);
+        push("--dest", dest);
+        push_if("--content-id", state.builder_content_id);
+        const std::string kind = trim_copy(state.builder_recipe_kind);
+        if (kind.empty()) {
+            error = "recipe kind is required (shop, forge, upgrade or derive)";
+            return false;
+        }
+        push("--meta", "kind=" + kind);
+        const std::string target = trim_copy(state.builder_recipe_target);
+        if (!target.empty()) push("--meta", "target=" + target);
+        const std::string item = trim_copy(state.builder_recipe_item);
+        if (!item.empty()) push("--meta", "item=" + item);
+        const std::string materials = trim_copy(state.builder_recipe_materials);
+        if (!materials.empty()) push("--meta", "materials=" + materials);
+        append_common_tail();
+        return true;
+    }
+
+    if (type == "amulet") {
+        const std::string amulet_file = trim_copy(state.builder_amulet_file);
+        if (amulet_file.empty()) {
+            error = "amulet file is required";
+            return false;
+        }
+        push("--dest", dest);
+        push("--amulet-file", abs_from_cwd(amulet_file).u8string());
+        push_if("--content-key", state.builder_content_key);
+        return true;
+    }
+
+    if (is_preset_builder_type(type)) {
+        const std::string template_name = trim_copy(state.builder_template);
+        const std::string preset_name = trim_copy(state.builder_preset);
+        if (!template_name.empty() && !preset_name.empty()) {
+            error = "set either template or preset, not both";
+            return false;
+        }
+        if (template_name.empty() && preset_name.empty()) {
+            error = "template or preset is required";
+            return false;
+        }
+        push("--dest", dest);
+        if (!template_name.empty()) push("--template", template_name);
+        else push("--preset", preset_name);
+        push_if("--params", state.builder_params);
+        push_if("--content-key", state.builder_content_key);
+        return true;
+    }
+
+    error = "--type must be one of: item, armor, weapon, style, quest, map, monster, recipe, amulet, effect_preset, "
+            "trait_preset, town: '" +
+            type + "'";
+    return false;
 }
 
 bool run_content_builder(AppState& state) {
@@ -4521,27 +4805,40 @@ bool run_content_builder(AppState& state) {
         append_log(state, "[builder] set the Relink path first");
         return false;
     }
+    const std::string type = trim_copy(state.builder_type);
     std::vector<std::string> name_locales;
     std::vector<std::string> description_locales;
     std::string error;
-    if (!parse_locale_list("name-locale", state.builder_name_locales, name_locales, error) ||
-        !parse_locale_list("description-locale", state.builder_description_locales, description_locales, error)) {
-        state.status = "builder fields invalid";
-        state.builder_output = "builder validation failed: " + error;
-        append_log(state, "[builder] " + error);
-        return false;
+    // Locales only exist for item/armor/weapon/style and metadata types; for
+    // town/amulet/presets the hidden locale strings are ignored (the CLI
+    // rejects those flags), so a stale value from another type cannot fail them.
+    if (builder_type_has_locales(type)) {
+        if (!parse_locale_list("name-locale", state.builder_name_locales, name_locales, error) ||
+            !parse_locale_list("description-locale", state.builder_description_locales, description_locales, error)) {
+            state.status = "builder fields invalid";
+            state.builder_output = "builder validation failed: " + error;
+            append_log(state, "[builder] " + error);
+            return false;
+        }
     }
-    const bool style = trim_copy(state.builder_type) == "style";
-    if (trim_copy(state.builder_mod_id).empty() || (!style && trim_copy(state.builder_native_id).empty()) ||
-        (trim_copy(state.builder_name).empty() && name_locales.empty())) {
-        state.status = "builder fields missing";
-        append_log(state, style ? "[builder] mod id and name (or --name-locale) are required"
-                                : "[builder] mod id, native id and name (or --name-locale) are required");
-        return false;
+    const bool legacy = type == "item" || type == "armor" || type == "weapon" || type == "style";
+    if (legacy) {
+        // Original item/armor/weapon/style validation and status/log wording.
+        const bool style = type == "style";
+        if (trim_copy(state.builder_mod_id).empty() || (!style && trim_copy(state.builder_native_id).empty()) ||
+            (trim_copy(state.builder_name).empty() && name_locales.empty())) {
+            state.status = "builder fields missing";
+            append_log(state, style ? "[builder] mod id and name (or --name-locale) are required"
+                                    : "[builder] mod id, native id and name (or --name-locale) are required");
+            return false;
+        }
     }
     std::vector<std::string> args;
     if (!build_content_builder_args(state, name_locales, description_locales, args, error)) {
-        state.status = "builder fields invalid";
+        // Missing required fields read as `builder fields missing`; malformed
+        // combinations (template+preset, unknown type, ...) as `invalid`.
+        const bool missing = error.find("is required") != std::string::npos;
+        state.status = missing ? "builder fields missing" : "builder fields invalid";
         state.builder_output = "builder validation failed: " + error;
         append_log(state, "[builder] " + error);
         return false;
@@ -4562,10 +4859,15 @@ bool run_content_builder(AppState& state) {
 }
 
 // Prefill the single-entry Builder with a demo entry for screenshots/demos
-// (`--builder-demo item|armor|weapon|style`).  Pure UI state only: nothing is
-// generated or written until the user clicks Generate content mod.
+// (`--builder-demo item|armor|weapon|style|quest|map|monster|recipe|amulet|
+// effect_preset|trait_preset|town`; hyphenated `effect-preset`/`trait-preset`
+// spellings are accepted too).  Pure UI state only: nothing is generated or
+// written until the user clicks Generate content mod (or passes
+// --builder-demo-run, which runs the prefill once on startup).
 bool apply_builder_demo(AppState& state, const std::string& kind) {
-    if (kind == "item") {
+    std::string k = kind;
+    std::replace(k.begin(), k.end(), '-', '_');
+    if (k == "item") {
         state.builder_type = "item";
         state.builder_mod_id = "demo-item";
         state.builder_native_id = "5301";
@@ -4577,7 +4879,7 @@ bool apply_builder_demo(AppState& state, const std::string& kind) {
         state.builder_rarity = "2";
         state.builder_sell_price = "3";
         state.builder_max_carry = "10";
-    } else if (kind == "armor") {
+    } else if (k == "armor") {
         state.builder_type = "armor";
         state.builder_mod_id = "demo-armor";
         state.builder_native_id = "1401";
@@ -4589,7 +4891,7 @@ bool apply_builder_demo(AppState& state, const std::string& kind) {
         state.builder_model_id = "1";
         state.builder_price = "180";
         state.builder_defense = "12,20,30";
-    } else if (kind == "weapon") {
+    } else if (k == "weapon") {
         state.builder_type = "weapon";
         state.builder_mod_id = "demo-weapon";
         state.builder_native_id = "31001";
@@ -4607,7 +4909,7 @@ bool apply_builder_demo(AppState& state, const std::string& kind) {
         state.builder_model_id = "1";
         state.builder_price = "180";
         state.builder_rarity = "2";
-    } else if (kind == "style") {
+    } else if (k == "style") {
         state.builder_type = "style";
         state.builder_mod_id = "demo-style";
         state.builder_native_id.clear();
@@ -4620,12 +4922,191 @@ bool apply_builder_demo(AppState& state, const std::string& kind) {
         state.builder_style_art_slots = "2";
         state.builder_style_arts = "1,2";
         state.builder_style_id = "123";
+    } else if (k == "town") {
+        state.builder_type = "town";
+        state.builder_mod_id = "demo-town";
+        state.builder_native_id.clear();
+        state.builder_name = "Demo Town";
+        state.builder_description.clear();
+        state.builder_name_locales.clear();
+        state.builder_description_locales.clear();
+        state.builder_content_key.clear();
+        state.builder_town_key = "demo_terrace";
+        state.builder_carrier = "1";
+        state.builder_npc = false;
+        state.builder_assets_dir.clear();
+    } else if (k == "quest") {
+        state.builder_type = "quest";
+        state.builder_mod_id = "demo-quest";
+        state.builder_native_id.clear();
+        state.builder_name = "Demo Quest";
+        state.builder_name_locales = "zh=演示任务";
+        state.builder_description = "Demo native quest generated from the Workbench builder";
+        state.builder_description_locales = "zh=由工作台构建器生成的演示任务";
+        state.builder_content_key.clear();
+        state.builder_content_id = "0x7004";
+        state.builder_quest_native = true;
+        state.builder_quest_id = "11000021";
+        state.builder_category = "village";
+        state.builder_star = "5";
+        state.builder_group = "0,0,0";
+        state.builder_unlock = "mirror:11000001";
+        state.builder_required_species = "0x0b39,0x0b3a";
+        state.builder_required_map = "71";
+        state.builder_player_start_area = "2";
+        state.builder_prowler = false;
+    } else if (k == "map") {
+        state.builder_type = "map";
+        state.builder_mod_id = "demo-map";
+        state.builder_native_id.clear();
+        state.builder_name = "Demo Map";
+        state.builder_name_locales = "zh=演示地图";
+        state.builder_description = "Demo native map row generated from the Workbench builder";
+        state.builder_description_locales = "zh=由工作台构建器生成的演示地图";
+        state.builder_content_key.clear();
+        state.builder_content_id = "0x7003";
+        state.builder_map_native = true;
+        state.builder_map_id = "71";
+        state.builder_areas = "2";
+        state.builder_map_names =
+            "[\"デモマップ\", \"Demo Map\", \"Carte démo\", \"Mapa demo\", \"Demo-Karte\", \"Mappa demo\", \"데모 맵\", "
+            "\"演示地圖\", \"演示地图\"]";
+    } else if (k == "monster") {
+        state.builder_type = "monster";
+        state.builder_mod_id = "demo-monster";
+        state.builder_native_id.clear();
+        state.builder_name = "Demo Monster";
+        state.builder_name_locales = "zh=演示怪物";
+        state.builder_description = "Demo metadata-only monster declaration";
+        state.builder_description_locales = "zh=仅元数据的演示怪物声明";
+        state.builder_content_key.clear();
+        state.builder_content_id = "0x7005";
+        state.builder_base_id = "2873";
+        state.builder_grade = "4";
+    } else if (k == "recipe") {
+        state.builder_type = "recipe";
+        state.builder_mod_id = "demo-recipe";
+        state.builder_native_id.clear();
+        state.builder_name = "Demo Recipe";
+        state.builder_name_locales = "zh=演示配方";
+        state.builder_description = "Demo metadata-only forge recipe";
+        state.builder_description_locales = "zh=仅元数据的演示锻造配方";
+        state.builder_content_key.clear();
+        state.builder_content_id = "0x7010";
+        state.builder_recipe_kind = "forge";
+        state.builder_recipe_target = "other:item/x";
+        state.builder_recipe_item = "5301";
+        state.builder_recipe_materials = "[{\"item\": 5301, \"qty\": 2}]";
+    } else if (k == "amulet") {
+        state.builder_type = "amulet";
+        state.builder_mod_id = "demo-amulet";
+        state.builder_native_id.clear();
+        state.builder_name.clear();
+        state.builder_name_locales.clear();
+        state.builder_description.clear();
+        state.builder_description_locales.clear();
+        state.builder_content_key = "demo-amulet:my_amulet";
+        state.builder_amulet_file.clear();
+    } else if (k == "effect_preset") {
+        state.builder_type = "effect_preset";
+        state.builder_mod_id = "demo-effect-preset";
+        state.builder_native_id.clear();
+        state.builder_name.clear();
+        state.builder_name_locales.clear();
+        state.builder_description.clear();
+        state.builder_description_locales.clear();
+        state.builder_content_key = "demo-effect:spark";
+        state.builder_template = "mhgu:particle";
+        state.builder_preset.clear();
+        state.builder_params = "{\"count\": 4}";
+    } else if (k == "trait_preset") {
+        state.builder_type = "trait_preset";
+        state.builder_mod_id = "demo-trait-preset";
+        state.builder_native_id.clear();
+        state.builder_name.clear();
+        state.builder_name_locales.clear();
+        state.builder_description.clear();
+        state.builder_description_locales.clear();
+        state.builder_content_key = "demo-trait:bladescale";
+        state.builder_template = "mhgu:bladescale";
+        state.builder_preset.clear();
+        state.builder_params.clear();
     } else {
         return false;
     }
     state.pending_tab = TabBuilder;
     state.open_builder.clear();
     return true;
+}
+
+// Safe per-type defaults applied when the Type combo changes (mirrors the
+// original item/armor/weapon/style behavior: reset the type's primary ID/name
+// fields).  New types start from CLI-valid defaults so pressing Generate works
+// immediately; native row toggles default on for quest/map and users can opt
+// into metadata-only mode.  Hidden fields of other types are left untouched.
+void apply_builder_type_defaults(AppState& state, const std::string& raw_type) {
+    const std::string type = trim_copy(raw_type);
+    state.builder_type = type;
+    if (type == "item") {
+        state.builder_native_id = "5301";
+        state.builder_name = "My Item";
+    } else if (type == "armor") {
+        state.builder_native_id = "1401";
+        state.builder_name = "My Armor";
+    } else if (type == "weapon") {
+        state.builder_native_id = "31001";
+        state.builder_name = "My Weapon";
+    } else if (type == "style") {
+        state.builder_name = "My Style";
+    } else if (type == "quest") {
+        state.builder_name = "My Quest";
+        state.builder_quest_native = true;
+        state.builder_content_id.clear();
+        state.builder_quest_id = "11000021";
+        state.builder_category = "hub";
+        state.builder_star = "3";
+        state.builder_group = "0,0,0";
+        state.builder_unlock = "always";
+        state.builder_required_species.clear();
+        state.builder_required_map.clear();
+        state.builder_player_start_area.clear();
+        state.builder_prowler = false;
+    } else if (type == "map") {
+        state.builder_name = "My Map";
+        state.builder_map_native = true;
+        state.builder_content_id.clear();
+        state.builder_map_id = "71";
+        state.builder_areas = "2";
+        state.builder_map_names.clear();
+    } else if (type == "monster") {
+        state.builder_name = "My Monster";
+        state.builder_content_id.clear();
+        state.builder_base_id.clear();
+        state.builder_grade.clear();
+    } else if (type == "recipe") {
+        state.builder_name = "My Recipe";
+        state.builder_content_id.clear();
+        state.builder_recipe_kind = "shop";
+        state.builder_recipe_target.clear();
+        state.builder_recipe_item.clear();
+        state.builder_recipe_materials.clear();
+    } else if (type == "amulet") {
+        state.builder_amulet_file.clear();
+    } else if (type == "effect_preset") {
+        state.builder_template = "mhgu:particle";
+        state.builder_preset.clear();
+        state.builder_params.clear();
+    } else if (type == "trait_preset") {
+        state.builder_template = "mhgu:bladescale";
+        state.builder_preset.clear();
+        state.builder_params.clear();
+    } else if (type == "town") {
+        state.builder_name = "My Town";
+        state.builder_town_key = "my_town";
+        state.builder_carrier = "1";
+        state.builder_npc = false;
+        state.builder_assets_dir.clear();
+    }
 }
 
 // --------------------------------------------------------------------------- coexist scan + cross-mod workspace overview
@@ -8765,6 +9246,929 @@ bool self_test_agent(AppState& state, const fs::path& selftest_dir) {
     return true;
 }
 
+// --------------------------------------------------------------------------- builder types expansion
+
+// Pure assertions for the expanded single-entry Builder: argv for every
+// content type (town / quest / map / monster / recipe / amulet / presets),
+// client-side required-field errors, type-switch defaults and `--builder-demo`
+// prefills.  The original item/armor/weapon/style argv is still asserted in
+// self_test() (builder_fields=ok); this only covers the new types plus the
+// legacy demos/defaults staying intact.  No subprocesses, no files.
+bool self_test_builder_more_pure() {
+    const std::string relink = "/relink-probe";
+    const std::string dest = abs_from_cwd("rmtool-out").u8string();
+    const std::string assets = abs_from_cwd("town-assets").u8string();
+    auto fresh = [&]() {
+        AppState p;
+        p.bridge.relink = relink;
+        p.builder_dest = "rmtool-out";
+        return p;
+    };
+    auto base = [&](const char* mod, const char* type) {
+        return std::vector<std::string>{"--relink", relink, "content", "new", mod, "--type", type};
+    };
+    auto add = [](std::vector<std::string>& v, std::initializer_list<std::string> extra) {
+        v.insert(v.end(), extra.begin(), extra.end());
+    };
+    auto expect_ok = [&](const char* label, const AppState& s, const std::vector<std::string>& expected,
+                         const std::vector<std::string>& nl = {}, const std::vector<std::string>& dl = {}) {
+        std::vector<std::string> args;
+        std::string err;
+        if (!build_content_builder_args(s, nl, dl, args, err)) {
+            std::fprintf(stderr, "self-test: builder_more %s unexpected error: %s\n", label, err.c_str());
+            return false;
+        }
+        if (args != expected) {
+            std::fprintf(stderr, "self-test: builder_more %s argv mismatch:\n  got:      %s\n  expected: %s\n", label,
+                         format_command_line(args).c_str(), format_command_line(expected).c_str());
+            return false;
+        }
+        return true;
+    };
+    auto expect_error = [&](const char* label, const AppState& s, const char* needle) {
+        std::vector<std::string> args;
+        std::string err;
+        if (build_content_builder_args(s, {}, {}, args, err) || err.find(needle) == std::string::npos) {
+            std::fprintf(stderr, "self-test: builder_more %s error mismatch (err='%s', needle='%s')\n", label, err.c_str(), needle);
+            return false;
+        }
+        return true;
+    };
+
+    // Every `content new --type` value is accepted by the pure argv builder.
+    for (int i = 0; i < kContentBuilderTypeCount; ++i) {
+        const std::string t = kContentBuilderTypes[i];
+        AppState p = fresh();
+        p.builder_type = t;
+        p.builder_mod_id = "probe-type";
+        p.builder_native_id = "5301";
+        p.builder_name = "Probe";
+        p.builder_town_key = "probe_key";
+        p.builder_carrier = "1";
+        p.builder_quest_native = true;
+        p.builder_quest_id = "11000021";
+        p.builder_category = "hub";
+        p.builder_star = "3";
+        p.builder_group = "0,0,0";
+        p.builder_map_native = true;
+        p.builder_map_id = "71";
+        p.builder_areas = "2";
+        p.builder_amulet_file = "amulet.json";
+        p.builder_template = t == "effect_preset" ? "mhgu:particle" : "mhgu:bladescale";
+        std::vector<std::string> args;
+        std::string err;
+        if (!build_content_builder_args(p, {}, {}, args, err) || args.size() < 7 || args[0] != "--relink" || args[2] != "content" ||
+            args[3] != "new" || args[4] != "probe-type" || args[5] != "--type" || args[6] != t) {
+            std::fprintf(stderr, "self-test: builder_more type '%s' argv prefix mismatch (err='%s')\n", t.c_str(), err.c_str());
+            return false;
+        }
+    }
+    {
+        AppState p = fresh();
+        p.builder_type = "bogus";
+        p.builder_mod_id = "probe";
+        p.builder_name = "Probe";
+        if (!expect_error("unknown type", p, "must be one of")) return false;
+    }
+
+    // Town: --town-key/--carrier/--name + optional --npc/--assets-dir; no --id,
+    // --content-key, --description or --*-locale even when stale fields are set.
+    {
+        AppState p = fresh();
+        p.builder_type = "town";
+        p.builder_mod_id = "probe-town";
+        p.builder_name = "Probe Town";
+        p.builder_town_key = "probe_terrace";
+        p.builder_carrier = "2";
+        p.builder_npc = true;
+        p.builder_assets_dir = "town-assets";
+        p.builder_native_id = "5301";
+        p.builder_description = "ignored";
+        p.builder_content_key = "ignored";
+        p.builder_name_locales = "zh=ignored";
+        auto exp = base("probe-town", "town");
+        add(exp, {"--name", "Probe Town", "--dest", dest, "--town-key", "probe_terrace", "--carrier", "2", "--npc", "--assets-dir", assets});
+        if (!expect_ok("town full", p, exp)) return false;
+        p.builder_npc = false;
+        p.builder_assets_dir.clear();
+        exp = base("probe-town", "town");
+        add(exp, {"--name", "Probe Town", "--dest", dest, "--town-key", "probe_terrace", "--carrier", "2"});
+        if (!expect_ok("town minimal", p, exp)) return false;
+        p.builder_town_key.clear();
+        if (!expect_error("town key required", p, "town key is required")) return false;
+        p.builder_town_key = "probe_terrace";
+        p.builder_name.clear();
+        if (!expect_error("town name required", p, "town name is required")) return false;
+        p.builder_name = "Probe Town";
+        p.builder_carrier.clear();
+        if (!expect_error("town carrier required", p, "town carrier is required")) return false;
+    }
+
+    // Quest native row: --native + --quest-id/--category/--star/--group, then
+    // optional unlock/species/map/start/prowler; description/content-key/locales.
+    {
+        AppState p = fresh();
+        p.builder_type = "quest";
+        p.builder_mod_id = "probe-quest";
+        p.builder_name = "Probe Quest";
+        p.builder_quest_native = true;
+        p.builder_content_id = "0x7004";
+        p.builder_quest_id = "11000021";
+        p.builder_category = "village";
+        p.builder_star = "5";
+        p.builder_group = "1,2,3";
+        p.builder_unlock = "mirror:11000001";
+        p.builder_required_species = "0x0b39,0x0b3a";
+        p.builder_required_map = "72";
+        p.builder_player_start_area = "2";
+        p.builder_prowler = true;
+        p.builder_description = "Desc";
+        p.builder_content_key = "probe-quest:q";
+        auto exp = base("probe-quest", "quest");
+        add(exp, {"--name", "Probe Quest", "--dest", dest, "--content-id", "0x7004", "--native", "--quest-id", "11000021", "--category",
+                  "village", "--star", "5", "--group", "1,2,3", "--unlock", "mirror:11000001", "--required-species", "0x0b39,0x0b3a",
+                  "--required-map", "72", "--player-start-area", "2", "--prowler", "--description", "Desc", "--content-key", "probe-quest:q"});
+        if (!expect_ok("quest native full", p, exp)) return false;
+        p.builder_content_id.clear();
+        p.builder_unlock.clear();
+        p.builder_required_species.clear();
+        p.builder_required_map.clear();
+        p.builder_player_start_area.clear();
+        p.builder_prowler = false;
+        p.builder_description.clear();
+        p.builder_content_key.clear();
+        exp = base("probe-quest", "quest");
+        add(exp, {"--name", "Probe Quest", "--dest", dest, "--native", "--quest-id", "11000021", "--category", "village", "--star", "5",
+                  "--group", "1,2,3"});
+        if (!expect_ok("quest native minimal", p, exp)) return false;
+        // Metadata-only: native-only fields are ignored, --category is the
+        // catalog field, --content-id + locales still apply.
+        p.builder_quest_native = false;
+        p.builder_category = "hub";
+        p.builder_content_id = "0x7006";
+        p.builder_star = "9";
+        p.builder_group = "9,9,9";
+        p.builder_unlock = "mirror:11000001";
+        p.builder_prowler = true;
+        p.builder_required_species = "2873";
+        exp = base("probe-quest", "quest");
+        add(exp, {"--name", "Probe Quest", "--dest", dest, "--content-id", "0x7006", "--category", "hub", "--name-locale", "zh=探针任务",
+                  "--description-locale", "zh=描述"});
+        if (!expect_ok("quest metadata", p, exp, {"zh=探针任务"}, {"zh=描述"})) return false;
+        // Native required fields.
+        p.builder_quest_native = true;
+        p.builder_quest_id.clear();
+        if (!expect_error("quest id required", p, "quest id is required")) return false;
+        p.builder_quest_id = "11000021";
+        p.builder_category.clear();
+        if (!expect_error("quest category required", p, "category is required")) return false;
+        p.builder_category = "village";
+        p.builder_star.clear();
+        if (!expect_error("quest star required", p, "star is required")) return false;
+        p.builder_star = "5";
+        p.builder_group.clear();
+        if (!expect_error("quest group required", p, "group is required")) return false;
+    }
+
+    // Map native row: --native --id --areas [--map-names]; metadata-only omits
+    // all three; native map needs a non-empty name.
+    {
+        AppState p = fresh();
+        p.builder_type = "map";
+        p.builder_mod_id = "probe-map";
+        p.builder_name = "Probe Map";
+        p.builder_map_native = true;
+        p.builder_content_id = "0x7003";
+        p.builder_map_id = "71";
+        p.builder_areas = "2";
+        p.builder_map_names = "[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\",\"g\",\"h\",\"i\"]";
+        auto exp = base("probe-map", "map");
+        add(exp, {"--name", "Probe Map", "--dest", dest, "--content-id", "0x7003", "--native", "--id", "71", "--areas", "2", "--map-names",
+                  "[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\",\"g\",\"h\",\"i\"]"});
+        if (!expect_ok("map native", p, exp)) return false;
+        p.builder_map_native = false;
+        p.builder_content_id.clear();
+        p.builder_map_id = "27";
+        p.builder_areas = "99";
+        p.builder_map_names = "[bad";
+        exp = base("probe-map", "map");
+        add(exp, {"--name", "Probe Map", "--dest", dest});
+        if (!expect_ok("map metadata", p, exp)) return false;
+        p.builder_map_native = true;
+        p.builder_map_id.clear();
+        if (!expect_error("map id required", p, "map id is required")) return false;
+        p.builder_map_id = "71";
+        p.builder_areas.clear();
+        if (!expect_error("map areas required", p, "areas is required")) return false;
+        p.builder_areas = "2";
+        p.builder_name.clear();
+        if (!expect_error("map name required", p, "map name (or at least one --name-locale entry) is required")) return false;
+    }
+
+    // Monster/recipe: metadata-only; --content-id + --meta items; --id/native
+    // never appear (the CLI rejects them for these types).
+    {
+        AppState p = fresh();
+        p.builder_type = "monster";
+        p.builder_mod_id = "probe-monster";
+        p.builder_name = "Probe Monster";
+        p.builder_content_id = "0x7005";
+        p.builder_base_id = "2873";
+        p.builder_grade = "4";
+        auto exp = base("probe-monster", "monster");
+        add(exp, {"--name", "Probe Monster", "--dest", dest, "--content-id", "0x7005", "--meta", "base_id=2873", "--meta", "grade=4"});
+        if (!expect_ok("monster metadata", p, exp)) return false;
+        p.builder_name.clear();
+        p.builder_content_id.clear();
+        p.builder_base_id.clear();
+        p.builder_grade.clear();
+        exp = base("probe-monster", "monster");
+        add(exp, {"--dest", dest});
+        if (!expect_ok("monster minimal", p, exp)) return false;
+    }
+    {
+        AppState p = fresh();
+        p.builder_type = "recipe";
+        p.builder_mod_id = "probe-recipe";
+        p.builder_name = "Probe Recipe";
+        p.builder_content_id = "0x7010";
+        p.builder_recipe_kind = "forge";
+        p.builder_recipe_target = "other:item/x";
+        p.builder_recipe_item = "5301";
+        p.builder_recipe_materials = "[{\"item\": 5301, \"qty\": 2}]";
+        auto exp = base("probe-recipe", "recipe");
+        add(exp, {"--name", "Probe Recipe", "--dest", dest, "--content-id", "0x7010", "--meta", "kind=forge", "--meta", "target=other:item/x",
+                  "--meta", "item=5301", "--meta", "materials=[{\"item\": 5301, \"qty\": 2}]"});
+        if (!expect_ok("recipe metadata", p, exp)) return false;
+        p.builder_name.clear();
+        p.builder_content_id.clear();
+        p.builder_recipe_kind = "shop";
+        p.builder_recipe_target.clear();
+        p.builder_recipe_item.clear();
+        p.builder_recipe_materials.clear();
+        exp = base("probe-recipe", "recipe");
+        add(exp, {"--dest", dest, "--meta", "kind=shop"});
+        if (!expect_ok("recipe minimal", p, exp)) return false;
+        p.builder_recipe_kind.clear();
+        if (!expect_error("recipe kind required", p, "recipe kind is required")) return false;
+    }
+
+    // Amulet: --amulet-file FILE (+ optional local content key); no name/desc/id.
+    {
+        AppState p = fresh();
+        p.builder_type = "amulet";
+        p.builder_mod_id = "probe-amulet";
+        p.builder_content_key = "probe-amulet:my_amulet";
+        p.builder_amulet_file = "bundle.json";
+        p.builder_native_id = "15";
+        p.builder_name = "ignored";
+        p.builder_description = "ignored";
+        auto exp = base("probe-amulet", "amulet");
+        add(exp, {"--dest", dest, "--amulet-file", abs_from_cwd("bundle.json").u8string(), "--content-key", "probe-amulet:my_amulet"});
+        if (!expect_ok("amulet", p, exp)) return false;
+        p.builder_amulet_file.clear();
+        if (!expect_error("amulet file required", p, "amulet file is required")) return false;
+    }
+
+    // Presets: --template XOR --preset, optional --params; content key is the
+    // preset name; no --id/--name/--description.
+    {
+        AppState p = fresh();
+        p.builder_type = "effect_preset";
+        p.builder_mod_id = "probe-effect";
+        p.builder_content_key = "probe-effect:spark";
+        p.builder_template = "mhgu:particle";
+        p.builder_params = "{\"count\": 4}";
+        auto exp = base("probe-effect", "effect_preset");
+        add(exp, {"--dest", dest, "--template", "mhgu:particle", "--params", "{\"count\": 4}", "--content-key", "probe-effect:spark"});
+        if (!expect_ok("effect_preset template", p, exp)) return false;
+        p.builder_type = "trait_preset";
+        p.builder_mod_id = "probe-trait";
+        p.builder_template.clear();
+        p.builder_preset = "other:base";
+        p.builder_params = "{\"restore\": 8}";
+        p.builder_content_key = "probe-trait:boost";
+        exp = base("probe-trait", "trait_preset");
+        add(exp, {"--dest", dest, "--preset", "other:base", "--params", "{\"restore\": 8}", "--content-key", "probe-trait:boost"});
+        if (!expect_ok("trait_preset preset", p, exp)) return false;
+        p.builder_preset.clear();
+        if (!expect_error("preset required", p, "template or preset is required")) return false;
+        p.builder_preset = "other:base";
+        p.builder_template = "mhgu:particle";
+        if (!expect_error("preset both", p, "set either template or preset, not both")) return false;
+    }
+
+    // Type-switch defaults: legacy item/armor/weapon/style unchanged; new types
+    // start from CLI-valid defaults (native row on, builtin preset templates).
+    {
+        AppState p;
+        apply_builder_type_defaults(p, "item");
+        if (p.builder_type != "item" || p.builder_native_id != "5301" || p.builder_name != "My Item") {
+            std::fprintf(stderr, "self-test: builder_more item defaults mismatch\n");
+            return false;
+        }
+        apply_builder_type_defaults(p, "armor");
+        if (p.builder_native_id != "1401" || p.builder_name != "My Armor") {
+            std::fprintf(stderr, "self-test: builder_more armor defaults mismatch\n");
+            return false;
+        }
+        apply_builder_type_defaults(p, "weapon");
+        if (p.builder_native_id != "31001" || p.builder_name != "My Weapon") {
+            std::fprintf(stderr, "self-test: builder_more weapon defaults mismatch\n");
+            return false;
+        }
+        apply_builder_type_defaults(p, "style");
+        if (p.builder_name != "My Style") {
+            std::fprintf(stderr, "self-test: builder_more style defaults mismatch\n");
+            return false;
+        }
+        apply_builder_type_defaults(p, "quest");
+        if (p.builder_type != "quest" || p.builder_quest_native != true || p.builder_name != "My Quest" ||
+            p.builder_category != "hub" || p.builder_star != "3" || p.builder_group != "0,0,0" ||
+            p.builder_quest_id != "11000021" || !p.builder_content_id.empty() || p.builder_prowler) {
+            std::fprintf(stderr, "self-test: builder_more quest defaults mismatch\n");
+            return false;
+        }
+        apply_builder_type_defaults(p, "map");
+        if (p.builder_type != "map" || p.builder_map_native != true || p.builder_name != "My Map" || p.builder_map_id != "71" ||
+            p.builder_areas != "2" || !p.builder_map_names.empty()) {
+            std::fprintf(stderr, "self-test: builder_more map defaults mismatch\n");
+            return false;
+        }
+        apply_builder_type_defaults(p, "monster");
+        if (p.builder_type != "monster" || p.builder_name != "My Monster" || !p.builder_content_id.empty() ||
+            !p.builder_base_id.empty() || !p.builder_grade.empty()) {
+            std::fprintf(stderr, "self-test: builder_more monster defaults mismatch\n");
+            return false;
+        }
+        apply_builder_type_defaults(p, "recipe");
+        if (p.builder_type != "recipe" || p.builder_name != "My Recipe" || p.builder_recipe_kind != "shop" ||
+            !p.builder_recipe_materials.empty()) {
+            std::fprintf(stderr, "self-test: builder_more recipe defaults mismatch\n");
+            return false;
+        }
+        apply_builder_type_defaults(p, "effect_preset");
+        if (p.builder_type != "effect_preset" || p.builder_template != "mhgu:particle" || !p.builder_preset.empty() ||
+            !p.builder_params.empty()) {
+            std::fprintf(stderr, "self-test: builder_more effect_preset defaults mismatch\n");
+            return false;
+        }
+        apply_builder_type_defaults(p, "trait_preset");
+        if (p.builder_type != "trait_preset" || p.builder_template != "mhgu:bladescale") {
+            std::fprintf(stderr, "self-test: builder_more trait_preset defaults mismatch\n");
+            return false;
+        }
+        apply_builder_type_defaults(p, "town");
+        if (p.builder_type != "town" || p.builder_name != "My Town" || p.builder_town_key != "my_town" || p.builder_carrier != "1" ||
+            p.builder_npc) {
+            std::fprintf(stderr, "self-test: builder_more town defaults mismatch\n");
+            return false;
+        }
+    }
+
+    // Demos: every type prefills a buildable state and opens the Builder tab;
+    // hyphenated preset spellings are accepted; unknown kinds are rejected.
+    {
+        struct DemoCase {
+            const char* kind;
+            const char* type;
+            const char* mod;
+            const char* name;
+        };
+        const DemoCase cases[] = {
+            {"item", "item", "demo-item", "Demo Item"},
+            {"armor", "armor", "demo-armor", "Demo Armor"},
+            {"weapon", "weapon", "demo-weapon", "Demo Weapon"},
+            {"style", "style", "demo-style", "Demo Style"},
+            {"town", "town", "demo-town", "Demo Town"},
+            {"quest", "quest", "demo-quest", "Demo Quest"},
+            {"map", "map", "demo-map", "Demo Map"},
+            {"monster", "monster", "demo-monster", "Demo Monster"},
+            {"recipe", "recipe", "demo-recipe", "Demo Recipe"},
+            {"amulet", "amulet", "demo-amulet", ""},
+            {"effect_preset", "effect_preset", "demo-effect-preset", ""},
+            {"trait_preset", "trait_preset", "demo-trait-preset", ""},
+        };
+        for (const auto& c : cases) {
+            AppState d;
+            if (!apply_builder_demo(d, c.kind) || d.builder_type != c.type || d.builder_mod_id != c.mod || d.builder_name != c.name ||
+                d.pending_tab != TabBuilder) {
+                std::fprintf(stderr, "self-test: builder_more demo '%s' prefill mismatch\n", c.kind);
+                return false;
+            }
+        }
+        AppState d = fresh();
+        if (!apply_builder_demo(d, "town") || d.builder_town_key != "demo_terrace" || d.builder_carrier != "1" || d.builder_npc ||
+            !d.builder_assets_dir.empty() || !d.builder_description.empty() || !d.builder_content_key.empty() ||
+            !d.builder_name_locales.empty()) {
+            std::fprintf(stderr, "self-test: builder_more town demo fields mismatch\n");
+            return false;
+        }
+        std::vector<std::string> args;
+        std::string err;
+        if (!build_content_builder_args(d, {}, {}, args, err) || args[6] != "town") {
+            std::fprintf(stderr, "self-test: builder_more town demo argv failed: %s\n", err.c_str());
+            return false;
+        }
+        if (!apply_builder_demo(d, "quest") || !d.builder_quest_native || d.builder_quest_id != "11000021" ||
+            d.builder_category != "village" || d.builder_star != "5" || d.builder_group != "0,0,0" ||
+            d.builder_unlock != "mirror:11000001" || d.builder_required_species != "0x0b39,0x0b3a" || d.builder_required_map != "71" ||
+            d.builder_player_start_area != "2" || d.builder_prowler || d.builder_content_id != "0x7004") {
+            std::fprintf(stderr, "self-test: builder_more quest demo fields mismatch\n");
+            return false;
+        }
+        if (!build_content_builder_args(d, {}, {}, args, err) || std::find(args.begin(), args.end(), "--native") == args.end()) {
+            std::fprintf(stderr, "self-test: builder_more quest demo argv failed: %s\n", err.c_str());
+            return false;
+        }
+        if (!apply_builder_demo(d, "map") || !d.builder_map_native || d.builder_map_id != "71" || d.builder_areas != "2" ||
+            d.builder_content_id != "0x7003" || d.builder_map_names.find("Demo Map") == std::string::npos) {
+            std::fprintf(stderr, "self-test: builder_more map demo fields mismatch\n");
+            return false;
+        }
+        if (!build_content_builder_args(d, {}, {}, args, err) || std::find(args.begin(), args.end(), "--map-names") == args.end()) {
+            std::fprintf(stderr, "self-test: builder_more map demo argv failed: %s\n", err.c_str());
+            return false;
+        }
+        if (!apply_builder_demo(d, "monster") || d.builder_content_id != "0x7005" || d.builder_base_id != "2873" || d.builder_grade != "4") {
+            std::fprintf(stderr, "self-test: builder_more monster demo fields mismatch\n");
+            return false;
+        }
+        if (!build_content_builder_args(d, {}, {}, args, err) || std::find(args.begin(), args.end(), "--id") != args.end() ||
+            std::find(args.begin(), args.end(), "--native") != args.end()) {
+            std::fprintf(stderr, "self-test: builder_more monster demo argv failed: %s\n", err.c_str());
+            return false;
+        }
+        if (!apply_builder_demo(d, "recipe") || d.builder_recipe_kind != "forge" || d.builder_recipe_target != "other:item/x" ||
+            d.builder_recipe_item != "5301" || d.builder_recipe_materials.find("qty") == std::string::npos) {
+            std::fprintf(stderr, "self-test: builder_more recipe demo fields mismatch\n");
+            return false;
+        }
+        if (!build_content_builder_args(d, {}, {}, args, err) || std::find(args.begin(), args.end(), "--meta") == args.end() ||
+            std::find(args.begin(), args.end(), "--id") != args.end() || std::find(args.begin(), args.end(), "--native") != args.end()) {
+            std::fprintf(stderr, "self-test: builder_more recipe demo argv failed: %s\n", err.c_str());
+            return false;
+        }
+        if (!apply_builder_demo(d, "amulet") || d.builder_content_key != "demo-amulet:my_amulet" || !d.builder_amulet_file.empty()) {
+            std::fprintf(stderr, "self-test: builder_more amulet demo fields mismatch\n");
+            return false;
+        }
+        if (build_content_builder_args(d, {}, {}, args, err) || err.find("amulet file is required") == std::string::npos) {
+            std::fprintf(stderr, "self-test: builder_more amulet demo without file should fail\n");
+            return false;
+        }
+        d.builder_amulet_file = "bundle.json";
+        if (!build_content_builder_args(d, {}, {}, args, err) || std::find(args.begin(), args.end(), "--amulet-file") == args.end()) {
+            std::fprintf(stderr, "self-test: builder_more amulet demo argv failed: %s\n", err.c_str());
+            return false;
+        }
+        if (!apply_builder_demo(d, "effect-preset") || d.builder_type != "effect_preset" || d.builder_template != "mhgu:particle" ||
+            d.builder_content_key != "demo-effect:spark" || d.builder_params.find("count") == std::string::npos) {
+            std::fprintf(stderr, "self-test: builder_more effect presets demo/alias mismatch\n");
+            return false;
+        }
+        if (!build_content_builder_args(d, {}, {}, args, err) || std::find(args.begin(), args.end(), "--template") == args.end() ||
+            std::find(args.begin(), args.end(), "--params") == args.end()) {
+            std::fprintf(stderr, "self-test: builder_more effect demo argv failed: %s\n", err.c_str());
+            return false;
+        }
+        if (!apply_builder_demo(d, "trait-preset") || d.builder_type != "trait_preset" || d.builder_template != "mhgu:bladescale" ||
+            d.builder_content_key != "demo-trait:bladescale") {
+            std::fprintf(stderr, "self-test: builder_more trait presets demo/alias mismatch\n");
+            return false;
+        }
+        if (!build_content_builder_args(d, {}, {}, args, err) || std::find(args.begin(), args.end(), "--template") == args.end()) {
+            std::fprintf(stderr, "self-test: builder_more trait demo argv failed: %s\n", err.c_str());
+            return false;
+        }
+        AppState invalid;
+        if (apply_builder_demo(invalid, "banana") || invalid.builder_type != "item") {
+            std::fprintf(stderr, "self-test: builder_more unknown demo was accepted\n");
+            return false;
+        }
+    }
+    return true;
+}
+
+// Real `content new` flows for the expanded Builder under
+// `.work/workbench-selftest/builder-types` with the real Relink checkout:
+// town (no assets -> warning + rc0; assets pre-check OK; missing assets fatal),
+// quest (native + metadata-only), map (native + metadata-only), monster,
+// recipe, amulet, effect_preset and trait_preset.  Every successful run must
+// show `rmod_check: 0 error(s), 0 warning(s)` and write mod.ini/main.lua/lib;
+// CLI/client error paths must not create a mod directory.  Fixtures are
+// removed before returning (and self_test() removes selftest_dir too).
+bool self_test_builder_more(AppState& state, const fs::path& selftest_dir) {
+    if (!self_test_builder_more_pure()) return false;
+    std::error_code ec;
+    const fs::path root = selftest_dir / "builder-types";
+    fs::remove_all(root, ec);
+    fs::create_directories(root, ec);
+    const fs::path out = root / "out";
+    const std::string out_dir = out.u8string();
+    auto reset = [&]() {
+        state.builder_type = "item";
+        state.builder_mod_id = "builder-more";
+        state.builder_native_id = "5301";
+        state.builder_name = "Builder More";
+        state.builder_description.clear();
+        state.builder_dest = out_dir;
+        state.builder_content_key.clear();
+        state.builder_icon_type = "20";
+        state.builder_rarity = "1";
+        state.builder_sell_price = "1";
+        state.builder_max_carry = "10";
+        state.builder_part = "0";
+        state.builder_model_id = "1";
+        state.builder_price = "180";
+        state.builder_defense = "12";
+        state.builder_weapon_kind = "gs";
+        state.builder_attack = "82";
+        state.builder_kire_type = "1";
+        state.builder_name_locales.clear();
+        state.builder_description_locales.clear();
+        state.builder_kire_level.clear();
+        state.builder_slots.clear();
+        state.builder_affinity.clear();
+        state.builder_style_base = "guild";
+        state.builder_style_kinds = "gs";
+        state.builder_style_art_slots.clear();
+        state.builder_style_arts.clear();
+        state.builder_style_id.clear();
+        state.builder_town_key = "my_town";
+        state.builder_carrier = "1";
+        state.builder_npc = false;
+        state.builder_assets_dir.clear();
+        state.builder_content_id.clear();
+        state.builder_quest_native = true;
+        state.builder_quest_id = "11000021";
+        state.builder_category = "hub";
+        state.builder_star = "3";
+        state.builder_group = "0,0,0";
+        state.builder_unlock = "always";
+        state.builder_required_species.clear();
+        state.builder_required_map.clear();
+        state.builder_player_start_area.clear();
+        state.builder_prowler = false;
+        state.builder_map_native = true;
+        state.builder_map_id = "71";
+        state.builder_areas = "2";
+        state.builder_map_names.clear();
+        state.builder_base_id.clear();
+        state.builder_grade.clear();
+        state.builder_recipe_kind = "shop";
+        state.builder_recipe_target.clear();
+        state.builder_recipe_item.clear();
+        state.builder_recipe_materials.clear();
+        state.builder_amulet_file.clear();
+        state.builder_template.clear();
+        state.builder_preset.clear();
+        state.builder_params.clear();
+        state.builder_output.clear();
+    };
+    auto expect_ok = [&](const char* label, const char* mod_id, const char* output_needle, bool require_mhgu_lib = true) {
+        run_content_builder(state);
+        const fs::path mod = out / mod_id;
+        const bool ok = state.status == "content builder OK" &&
+                        state.builder_output.find("rmod_check: 0 error(s), 0 warning(s)") != std::string::npos &&
+                        state.builder_output.find(output_needle) != std::string::npos && fs::is_regular_file(mod / "mod.ini", ec) &&
+                        fs::is_regular_file(mod / "main.lua", ec) &&
+                        (!require_mhgu_lib || fs::is_regular_file(mod / "lib" / "mhgu.lua", ec));
+        if (!ok) {
+            std::fprintf(stderr, "self-test: builder_more %s failed (status '%s', output: %s)\n", label, state.status.c_str(),
+                         state.builder_output.c_str());
+        }
+        return ok;
+    };
+    auto expect_main = [&](const char* label, const char* mod_id, const char* needle) {
+        const std::string text = read_text_file(out / mod_id / "main.lua");
+        if (text.find(needle) == std::string::npos) {
+            std::fprintf(stderr, "self-test: builder_more %s main.lua missing '%s'\n", label, needle);
+            return false;
+        }
+        return true;
+    };
+    auto expect_no_main = [&](const char* label, const char* mod_id, const char* needle) {
+        const std::string text = read_text_file(out / mod_id / "main.lua");
+        if (text.find(needle) != std::string::npos) {
+            std::fprintf(stderr, "self-test: builder_more %s main.lua unexpectedly contains '%s'\n", label, needle);
+            return false;
+        }
+        return true;
+    };
+
+    // 1) Town without --assets-dir: rc0, warning + README instructions, no
+    //    native ID/content key/description/locales leaked (stale invalid locale
+    //    strings are ignored for town).
+    reset();
+    state.builder_type = "town";
+    state.builder_mod_id = "builder-town";
+    state.builder_name = "Builder Town";
+    state.builder_town_key = "demo_terrace";
+    state.builder_carrier = "1";
+    state.builder_npc = false;
+    state.builder_assets_dir.clear();
+    state.builder_native_id = "5301";
+    state.builder_description = "ignored town description";
+    state.builder_content_key = "ignored:key";
+    state.builder_name_locales = "zh";
+    state.builder_description_locales = "zh";
+    if (!expect_ok("town without assets", "builder-town", "town content mod; full key=builder-town/demo_terrace, carrier=1, npc=false; assets unchecked", false)) return false;
+    if (state.builder_output.find("warning: private town archives were not checked") == std::string::npos ||
+        !fs::is_regular_file(out / "builder-town" / "README.md", ec)) {
+        std::fprintf(stderr, "self-test: builder_more town warning/README missing\n");
+        return false;
+    }
+    if (!expect_main("town without assets", "builder-town", "rm.register_content") ||
+        !expect_main("town without assets", "builder-town", "\\\"key\\\":\\\"demo_terrace\\\"") ||
+        !expect_main("town without assets", "builder-town", "\\\"name\\\":\\\"Builder Town\\\"") ||
+        !expect_main("town without assets", "builder-town", "\\\"carrier\\\":1") ||
+        !expect_no_main("town without assets", "builder-town", "ignored:key") ||
+        read_text_file(out / "builder-town" / "mod.ini").find("id = builder-town") == std::string::npos ||
+        read_text_file(out / "builder-town" / "mod.ini").find("lua = main.lua") == std::string::npos) {
+        std::fprintf(stderr, "self-test: builder_more town generated files mismatch\n");
+        return false;
+    }
+
+    // 2) Town with --assets-dir: present v.arc/a00.arc/npc.arc -> pre-check OK
+    //    (3 files, mod-root layout, npc=true).
+    const fs::path assets_root = root / "town-assets";
+    const fs::path town_dir = assets_root / "romfs" / "nativeNX" / "arc" / "rtown" / "builder-town-assets" / "demo_terrace";
+    fs::create_directories(town_dir, ec);
+    write_text_file(town_dir / "v.arc", "v");
+    write_text_file(town_dir / "a00.arc", "a00");
+    write_text_file(town_dir / "npc.arc", "npc");
+    reset();
+    state.builder_type = "town";
+    state.builder_mod_id = "builder-town-assets";
+    state.builder_name = "Builder Town Assets";
+    state.builder_town_key = "demo_terrace";
+    state.builder_carrier = "2";
+    state.builder_npc = true;
+    state.builder_assets_dir = assets_root.u8string();
+    if (!expect_ok("town assets ok", "builder-town-assets", "assets ok: 3 file(s) under mod root layout", false)) return false;
+    if (state.builder_output.find("npc=true") == std::string::npos ||
+        !expect_main("town assets ok", "builder-town-assets", "\\\"npc\\\":true") ||
+        !expect_main("town assets ok", "builder-town-assets", "\\\"carrier\\\":2")) {
+        std::fprintf(stderr, "self-test: builder_more town assets generated content mismatch\n");
+        return false;
+    }
+
+    // 3) Town with --assets-dir missing files: fatal exit 2 before writing; no
+    //    mod directory is created.
+    const fs::path empty_assets = root / "town-assets-empty";
+    fs::create_directories(empty_assets, ec);
+    reset();
+    state.builder_type = "town";
+    state.builder_mod_id = "builder-town-missing";
+    state.builder_name = "Builder Town Missing";
+    state.builder_town_key = "demo_terrace";
+    state.builder_carrier = "1";
+    state.builder_assets_dir = empty_assets.u8string();
+    run_content_builder(state);
+    if (state.status != "content builder failed" || state.builder_output.find("missing required private town archive") == std::string::npos ||
+        fs::exists(out / "builder-town-missing", ec)) {
+        std::fprintf(stderr, "self-test: builder_more town missing-assets error mismatch (status '%s')\n", state.status.c_str());
+        return false;
+    }
+
+    // 4) Quest native row: quest_id/category/star/group + all optionals + name,
+    //    description and locales.
+    reset();
+    state.builder_type = "quest";
+    state.builder_mod_id = "builder-quest";
+    state.builder_name = "Builder Quest";
+    state.builder_name_locales = "zh=构建任务";
+    state.builder_description = "Builder native quest";
+    state.builder_description_locales = "zh=构建器原生任务";
+    state.builder_content_id = "0x7004";
+    state.builder_quest_native = true;
+    state.builder_quest_id = "11000021";
+    state.builder_category = "village";
+    state.builder_star = "5";
+    state.builder_group = "1,2,3";
+    state.builder_unlock = "mirror:11000001";
+    state.builder_required_species = "0x0b39,0x0b3a";
+    state.builder_required_map = "72";
+    state.builder_player_start_area = "2";
+    state.builder_prowler = true;
+    if (!expect_ok("quest native", "builder-quest", "quest native-row content mod; key=builder-quest:quest, native id=11000021")) return false;
+    if (!expect_main("quest native", "builder-quest", "native = { quest_id = 11000021, category = \"village\", star = 5, group = { 1, 2, 3 }, prowler = true") ||
+        !expect_main("quest native", "builder-quest", "unlock = { kind = \"mirror\", quest_id = 11000001 }") ||
+        !expect_main("quest native", "builder-quest", "required_species = { 2873, 2874 }, required_map = 72, player_start_area = 2") ||
+        !expect_main("quest native", "builder-quest", "zh = \"构建任务\"") ||
+        !expect_main("quest native", "builder-quest", "en = \"Builder Quest\"") ||
+        !expect_main("quest native", "builder-quest", "zh = \"构建器原生任务\"")) {
+        std::fprintf(stderr, "self-test: builder_more quest native generated content mismatch\n");
+        return false;
+    }
+
+    // 5) Quest metadata-only: no --native/native flags; category is metadata;
+    //    no native row emitted.
+    reset();
+    state.builder_type = "quest";
+    state.builder_mod_id = "builder-quest-meta";
+    state.builder_name = "Builder Meta Quest";
+    state.builder_name_locales = "zh=构建元任务";
+    state.builder_content_id = "0x7006";
+    state.builder_quest_native = false;
+    state.builder_category = "hub";
+    state.builder_star = "9";
+    state.builder_group = "9,9,9";
+    state.builder_unlock = "mirror:11000001";
+    state.builder_prowler = true;
+    state.builder_required_species = "2873";
+    if (!expect_ok("quest metadata", "builder-quest-meta", "quest metadata-only content mod; key=builder-quest-meta:quest")) return false;
+    if (!expect_main("quest metadata", "builder-quest-meta", "mhgu.quest(\"builder-quest-meta:quest\", {") ||
+        !expect_main("quest metadata", "builder-quest-meta", "content_id = 28678") ||
+        !expect_main("quest metadata", "builder-quest-meta", "category = \"hub\"") ||
+        !expect_main("quest metadata", "builder-quest-meta", "zh = \"构建元任务\"") ||
+        !expect_no_main("quest metadata", "builder-quest-meta", "native =") ||
+        !expect_no_main("quest metadata", "builder-quest-meta", "prowler")) {
+        std::fprintf(stderr, "self-test: builder_more quest metadata generated content mismatch\n");
+        return false;
+    }
+
+    // 6) Map native row: --native --id --areas --map-names.
+    reset();
+    state.builder_type = "map";
+    state.builder_mod_id = "builder-map";
+    state.builder_name = "Builder Map";
+    state.builder_content_id = "0x7003";
+    state.builder_map_native = true;
+    state.builder_map_id = "71";
+    state.builder_areas = "2";
+    state.builder_map_names =
+        "[\"デモマップ\", \"Demo Map\", \"Carte démo\", \"Mapa demo\", \"Demo-Karte\", \"Mappa demo\", \"데모 맵\", \"演示地圖\", \"演示地图\"]";
+    if (!expect_ok("map native", "builder-map", "map native-row content mod; key=builder-map:map, native id=71")) return false;
+    if (!expect_main("map native", "builder-map", "name = \"Builder Map\"") ||
+        !expect_main("map native", "builder-map", "content_id = 28675") ||
+        !expect_main("map native", "builder-map", "native = { id = 71, areas = 2, names = { \"デモマップ\", \"Demo Map\", \"Carte démo\"") ||
+        !expect_main("map native", "builder-map", "\"演示地图\"") ) {
+        std::fprintf(stderr, "self-test: builder_more map native generated content mismatch\n");
+        return false;
+    }
+
+    // 7) Map metadata-only: --id/--areas/--map-names omitted; auto content_id.
+    reset();
+    state.builder_type = "map";
+    state.builder_mod_id = "builder-map-meta";
+    state.builder_name = "Builder Meta Map";
+    state.builder_content_id.clear();
+    state.builder_map_native = false;
+    state.builder_map_id = "27";
+    state.builder_areas = "99";
+    state.builder_map_names = "[bad";
+    if (!expect_ok("map metadata", "builder-map-meta", "map metadata-only content mod; key=builder-map-meta:map")) return false;
+    if (!expect_main("map metadata", "builder-map-meta", "mhgu.map(\"builder-map-meta:map\", {") ||
+        !expect_main("map metadata", "builder-map-meta", "name = \"Builder Meta Map\"") ||
+        !expect_no_main("map metadata", "builder-map-meta", "native =") ||
+        !expect_no_main("map metadata", "builder-map-meta", "content_id =")) {
+        std::fprintf(stderr, "self-test: builder_more map metadata generated content mismatch\n");
+        return false;
+    }
+
+    // 8) Monster metadata-only: --content-id + --meta base_id/grade; no --id/native.
+    reset();
+    state.builder_type = "monster";
+    state.builder_mod_id = "builder-monster";
+    state.builder_name = "Builder Monster";
+    state.builder_content_id = "0x7005";
+    state.builder_base_id = "2873";
+    state.builder_grade = "4";
+    if (!expect_ok("monster", "builder-monster", "monster metadata-only content mod; key=builder-monster:monster")) return false;
+    if (!expect_main("monster", "builder-monster", "mhgu.monster(\"builder-monster:monster\", {") ||
+        !expect_main("monster", "builder-monster", "content_id = 28677") ||
+        !expect_main("monster", "builder-monster", "base_id = 2873") ||
+        !expect_main("monster", "builder-monster", "grade = 4") ||
+        !expect_no_main("monster", "builder-monster", "native =")) {
+        std::fprintf(stderr, "self-test: builder_more monster generated content mismatch\n");
+        return false;
+    }
+
+    // 9) Recipe metadata-only: --content-id + --meta kind/target/item/materials.
+    reset();
+    state.builder_type = "recipe";
+    state.builder_mod_id = "builder-recipe";
+    state.builder_name = "Builder Recipe";
+    state.builder_content_id = "0x7010";
+    state.builder_recipe_kind = "forge";
+    state.builder_recipe_target = "other:item/x";
+    state.builder_recipe_item = "5301";
+    state.builder_recipe_materials = "[{\"item\": 5301, \"qty\": 2}]";
+    if (!expect_ok("recipe", "builder-recipe", "recipe metadata-only content mod; key=builder-recipe:recipe")) return false;
+    if (!expect_main("recipe", "builder-recipe", "mhgu.recipe(\"builder-recipe:recipe\", {") ||
+        !expect_main("recipe", "builder-recipe", "content_id = 28688") ||
+        !expect_main("recipe", "builder-recipe", "kind = \"forge\"") ||
+        !expect_main("recipe", "builder-recipe", "target = \"other:item/x\"") ||
+        !expect_main("recipe", "builder-recipe", "item = 5301") ||
+        !expect_main("recipe", "builder-recipe", "materials = { { item = 5301, qty = 2 } }") ||
+        !expect_no_main("recipe", "builder-recipe", "native =")) {
+        std::fprintf(stderr, "self-test: builder_more recipe generated content mismatch\n");
+        return false;
+    }
+
+    // 10) Amulet native bundle via --amulet-file (+ local content key); stale
+    //     name/description/locales are ignored (hidden fields).
+    const fs::path amulet_file = root / "amulet.json";
+    write_text_file(amulet_file,
+                    "{\"tiers\":[{\"id\":15,\"name\":\"Builder Tier\",\"details\":\"Tier details\",\"price\":7777,\"rarity\":10}],"
+                    "\"skill_pools\":[{\"pool\":7,\"skill_type\":42,\"min_value\":3,\"max_value\":10}],"
+                    "\"slot_pools\":[{\"pool\":3,\"probs\":[10,30,40,20]}]}");
+    reset();
+    state.builder_type = "amulet";
+    state.builder_mod_id = "builder-amulet";
+    state.builder_content_key = "builder-amulet:my_amulet";
+    state.builder_amulet_file = amulet_file.u8string();
+    state.builder_name = "ignored amulet name";
+    state.builder_description = "ignored amulet description";
+    state.builder_name_locales = "zh";
+    state.builder_description_locales = "zh";
+    if (!expect_ok("amulet", "builder-amulet", "amulet native bundle content mod; key=builder-amulet:my_amulet, tiers=1, skill pools=1, slot pools=1")) {
+        return false;
+    }
+    if (!expect_main("amulet", "builder-amulet", "{ id = 15, name = \"Builder Tier\", details = \"Tier details\", price = 7777, rarity = 10 }") ||
+        !expect_main("amulet", "builder-amulet", "{ pool = 7, skill_type = 42, min_value = 3, max_value = 10 }") ||
+        !expect_main("amulet", "builder-amulet", "{ pool = 3, probs = { 10, 30, 40, 20 } }") ||
+        !expect_no_main("amulet", "builder-amulet", "ignored amulet")) {
+        std::fprintf(stderr, "self-test: builder_more amulet generated content mismatch\n");
+        return false;
+    }
+
+    // 11) effect_preset: --template + --params + content key (preset name).
+    reset();
+    state.builder_type = "effect_preset";
+    state.builder_mod_id = "builder-effect";
+    state.builder_content_key = "builder-effect:spark";
+    state.builder_template = "mhgu:particle";
+    state.builder_params = "{\"count\": 4}";
+    if (!expect_ok("effect preset", "builder-effect", "effect_preset preset content mod; name=builder-effect:spark, template=mhgu:particle")) {
+        return false;
+    }
+    if (!expect_main("effect preset", "builder-effect", "[\"builder-effect:spark\"] = { template = \"mhgu:particle\", params = { count = 4 } },")) {
+        std::fprintf(stderr, "self-test: builder_more effect preset generated content mismatch\n");
+        return false;
+    }
+
+    // 12) trait_preset: --template + content key (preset name).
+    reset();
+    state.builder_type = "trait_preset";
+    state.builder_mod_id = "builder-trait";
+    state.builder_content_key = "builder-trait:bladescale";
+    state.builder_template = "mhgu:bladescale";
+    if (!expect_ok("trait preset", "builder-trait", "trait_preset preset content mod; name=builder-trait:bladescale, template=mhgu:bladescale")) {
+        return false;
+    }
+    if (!expect_main("trait preset", "builder-trait", "[\"builder-trait:bladescale\"] = { template = \"mhgu:bladescale\" },")) {
+        std::fprintf(stderr, "self-test: builder_more trait preset generated content mismatch\n");
+        return false;
+    }
+
+    // 13) Client validation + real CLI error propagation for new types: missing
+    //     required fields never spawn a mod; an invalid carrier exits 2 and the
+    //     CLI message is surfaced; no mod directory is written.
+    reset();
+    state.builder_type = "quest";
+    state.builder_mod_id = "builder-quest-missing";
+    state.builder_name = "Builder Quest Missing";
+    state.builder_quest_native = true;
+    state.builder_star.clear();
+    run_content_builder(state);
+    if (state.status != "builder fields missing" || state.builder_output.find("star is required") == std::string::npos ||
+        fs::exists(out / "builder-quest-missing", ec)) {
+        std::fprintf(stderr, "self-test: builder_more missing required field mismatch (status '%s')\n", state.status.c_str());
+        return false;
+    }
+    reset();
+    state.builder_type = "town";
+    state.builder_mod_id = "builder-town-bad-carrier";
+    state.builder_name = "Builder Bad Carrier";
+    state.builder_town_key = "demo_terrace";
+    state.builder_carrier = "5";
+    run_content_builder(state);
+    if (state.status != "content builder failed" || state.builder_output.find("invalid town carrier 5") == std::string::npos ||
+        fs::exists(out / "builder-town-bad-carrier", ec)) {
+        std::fprintf(stderr, "self-test: builder_more invalid carrier error mismatch (status '%s', output '%s')\n", state.status.c_str(),
+                     state.builder_output.c_str());
+        return false;
+    }
+
+    // Clean fixtures and leave a benign builder state for later checks.
+    fs::remove_all(root, ec);
+    reset();
+    state.builder_type = "item";
+    state.builder_mod_id = "builder-item";
+    state.builder_native_id = "5301";
+    state.builder_name = "Builder Item";
+    state.builder_attack = "82";
+    state.builder_kire_type = "1";
+    state.builder_defense = "12";
+    state.builder_description.clear();
+    state.builder_dest = "rmtool-out";
+    state.builder_output.clear();
+    return true;
+}
+
 int self_test(AppState& state) {
     if (state.bridge.relink.empty() || !fs::is_directory(fs::u8path(state.bridge.relink))) {
         std::fprintf(stderr, "self-test: --relink must point at a MHGUXX-Relink checkout\n");
@@ -10483,6 +11887,12 @@ int self_test(AppState& state) {
         state.builder_output.clear();
     }
     fs::remove_all(selftest_dir / "builder", ec);
+    // Expanded single-entry Builder types (quest/map/monster/recipe/amulet/
+    // effect_preset/trait_preset/town): pure argv/demo/default assertions + real
+    // `content new` runs under .work/workbench-selftest/builder-types.  The new
+    // token `builder_more=ok` is appended after `agent=ok`; all older token
+    // names/order stay unchanged.
+    if (!self_test_builder_more(state, selftest_dir)) return 1;
     size_t ports_count = 0;
     if (!state.bridge.ports.empty()) {
         run_ports_list(state);
@@ -10946,7 +12356,7 @@ int self_test(AppState& state) {
         ? std::string()
         : (" ports=" + std::to_string(ports_count) + " ports_check=ok ports_render=ok ports_cmd=ok");
     std::printf(
-        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok builder=ok api_matches=%zu explain=ok locale=ok %s %s %s%s %s builder_fields=ok coexist=ok overview=ok editor=ok highlight=ok graph=ok find=ok archive=ok archive_sign=ok release_pack=ok index_verify=ok agent=ok\n",
+        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok builder=ok api_matches=%zu explain=ok locale=ok %s %s %s%s %s builder_fields=ok coexist=ok overview=ok editor=ok highlight=ok graph=ok find=ok archive=ok archive_sign=ok release_pack=ok index_verify=ok agent=ok builder_more=ok\n",
         state.mods.size(),
         relative_label(state, state.mods[chosen]).c_str(),
         state.catalog["hooks"].size(),
@@ -13267,8 +14677,21 @@ void draw_run_tab(AppState& state) {
 }
 
 void draw_builder_tab(AppState& state) {
-    small_hint(tr("M3 content builder: generate a Lua content mod (item/armor/weapon/style) via rmtool content new + rmod_check.",
-                  "M3 内容构建器：通过 rmtool content new 生成 Lua 内容模组（item/armor/weapon/style）并自动 rmod_check。"));
+    // The whole form lives in a scrollable child so larger per-type field sets
+    // (quest/map/recipe/town) still fit cleanly at 1360x860 and smaller windows;
+    // the output box keeps filling the remaining height when no scroll is needed.
+    ImGui::BeginChild("builder-scroll", ImVec2(0.0f, 0.0f), false);
+    const std::string type = state.builder_type;
+    const bool is_style = type == "style";
+    const bool is_town = type == "town";
+    const bool is_amulet = type == "amulet";
+    const bool is_preset = is_preset_builder_type(type);
+    const bool show_native_id = type == "item" || type == "armor" || type == "weapon" || is_style;
+    const bool show_name = builder_type_has_name(type);
+    const bool show_desc = builder_type_has_description(type);
+    const bool show_content_key_top = !show_name;  // amulet/presets label the key in row 1
+    small_hint(tr("M3 content builder: generate a Lua content mod (item/armor/weapon/style/quest/map/monster/recipe/amulet/effect_preset/trait_preset/town) via rmtool content new + rmod_check.",
+                  "M3 内容构建器：通过 rmtool content new 生成 Lua 内容模组（item/armor/weapon/style/quest/map/monster/recipe/amulet/effect_preset/trait_preset/town）并自动 rmod_check。"));
     ImGui::Dummy(ImVec2(0.0f, 1.0f));
     auto small_label = [](const char* text) {
         ui::push_font(ui::small_font());
@@ -13276,88 +14699,112 @@ void draw_builder_tab(AppState& state) {
         ImGui::TextDisabled("%s", text);
         ui::pop_font(ui::small_font());
     };
+    // Wrapped small-font hint for long per-type helper text (town assets rules,
+    // preset templates, metadata limits) so nothing overflows horizontally.
+    auto wrapped_hint = [](const char* text) {
+        ui::push_font(ui::small_font());
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextDisabled("%s", text);
+        ImGui::PopTextWrapPos();
+        ui::pop_font(ui::small_font());
+    };
     const float row_w = ImGui::GetContentRegionAvail().x;
-    const bool is_style = state.builder_type == "style";
-    const char* types[] = {"item", "armor", "weapon", "style"};
+    const float row_h = ImGui::GetFrameHeight();
     int type_index = 0;
-    for (int i = 0; i < 4; ++i) if (state.builder_type == types[i]) type_index = i;
+    for (int i = 0; i < kContentBuilderTypeCount; ++i) if (type == kContentBuilderTypes[i]) type_index = i;
     small_label(tr("Type", "类型"));
     ImGui::SameLine(0.0f, 6.0f);
-    ImGui::SetNextItemWidth(110);
-    if (ImGui::Combo("##builder-type", &type_index, types, 4)) {
-        state.builder_type = types[type_index];
-        if (state.builder_type == "item") {
-            state.builder_native_id = "5301";
-            state.builder_name = "My Item";
-        } else if (state.builder_type == "armor") {
-            state.builder_native_id = "1401";
-            state.builder_name = "My Armor";
-        } else if (state.builder_type == "weapon") {
-            state.builder_native_id = "31001";
-            state.builder_name = "My Weapon";
-        } else {
-            state.builder_name = "My Style";
-        }
+    ImGui::SetNextItemWidth(150);
+    if (ImGui::Combo("##builder-type", &type_index, kContentBuilderTypes, kContentBuilderTypeCount)) {
+        apply_builder_type_defaults(state, kContentBuilderTypes[type_index]);
     }
     ImGui::SameLine(0.0f, 10.0f);
     small_label(tr("Mod ID", "模组 ID"));
     ImGui::SameLine(0.0f, 6.0f);
     ImGui::SetNextItemWidth(190);
     ImGui::InputText("##builder-mod-id", &state.builder_mod_id);
-    ImGui::SameLine(0.0f, 10.0f);
-    small_label(tr("Native ID", "游戏原生 ID"));
-    ImGui::SameLine(0.0f, 6.0f);
-    ImGui::SetNextItemWidth(130);
-    ImGui::BeginDisabled(is_style);
-    ImGui::InputText("##builder-native-id", &state.builder_native_id);
-    ImGui::EndDisabled();
-    if (is_style && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip("%s", tr("Style content has no native game-row ID; --id is omitted (the CLI ignores --id for style).",
-                                   "风格内容没有游戏原生行 ID；将省略 --id（CLI 对 style 会忽略 --id）。"));
+    if (show_native_id) {
+        ImGui::SameLine(0.0f, 10.0f);
+        small_label(tr("Native ID", "游戏原生 ID"));
+        ImGui::SameLine(0.0f, 6.0f);
+        ImGui::SetNextItemWidth(130);
+        ImGui::BeginDisabled(is_style);
+        ImGui::InputText("##builder-native-id", &state.builder_native_id);
+        ImGui::EndDisabled();
+        if (is_style && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("%s", tr("Style content has no native game-row ID; --id is omitted (the CLI ignores --id for style).",
+                                       "风格内容没有游戏原生行 ID；将省略 --id（CLI 对 style 会忽略 --id）。"));
+        }
     }
-    ImGui::SameLine(0.0f, 10.0f);
-    small_label(tr("Display name", "显示名称"));
-    ImGui::SameLine(0.0f, 6.0f);
-    ImGui::SetNextItemWidth(std::max(140.0f, ImGui::GetContentRegionAvail().x - 4.0f));
-    ImGui::InputText("##builder-name", &state.builder_name);
+    if (show_name) {
+        ImGui::SameLine(0.0f, 10.0f);
+        small_label(tr("Display name", "显示名称"));
+        ImGui::SameLine(0.0f, 6.0f);
+        ImGui::SetNextItemWidth(std::max(140.0f, ImGui::GetContentRegionAvail().x - 4.0f));
+        if (is_town || type == "quest" || type == "monster" || type == "recipe") {
+            ImGui::InputTextWithHint("##builder-name", tr("Display name (optional for metadata-only/native quest/monster/recipe)", "显示名称（仅元数据或原生 quest/monster/recipe 时可留空）"), &state.builder_name);
+        } else if (type == "map") {
+            ImGui::InputTextWithHint("##builder-name", tr("Display name (required for a native map row)", "显示名称（原生地图行必填）"), &state.builder_name);
+        } else {
+            ImGui::InputText("##builder-name", &state.builder_name);
+        }
+    } else if (show_content_key_top) {
+        // amulet/presets: content key is the local label / preset name (no --name).
+        ImGui::SameLine(0.0f, 10.0f);
+        small_label(is_preset ? tr("Preset name (content key)", "预设名（内容键）") : tr("Content key (local label)", "内容键（本地标签）"));
+        ImGui::SameLine(0.0f, 6.0f);
+        ImGui::SetNextItemWidth(std::max(180.0f, ImGui::GetContentRegionAvail().x - 4.0f));
+        ImGui::InputTextWithHint("##builder-content-key-top", is_preset ? "demo-effect:spark" : "demo-amulet:my_amulet", &state.builder_content_key);
+    }
 
     // Row 2: description / content key / destination.
-    small_label(tr("Description", "描述"));
-    ImGui::SameLine(0.0f, 6.0f);
-    const float key_w = 170.0f;
-    const float dest_w = 210.0f;
-    const float desc_w = std::max(160.0f, row_w - (key_w + dest_w) - 110.0f);
-    ImGui::SetNextItemWidth(desc_w);
-    ImGui::InputTextWithHint("##builder-desc", tr("Description (optional)", "描述（可选）"), &state.builder_description);
-    ImGui::SameLine(0.0f, 10.0f);
-    small_label(tr("Content key", "内容键"));
-    ImGui::SameLine(0.0f, 6.0f);
-    ImGui::SetNextItemWidth(key_w);
-    ImGui::InputTextWithHint("##builder-key", tr("Content key (optional)", "内容键（可选）"), &state.builder_content_key);
-    ImGui::SameLine(0.0f, 10.0f);
-    small_label(tr("Destination", "输出目录"));
-    ImGui::SameLine(0.0f, 6.0f);
-    ImGui::SetNextItemWidth(std::max(120.0f, ImGui::GetContentRegionAvail().x - 4.0f));
-    ImGui::InputTextWithHint("##builder-dest", tr("Destination root", "输出目录"), &state.builder_dest);
+    if (show_desc) {
+        small_label(tr("Description", "描述"));
+        ImGui::SameLine(0.0f, 6.0f);
+        const float key_w = 170.0f;
+        const float dest_w = 210.0f;
+        const float desc_w = std::max(160.0f, row_w - (key_w + dest_w) - 110.0f);
+        ImGui::SetNextItemWidth(desc_w);
+        ImGui::InputTextWithHint("##builder-desc", tr("Description (optional)", "描述（可选）"), &state.builder_description);
+        ImGui::SameLine(0.0f, 10.0f);
+        small_label(tr("Content key", "内容键"));
+        ImGui::SameLine(0.0f, 6.0f);
+        ImGui::SetNextItemWidth(key_w);
+        ImGui::InputTextWithHint("##builder-key", tr("Content key (optional)", "内容键（可选）"), &state.builder_content_key);
+        ImGui::SameLine(0.0f, 10.0f);
+        small_label(tr("Destination", "输出目录"));
+        ImGui::SameLine(0.0f, 6.0f);
+        ImGui::SetNextItemWidth(std::max(120.0f, ImGui::GetContentRegionAvail().x - 4.0f));
+        ImGui::InputTextWithHint("##builder-dest", tr("Destination root", "输出目录"), &state.builder_dest);
+    } else {
+        // town/amulet/presets: no description and no row-2 content key
+        // (town has none; amulet/presets use the row-1 content key field).
+        small_label(tr("Destination", "输出目录"));
+        ImGui::SameLine(0.0f, 6.0f);
+        ImGui::SetNextItemWidth(std::max(180.0f, ImGui::GetContentRegionAvail().x - 4.0f));
+        ImGui::InputTextWithHint("##builder-dest", tr("Destination root", "输出目录"), &state.builder_dest);
+    }
 
     // Row 3: localization (`LANG=TEXT` entries separated by ';').  The CLI validates
     // language keys/text and merges the plain Name/Description as en when absent.
-    const char* name_loc_label = tr("Name locales", "名称多语言");
-    const char* desc_loc_label = tr("Description locales", "描述多语言");
-    const float loc_fields_w = std::max(240.0f, row_w - ui::small_width(name_loc_label) - ui::small_width(desc_loc_label) - 24.0f);
-    const float name_loc_w = std::max(150.0f, loc_fields_w * 0.48f);
-    const float desc_loc_w = std::max(130.0f, loc_fields_w - name_loc_w);
-    small_label(name_loc_label);
-    ImGui::SameLine(0.0f, 6.0f);
-    ImGui::SetNextItemWidth(name_loc_w);
-    ImGui::InputTextWithHint("##builder-name-locales", "en=Iron Sword; zh=铁剑", &state.builder_name_locales);
-    ImGui::SameLine(0.0f, 10.0f);
-    small_label(desc_loc_label);
-    ImGui::SameLine(0.0f, 6.0f);
-    ImGui::SetNextItemWidth(desc_loc_w);
-    ImGui::InputTextWithHint("##builder-desc-locales", "zh=描述; ja=説明", &state.builder_description_locales);
-    small_hint(tr("Locales: 'LANG=TEXT' entries separated by ';' (en/es/zh/ko/ja/fr/de/ru); multi-level values are comma lists (e.g. 82,100).",
-                  "多语言：'LANG=TEXT' 用分号分隔（en/es/zh/ko/ja/fr/de/ru）；多级数值用逗号分隔（例如 82,100）。"));
+    if (show_desc) {
+        const char* name_loc_label = tr("Name locales", "名称多语言");
+        const char* desc_loc_label = tr("Description locales", "描述多语言");
+        const float loc_fields_w = std::max(240.0f, row_w - ui::small_width(name_loc_label) - ui::small_width(desc_loc_label) - 24.0f);
+        const float name_loc_w = std::max(150.0f, loc_fields_w * 0.48f);
+        const float desc_loc_w = std::max(130.0f, loc_fields_w - name_loc_w);
+        small_label(name_loc_label);
+        ImGui::SameLine(0.0f, 6.0f);
+        ImGui::SetNextItemWidth(name_loc_w);
+        ImGui::InputTextWithHint("##builder-name-locales", "en=Iron Sword; zh=铁剑", &state.builder_name_locales);
+        ImGui::SameLine(0.0f, 10.0f);
+        small_label(desc_loc_label);
+        ImGui::SameLine(0.0f, 6.0f);
+        ImGui::SetNextItemWidth(desc_loc_w);
+        ImGui::InputTextWithHint("##builder-desc-locales", "zh=描述; ja=説明", &state.builder_description_locales);
+        small_hint(tr("Locales: 'LANG=TEXT' entries separated by ';' (en/es/zh/ko/ja/fr/de/ru); multi-level values are comma lists (e.g. 82,100).",
+                      "多语言：'LANG=TEXT' 用分号分隔（en/es/zh/ko/ja/fr/de/ru）；多级数值用逗号分隔（例如 82,100）。"));
+    }
 
     ui::section(tr("Per-type fields", "按类型参数"));
     auto field = [&](const char* label, const char* id, std::string* value, float width, const char* hint = nullptr) {
@@ -13367,7 +14814,7 @@ void draw_builder_tab(AppState& state) {
         if (hint && *hint) ImGui::InputTextWithHint(id, hint, value);
         else ImGui::InputText(id, value);
     };
-    if (state.builder_type == "item") {
+    if (type == "item") {
         field(tr("Icon type", "图标类型"), "##builder-icon", &state.builder_icon_type, 110.0f);
         ImGui::SameLine(0.0f, 12.0f);
         field(tr("Rarity", "稀有度"), "##builder-rarity-item", &state.builder_rarity, 100.0f);
@@ -13375,7 +14822,7 @@ void draw_builder_tab(AppState& state) {
         field(tr("Sell price", "售价"), "##builder-sell", &state.builder_sell_price, 110.0f);
         ImGui::SameLine(0.0f, 12.0f);
         field(tr("Max carry", "最大携带"), "##builder-carry", &state.builder_max_carry, 110.0f);
-    } else if (state.builder_type == "armor") {
+    } else if (type == "armor") {
         field(tr("Part (0..4)", "部位 (0..4)"), "##builder-part", &state.builder_part, 100.0f);
         ImGui::SameLine(0.0f, 12.0f);
         field(tr("Model ID", "模型 ID"), "##builder-model-armor", &state.builder_model_id, 100.0f);
@@ -13383,7 +14830,7 @@ void draw_builder_tab(AppState& state) {
         field(tr("Price", "价格"), "##builder-price-armor", &state.builder_price, 100.0f);
         ImGui::SameLine(0.0f, 12.0f);
         field(tr("Defense (N,N,…)", "防御（N,N,…）"), "##builder-defense", &state.builder_defense, 110.0f, "12,20");
-    } else if (state.builder_type == "weapon") {
+    } else if (type == "weapon") {
         static const char* weapon_kinds[] = {"gs", "ls", "sns", "db", "hammer", "hh", "lance", "gl", "sa", "cb", "ig", "lbg", "hbg", "bow"};
         int kind_index = 0;
         for (int i = 0; i < 14; ++i) if (state.builder_weapon_kind == weapon_kinds[i]) kind_index = i;
@@ -13409,7 +14856,7 @@ void draw_builder_tab(AppState& state) {
         field(tr("Price", "价格"), "##builder-price-weapon", &state.builder_price, 64.0f);
         ImGui::SameLine(0.0f, 10.0f);
         field(tr("Rarity (1..11)", "稀有度 (1..11)"), "##builder-rarity-weapon", &state.builder_rarity, 64.0f);
-    } else {
+    } else if (type == "style") {
         // Style fields (mhgu.style): base/kinds accept CLI values; an empty base
         // omits base and empty kinds means all 14 kinds, so both are always sent.
         field(tr("Base", "基础风格"), "##builder-style-base", &state.builder_style_base, 96.0f, "guild|striker|…|0..5");
@@ -13423,6 +14870,193 @@ void draw_builder_tab(AppState& state) {
         field(tr("Style ID", "风格 ID"), "##builder-style-id", &state.builder_style_id, 84.0f, "10..65535");
         small_hint(tr("Style: no native ID; empty Base = omit base, empty Kinds = all 14 kinds. A static style still needs a non-native weapon bound with style = \"<content-key>\".",
                       "风格：无原生 ID；基础风格留空=省略 base，适用武器留空=全部 14 种。静态风格仍需在同模组的非 native 武器上绑定 style = \"<内容键>\"。"));
+    } else if (type == "town") {
+        // Town: local key + carrier + name are required; --npc and --assets-dir
+        // are optional.  Assets are only pre-checked for presence; no ARC file
+        // is ever created or copied by the CLI or Workbench.
+        field(tr("Town key", "城镇键"), "##builder-town-key", &state.builder_town_key, 140.0f, "my_town");
+        ImGui::SameLine(0.0f, 10.0f);
+        static const char* town_carriers[] = {"1 (Bherna)", "2", "3", "4"};
+        int carrier_index = 0;
+        {
+            const std::string carrier = trim_copy(state.builder_carrier);
+            if (carrier == "2") carrier_index = 1;
+            else if (carrier == "3") carrier_index = 2;
+            else if (carrier == "4") carrier_index = 3;
+        }
+        small_label(tr("Carrier (1..4)", "村庄模板 (1..4)"));
+        ImGui::SameLine(0.0f, 6.0f);
+        ImGui::SetNextItemWidth(112.0f);
+        if (ImGui::Combo("##builder-carrier", &carrier_index, town_carriers, 4)) state.builder_carrier = std::to_string(carrier_index + 1);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s", tr("Retail village template carrier 1..4 (--carrier); 1 = Bherna, 5 = Palico Ranch is rejected by the CLI.",
+                                       "零售村庄模板 carrier 1..4（--carrier）；1 = 贝尔纳，5（随从广场）会被 CLI 拒绝。"));
+        }
+        ImGui::SameLine(0.0f, 12.0f);
+        ImGui::Checkbox(tr("NPC (--npc; needs npc.arc)", "NPC（--npc；需 npc.arc）"), &state.builder_npc);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s", tr("Emit npc = true and redirect the matching NPC archive; npc.arc is then required under the town folder.",
+                                       "输出 npc = true 并重定向匹配的 NPC 归档；此时城镇目录下必须提供 npc.arc。"));
+        }
+        // Row B: assets-dir picker + helper text.
+        const char* assets_label = tr("Town assets dir", "城镇资源目录");
+        const float pick_w = 28.0f;
+        small_label(assets_label);
+        ImGui::SameLine(0.0f, 6.0f);
+        ImGui::SetNextItemWidth(std::max(180.0f, row_w - ui::small_width(assets_label) - pick_w - 20.0f));
+        ImGui::InputTextWithHint("##builder-assets-dir",
+                                 tr("Optional (--assets-dir): mod root / romfs / nativeNX / arc / rtown / town folder",
+                                    "可选（--assets-dir）：模组根 / romfs / nativeNX / arc / rtown / 城镇目录"),
+                                 &state.builder_assets_dir);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s", tr("Directory pre-checked for the private town archives (--assets-dir); presence only, nothing is created or copied. Empty = no pre-check (generation still succeeds with a warning).",
+                                       "用于预检私有城镇归档的目录（--assets-dir）；只查存在性，不创建/复制文件。留空 = 不预检（生成仍成功并给出警告）。"));
+        }
+        ImGui::SameLine(0.0f, 4.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 5));
+        if (ImGui::Button("…##builder-assets-pick", ImVec2(pick_w, row_h))) pick_folder(state, DialogTarget::BuilderAssetsDir);
+        ImGui::PopStyleVar();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Choose the town assets directory to pre-check", "选择要预检的城镇资源目录"));
+        wrapped_hint(tr("Assets dir is presence-only: under <assets-dir>/romfs/nativeNX/arc/rtown/<mod-id>/<key>/ the CLI expects v.arc and a00.arc (plus npc.arc when NPC is on). Accepted roots: mod root, romfs/, nativeNX/, arc/, rtown/, rtown/<mod-id>/ or the town folder itself. Empty = no pre-check: generation still succeeds (rc0) with a warning + README instructions; no ARC file is created or copied.",
+                        "资源目录仅做存在性预检：在 <assets-dir>/romfs/nativeNX/arc/rtown/<mod-id>/<key>/ 下需有 v.arc 与 a00.arc（勾选 NPC 时另需 npc.arc）。可指向模组根、romfs/、nativeNX/、arc/、rtown/、rtown/<mod-id>/ 或城镇目录本身。留空 = 不预检：生成仍成功（rc0）并显示警告与 README 说明；不会创建/复制任何 ARC 文件。"));
+    } else if (type == "quest") {
+        // Quest: --native row (--quest-id/--category/--star/--group + optionals)
+        // or metadata-only (content-id, name, description, category); native-only
+        // fields are disabled and omitted when the checkbox is off.
+        ImGui::Checkbox(tr("Native row (--native)", "原生任务行（--native）"), &state.builder_quest_native);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s", tr("On = emit a native quest row (--quest-id, --category, --star, --group + optional unlock/species/map/start/prowler). Off = metadata-only (--native and native-only flags are omitted).",
+                                       "勾选 = 生成原生任务行（--quest-id、--category、--star、--group + 可选 unlock/species/map/start/prowler）；取消 = 仅元数据（省略 --native 及原生专属参数）。"));
+        }
+        ImGui::SameLine(0.0f, 12.0f);
+        field(tr("Content ID", "内容目录 ID"), "##builder-quest-content-id", &state.builder_content_id, 104.0f, "0x7004");
+        ImGui::SameLine(0.0f, 10.0f);
+        static const char* quest_categories[] = {"village", "hub", "arena", "training", "special_permit"};
+        int category_index = 0;
+        for (int i = 0; i < 5; ++i) if (trim_copy(state.builder_category) == quest_categories[i]) category_index = i;
+        small_label(tr("Category", "分类"));
+        ImGui::SameLine(0.0f, 6.0f);
+        ImGui::SetNextItemWidth(132.0f);
+        if (ImGui::Combo("##builder-category", &category_index, quest_categories, 5)) state.builder_category = quest_categories[category_index];
+        ImGui::BeginDisabled(!state.builder_quest_native);
+        field(tr("Quest ID", "任务 ID"), "##builder-quest-id", &state.builder_quest_id, 116.0f, "11000021");
+        ImGui::SameLine(0.0f, 10.0f);
+        field(tr("Star", "星级"), "##builder-star", &state.builder_star, 60.0f, "1..14");
+        ImGui::SameLine(0.0f, 10.0f);
+        field(tr("Group (A,B,C)", "组（A,B,C）"), "##builder-group", &state.builder_group, 84.0f, "0,0,0");
+        ImGui::SameLine(0.0f, 10.0f);
+        field(tr("Unlock", "解锁"), "##builder-unlock", &state.builder_unlock, 140.0f, "always|locked|mirror:ID");
+        field(tr("Required species", "需求怪物"), "##builder-required-species", &state.builder_required_species, 150.0f, "0x0b39,0x0b3a");
+        ImGui::SameLine(0.0f, 10.0f);
+        field(tr("Required map", "需求地图"), "##builder-required-map", &state.builder_required_map, 64.0f, "28..99");
+        ImGui::SameLine(0.0f, 10.0f);
+        field(tr("Player start area", "玩家起始区域"), "##builder-player-start-area", &state.builder_player_start_area, 58.0f, "0..12");
+        ImGui::SameLine(0.0f, 10.0f);
+        small_label(tr("Prowler (--prowler)", "随从（--prowler）"));
+        ImGui::SameLine(0.0f, 6.0f);
+        ImGui::Checkbox("##builder-prowler", &state.builder_prowler);
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) && !state.builder_quest_native) {
+            ImGui::SetTooltip("%s", tr("Native-only fields are disabled in metadata-only mode (unchecked Native row).",
+                                       "仅元数据模式（未勾选原生任务行）下，原生专属字段被禁用且不会传给 CLI。"));
+        }
+        wrapped_hint(tr("Quest: native row requires quest ID (>= 10000000), category, star (village 1..10, hub 1..7/11..14, arena 0, training 1..3, special_permit 1..18) and group (3 bytes, e.g. 0,0,0); unlock/species/map/start/prowler are optional. Metadata-only mode passes --category as the catalog field and omits all native-only flags.",
+                        "任务：原生任务行必填 quest ID（>= 10000000）、分类、星级（village 1..10、hub 1..7/11..14、arena 0、training 1..3、special_permit 1..18）与 group（3 字节，如 0,0,0）；unlock/species/map/start/prowler 可选。仅元数据模式把 --category 作为目录字段，并省略全部原生专属参数。"));
+    } else if (type == "map") {
+        // Map: native row (--id/--areas/--map-names) or metadata-only.
+        ImGui::Checkbox(tr("Native row (--native)", "原生地图行（--native）"), &state.builder_map_native);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s", tr("On = emit a native map row (--id 28..99, --areas 1..13, optional --map-names). Off = metadata-only (--id/--areas/--map-names are omitted; --id is not a metadata target).",
+                                       "勾选 = 生成原生地图行（--id 28..99、--areas 1..13、可选 --map-names）；取消 = 仅元数据（省略 --id/--areas/--map-names；--id 对仅元数据无效）。"));
+        }
+        ImGui::SameLine(0.0f, 12.0f);
+        field(tr("Content ID", "内容目录 ID"), "##builder-map-content-id", &state.builder_content_id, 104.0f, "0x7003");
+        ImGui::SameLine(0.0f, 10.0f);
+        ImGui::BeginDisabled(!state.builder_map_native);
+        field(tr("Map ID (28..99)", "地图 ID (28..99)"), "##builder-map-id", &state.builder_map_id, 72.0f, "71");
+        ImGui::SameLine(0.0f, 10.0f);
+        field(tr("Areas (1..13)", "区域数 (1..13)"), "##builder-map-areas", &state.builder_areas, 60.0f, "2");
+        ImGui::EndDisabled();
+        const char* map_names_label = tr("Map names JSON (9 slots)", "地图名称 JSON（9 项）");
+        ImGui::BeginDisabled(!state.builder_map_native);
+        field(map_names_label, "##builder-map-names", &state.builder_map_names,
+              std::max(280.0f, row_w - ui::small_width(map_names_label) - 16.0f),
+              tr("[jpn,eng,fre,spa,ger,ita,kor,chT,chS] JSON", "[jpn,eng,fre,spa,ger,ita,kor,chT,chS] JSON"));
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled) && !state.builder_map_native) {
+            ImGui::SetTooltip("%s", tr("Native-only fields are disabled in metadata-only mode (unchecked Native row).",
+                                       "仅元数据模式（未勾选原生地图行）下，原生专属字段被禁用且不会传给 CLI。"));
+        }
+        wrapped_hint(tr("Map: native row needs --id (28..99), --areas (1..13) and a non-empty name; --map-names is optional and must be a JSON array of exactly 9 localized names (jpn,eng,fre,spa,ger,ita,kor,chT,chS; omit to fall back to the map name). Unchecked = metadata-only: --content-id/name/description/content key/locales only.",
+                        "地图：原生地图行必填 --id（28..99）、--areas（1..13）与非空名称；--map-names 可选，且必须是恰好 9 个本地化名称的 JSON 数组（jpn、eng、fre、spa、ger、ita、kor、chT、chS；省略则回退到地图名）。取消勾选 = 仅元数据：只传 --content-id/名称/描述/内容键/多语言。"));
+    } else if (type == "monster") {
+        // Monster: metadata-only declaration (native monster rows are unsupported
+        // by the single-entry builder and stay hand-written).
+        field(tr("Content ID", "内容目录 ID"), "##builder-monster-content-id", &state.builder_content_id, 104.0f, "0x7005");
+        ImGui::SameLine(0.0f, 12.0f);
+        field(tr("Base ID (--meta base_id)", "基础 ID（--meta base_id）"), "##builder-base-id", &state.builder_base_id, 104.0f, "2873");
+        ImGui::SameLine(0.0f, 12.0f);
+        field(tr("Grade (--meta grade, 0..10)", "等级（--meta grade, 0..10）"), "##builder-grade", &state.builder_grade, 72.0f, "4");
+        wrapped_hint(tr("Monster: metadata-only declaration only (mhgu.monster + content_id + base_id/grade metadata). --id is not accepted here: native monster rows are not supported by the builder and remain hand-written (mhgu.native_rows / content batch; see docs/RUNTIME-MODS-MONSTERS.md).",
+                        "怪物：仅生成元数据声明（mhgu.monster + content_id + base_id/grade 元数据）。此处不接受 --id：构建器不支持原生怪物行，仍需手写（mhgu.native_rows / content batch；见 docs/RUNTIME-MODS-MONSTERS.md）。"));
+    } else if (type == "recipe") {
+        // Recipe: metadata-only (kind required); native recipes need `content
+        // batch` with a native weapon, so the form never emits --native/--id.
+        field(tr("Content ID", "内容目录 ID"), "##builder-recipe-content-id", &state.builder_content_id, 104.0f, "0x7010");
+        ImGui::SameLine(0.0f, 12.0f);
+        static const char* recipe_kinds[] = {"shop", "forge", "upgrade", "derive"};
+        int recipe_kind_index = 0;
+        for (int i = 0; i < 4; ++i) if (trim_copy(state.builder_recipe_kind) == recipe_kinds[i]) recipe_kind_index = i;
+        small_label(tr("Kind (--meta kind)", "种类（--meta kind）"));
+        ImGui::SameLine(0.0f, 6.0f);
+        ImGui::SetNextItemWidth(112.0f);
+        if (ImGui::Combo("##builder-recipe-kind", &recipe_kind_index, recipe_kinds, 4)) state.builder_recipe_kind = recipe_kinds[recipe_kind_index];
+        ImGui::SameLine(0.0f, 10.0f);
+        field(tr("Target (--meta target)", "目标（--meta target）"), "##builder-recipe-target", &state.builder_recipe_target, 170.0f, "other:item/x");
+        field(tr("Item (--meta item)", "物品（--meta item）"), "##builder-recipe-item", &state.builder_recipe_item, 84.0f, "5301");
+        ImGui::SameLine(0.0f, 10.0f);
+        field(tr("Materials JSON (--meta materials)", "素材 JSON（--meta materials）"), "##builder-recipe-materials", &state.builder_recipe_materials,
+              std::max(300.0f, row_w - ui::small_width(tr("Materials JSON (--meta materials)", "素材 JSON（--meta materials）")) - 16.0f),
+              tr("[{\"item\": 5301, \"qty\": 2}]", "[{\"item\": 5301, \"qty\": 2}]"));
+        wrapped_hint(tr("Recipe: metadata-only declaration; --meta kind is required (shop, forge, upgrade or derive) with optional target/item/materials JSON. --id is not accepted (not a metadata target); native recipes need `content batch` with a native weapon in the same mod, or hand-written mhgu.recipe(...).",
+                        "配方：仅生成元数据声明；必填 --meta kind（shop、forge、upgrade、derive），可选 target/item/materials JSON。此处不接受 --id（不是元数据目标）；原生配方需在同模组用 `content batch` 搭配原生武器，或手写 mhgu.recipe(...)。"));
+    } else if (type == "amulet") {
+        // Amulet: native bundle JSON file (--amulet-file) + optional local content
+        // key; no --id/--name/--description/--meta.
+        const char* amulet_label = tr("Amulet bundle JSON", "护石包 JSON");
+        const float pick_w = 28.0f;
+        small_label(amulet_label);
+        ImGui::SameLine(0.0f, 6.0f);
+        ImGui::SetNextItemWidth(std::max(220.0f, row_w - ui::small_width(amulet_label) - pick_w - 20.0f));
+        ImGui::InputTextWithHint("##builder-amulet-file", tr("bundle .json path (--amulet-file)", "护石包 .json 路径（--amulet-file）"), &state.builder_amulet_file);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s", tr("JSON bundle {tiers?, skill_pools?, slot_pools?} passed to --amulet-file; tier IDs 11..255 live inside native.tiers[].id. The content key above is a local label only.",
+                                       "传给 --amulet-file 的 JSON 护石包 {tiers?, skill_pools?, slot_pools?}；阶层 ID 11..255 位于 native.tiers[].id。上方内容键仅为本地标签。"));
+        }
+        ImGui::SameLine(0.0f, 4.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 5));
+        if (ImGui::Button("…##builder-amulet-pick", ImVec2(pick_w, row_h))) pick_file_target(state, DialogTarget::BuilderAmuletFile, state.builder_amulet_file);
+        ImGui::PopStyleVar();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Choose the amulet bundle JSON file", "选择护石包 JSON 文件"));
+        wrapped_hint(tr("Amulet: --amulet-file FILE is required; the JSON bundle carries tiers (id 11..255 + name, optional details/price/rarity), skill_pools (pool 0..7 + skill_type/min_value/max_value) and slot_pools (pool 0..3 + 4 probs summing <= 100). No --id/--name/--description/--meta; the content key is a local label only.",
+                        "护石：必填 --amulet-file FILE；JSON 包包含 tiers（id 11..255 + name，可选 details/price/rarity）、skill_pools（pool 0..7 + skill_type/min_value/max_value）与 slot_pools（pool 0..3 + 4 个 probs 之和 <= 100）。不支持 --id/--name/--description/--meta；内容键仅为本地标签。"));
+    } else if (is_preset) {
+        // RM content presets: template XOR preset (+ optional params JSON); the
+        // content key is the preset name; no --id/--name/--description/--meta.
+        const bool effect_preset = type == "effect_preset";
+        field(tr("Template (--template)", "模板（--template）"), "##builder-preset-template", &state.builder_template, 180.0f,
+              effect_preset ? "mhgu:particle" : "mhgu:bladescale");
+        ImGui::SameLine(0.0f, 10.0f);
+        field(tr("or base preset (--preset)", "或基础预设（--preset）"), "##builder-preset-base", &state.builder_preset, 180.0f, "other:base");
+        const char* params_label = tr("Params JSON (--params)", "参数 JSON（--params）");
+        field(params_label, "##builder-preset-params", &state.builder_params,
+              std::max(260.0f, row_w - ui::small_width(params_label) - 16.0f),
+              effect_preset ? "{\"count\": 4}" : "{\"restore\": 8}");
+        wrapped_hint(effect_preset
+                         ? tr("effect_preset: set --template XOR --preset (both or neither = error); optional --params must be a JSON object (no null/empty objects). Builtin templates: mhgu:draw_group, mhgu:material_anim, mhgu:bone_gimmick, mhgu:sound_bank, mhgu:particle. The content key above is the preset name (no --id/--name/--meta).",
+                              "effect_preset：--template 与 --preset 二选一（同时设置或都为空都会报错）；--params 可选且必须是 JSON 对象（不允许 null/空对象）。内置模板：mhgu:draw_group、mhgu:material_anim、mhgu:bone_gimmick、mhgu:sound_bank、mhgu:particle。上方内容键即预设名（不支持 --id/--name/--meta）。")
+                         : tr("trait_preset: set --template XOR --preset (both or neither = error); optional --params must be a JSON object (no null/empty objects). Builtin templates: mhgu:bladescale, mhgu:evade_reload, mhgu:chaotic_affinity, mhgu:deviant_gauge, mhgu:enhanced_close_coating. The content key above is the preset name (no --id/--name/--meta).",
+                              "trait_preset：--template 与 --preset 二选一（同时设置或都为空都会报错）；--params 可选且必须是 JSON 对象（不允许 null/空对象）。内置模板：mhgu:bladescale、mhgu:evade_reload、mhgu:chaotic_affinity、mhgu:deviant_gauge、mhgu:enhanced_close_coating。上方内容键即预设名（不支持 --id/--name/--meta）。"));
     }
     ImGui::Dummy(ImVec2(0.0f, 1.0f));
     const char* generate_label = tr("Generate content mod", "生成内容模组");
@@ -13432,7 +15066,18 @@ void draw_builder_tab(AppState& state) {
     if (ui::primary_button(generate_label, ImVec2(generate_w, ImGui::GetFrameHeight()))) run_content_builder(state);
     ImGui::SameLine(0.0f, 8.0f);
     if (ui::secondary_button(open_label, ImVec2(open_w, ImGui::GetFrameHeight()))) open_path(state, abs_from_cwd(state.builder_dest), "output folder");
-    ui::toolbar_hint(tr("native IDs must not collide with vanilla/other mods; back up saves before testing", "原生 ID 不得与原版/其他模组冲突；测试前备份存档"));
+    if (is_town) {
+        ui::toolbar_hint(tr("towns use local keys (not native IDs); assets are presence-checked only; back up saves before testing",
+                            "城镇使用本地键（非原生 ID）；资源仅做存在性预检；测试前备份存档"));
+    } else if (is_amulet || is_preset) {
+        ui::toolbar_hint(tr("content keys are local labels/preset names; back up saves before testing",
+                            "内容键是本地标签/预设名；测试前备份存档"));
+    } else if (type == "monster" || type == "recipe") {
+        ui::toolbar_hint(tr("metadata-only declarations claim catalog IDs; back up saves before testing",
+                            "仅元数据声明会占用目录 ID；测试前备份存档"));
+    } else {
+        ui::toolbar_hint(tr("native IDs must not collide with vanilla/other mods; back up saves before testing", "原生 ID 不得与原版/其他模组冲突；测试前备份存档"));
+    }
     ImGui::Dummy(ImVec2(0.0f, 1.0f));
     if (state.builder_output.empty()) {
         ui::empty_state(tr("No output yet", "尚未生成内容模组"),
@@ -13442,6 +15087,7 @@ void draw_builder_tab(AppState& state) {
         const float h = std::max(100.0f, ImGui::GetContentRegionAvail().y - 2.0f);
         ascii_code_box("builder-output", state.builder_output, h);
     }
+    ImGui::EndChild();
 }
 
 // --------------------------------------------------------------------------- diagnostics tab UI
@@ -18309,14 +19955,15 @@ void print_usage() {
         "  --agent-probe        open the Agent (AI/MCP) tab and run one read-only `rmtool agent call presets --args '{}' --json` probe on startup (no writes; for screenshots/QA)\n"
         "  --tab NAME|N         start on a detail tab; N is the visual position 0..15 (0 manifest, 1 check, 2 load-plan, 3 audit, 4 inspect, 5 files, 6 locales, 7 builder, 8 pack, 9 catalog, 10 ports, 11 run, 12 diagnostics, 13 release, 14 coexist, 15 agent)\n"
         "                       NAME: manifest check load-plan audit inspect files locales builder pack catalog ports run diagnostics release coexist agent (aliases: ai, mcp)\n"
-        "  --self-test          headless check of catalog + snippet insertion + checks/audit/diagnostics + release review/archive/verify/index/sign/pack-only/index-verify + agent/MCP manifest/config/read-only-probe/write-gate + pack/install/launch/builder + ports forms + editor undo/redo + syntax tokenizer + find/jump/copy helpers (no window; for CI)\n"
+        "  --self-test          headless check of catalog + snippet insertion + checks/audit/diagnostics + release review/archive/verify/index/sign/pack-only/index-verify + agent/MCP manifest/config/read-only-probe/write-gate + pack/install/launch/builder (all content types: item/armor/weapon/style/quest/map/monster/recipe/amulet/effect_preset/trait_preset/town) + ports forms + editor undo/redo + syntax tokenizer + find/jump/copy helpers (no window; for CI)\n"
         "  --self-test-authoring  read-only template and dependency checks; prints `authoring self-test OK: mods=... ready=... templates=... available=... edges=... problems=...`\n"
         "  --load-plan          check all scanned mods (alias: --deps-report)\n"
         "  --graph              start Load plan in the dependency-graph view (`rmtool deps --json <workspace>`; implies --tab load-plan)\n"
         "  --check-report       open Check and validate the selected mod\n"
         "  --templates          open the template gallery\n"
         "  --batch SPEC         preview a batch specification without writing a mod\n"
-        "  --builder-demo TYPE  open Builder with a demo entry prefilled (item|armor|weapon|style; locales / multi-level / style fields; writes nothing until Generate)\n"
+        "  --builder-demo TYPE  open Builder with a demo entry prefilled (item|armor|weapon|style|quest|map|monster|recipe|amulet|effect_preset|trait_preset|town; hyphenated preset aliases accepted; writes nothing until Generate)\n"
+        "  --builder-demo-run   with --builder-demo TYPE: run `rmtool content new` once on startup for the prefilled demo (real generation + rmod_check under the destination; for screenshots/QA)\n"
         "  --self-test-locale   headless read-only locale report + preview (requires locales/en.ini)\n"
         "  --self-test-install  exercise install guards and rollback in an isolated .work fixture\n"
         "  --locale-report      open Locales and run a read-only report on startup\n"
@@ -18789,6 +20436,8 @@ int main(int argc, char** argv) {
     std::string initial_verify_index;
     bool verify_index_flag = false;
     bool agent_probe_flag = false;
+    bool builder_demo_flag = false;
+    bool builder_demo_run = false;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         auto next = [&](std::string& target) {
@@ -18826,10 +20475,15 @@ int main(int argc, char** argv) {
         } else if (arg == "--builder-demo") {
             std::string value;
             if (!next(value)) return 2;
+            builder_demo_flag = true;
             if (!apply_builder_demo(state, lower(value))) {
-                std::fprintf(stderr, "rmworkbench: --builder-demo must be item, armor, weapon or style\n");
+                std::fprintf(stderr,
+                             "rmworkbench: --builder-demo must be item, armor, weapon, style, quest, map, monster, recipe, amulet, "
+                             "effect_preset, trait_preset or town\n");
                 return 2;
             }
+        } else if (arg == "--builder-demo-run") {
+            builder_demo_run = true;
         } else if (arg == "--self-test-locale") {
             test_locale = true;
         } else if (arg == "--self-test-install") {
@@ -19005,6 +20659,10 @@ int main(int argc, char** argv) {
             state.pending_tab = TabLoadPlan;
         }
     }
+    if (builder_demo_run && !builder_demo_flag) {
+        std::fprintf(stderr, "rmworkbench: --builder-demo-run requires --builder-demo TYPE\n");
+        return 2;
+    }
 
     // --file selects a file in the Files tab; without an explicit --tab it also
     // opens the Files tab. --file-preview / --editor-demo act on the active
@@ -19170,6 +20828,10 @@ int main(int argc, char** argv) {
         std::error_code ec;
         if (fs::is_directory(fs::u8path(state.bridge.ports), ec)) run_ports_list(state);
     }
+    // `--builder-demo-run`: run the real `content new` once for the prefill
+    // selected by `--builder-demo TYPE` before the first frame (writes under
+    // the destination, runs rmod_check; screenshots/QA only).
+    if (builder_demo_run) run_content_builder(state);
     // Release demo hooks run before the first frame so the screenshot/QA run
     // shows their results: `--release-use-pack-key-demo` copies the prefilled
     // Pack key/pub paths into --key/--pub; `--release-keygen-demo` runs the
