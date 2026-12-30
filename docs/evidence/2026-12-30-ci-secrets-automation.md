@@ -131,3 +131,7 @@ revoke #2: ok=true action=revoke deleted=[] already_absent=[both] verified=true 
 
 - 合并到 `main`（`703 tests`）后设 `MHGUXX_RELINK=/home/elite/Documents/deepseek-harness/default-workspace/MHGUXX-Relink` 跑 `tests.test_ci_keys tests.test_release_archive tests.test_ci`：**79 tests OK**；全量 `discover`：**703 tests OK（0 skipped）**。`RealReleaseArchiveTest` 在有真实 Relink 检出时通过（此前 agent 环境未设检出路径，仅跳过）。
 - 临时仓库 `MEKCCK/rm-ci-secrets-test` 与 K1/K2 密钥已删除；本文件不含密钥。
+
+## 合并后最终 CI（提交 `dd76f8e`，临时镜像已删）
+
+- `RM tools tests` run **`52764366761`** **6/6 success**（ubuntu/windows × Python 3.10/3.12/3.13；**703 tests**，含 `test_ci_keys` 32 与 `test_release_archive` 23）；`RM Workbench build` run **`52764366804`** **ubuntu+windows success**。

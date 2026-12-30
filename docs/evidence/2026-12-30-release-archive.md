@@ -170,3 +170,7 @@ rmtool: error: --verify-archive cannot be combined with --archive
 
 - 合并到 `main` 后设 `MHGUXX_RELINK=<Relink 检出>` 跑 `tests.test_release_archive`：**23 tests OK（0 skipped）**，`RealReleaseArchiveTest`（真实 `hello-f1` → `release --archive` → verify-archive → 真实 `rmod_pack.py verify` → 重建/SDK 变体）通过；全量 **703 tests OK（0 skipped）**。
 - 真实 SDK 结论已覆盖此前 agent 环境“无 Relink 检出/未实测”的限制；其余限制（`--verify-archive` 不验证签名、确定性范围、Workbench 未接 `--archive`）不变。
+
+## 合并后最终 CI（提交 `dd76f8e`，临时镜像已删）
+
+- `RM tools tests` run **`52764366761`** **6/6 success**（ubuntu/windows × Python 3.10/3.12/3.13；**703 tests**）；`RM Workbench build` run **`52764366804`** **ubuntu+windows success**。

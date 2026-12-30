@@ -128,3 +128,10 @@ QA 运行与断言摘要（`RM_WB_QA=<mode>`，全部 rc0）：
 - **`--find`/`--jump-line`/`--copy-demo` 仅启动时应用一次**：不写文件、不自动保存；`--find` 在编辑模式仅打开查找栏/计数/聚焦查询（不移动编辑器选区），`--jump-line` 在编辑模式会聚焦编辑器定位光标；`--copy-demo` 写剪贴板（离屏/无桌面环境为 SDL 内存剪贴板）。
 - **QA 仅 Linux 离屏 + `-DRM_WB_QA` 构建**：不随默认构建发布；未在真实 Windows/macOS 桌面交互/剪贴板/输入法下验证（`SetKeyboardFocusHere`/`GetInputTextState`/`SetKeyOwner` 为 vendored ImGui 1.92.8 API/内部 API，升级 ImGui 时需复验）；未跑 Windows CI。`--self-test` 的 `ports=6 ...` 已在本机绝对 Monster-Ports 路径验证；`--self-test-authoring` 的 `problems=1` 为 Relink examples 上游新增模组的既有数据问题（见 §4）。
 - 未做：替换（Replace/全部替换）、正则/整词/多文件搜索、查找历史、预览内鼠标选区/复制选区、编辑区实时高亮 overlay、匹配结果列表、跨标签页查找、自动消失 toast 动画、持久化查找状态；均在本批范围外。
+
+## 合并后验证与跨平台 CI（提交 `dd76f8e`，临时镜像 `MEKCCK/rm-tools-ci`，已删）
+
+- 合并 `feat/editor-find` + `feat/ci-secrets` + `feat/release-archive` 后重建 `.work/build-final`：`--self-test`（本地 Relink `090755ba`：20 模组/67 导出）→ `... editor=ok highlight=ok graph=ok find=ok`；`--self-test --ports <abs>` 同 token + `ports=6 ...`；`--self-test-authoring` `mods=20 ready=19 ... problems=1`（`examples/town` 未构建，非本批）；`--self-test-locale/install` 通过；`--tab files --select hello-f1 --file main.lua --find "rm."` 离屏 rc0；`python3 -m unittest discover -s tests` → **703 tests OK（42 skipped）**；`git diff --check` 干净。
+- `RM tools tests` run **`52764366761`**：**6/6 success**（ubuntu/windows × Python 3.10/3.12/3.13；**703 tests**）。
+- `RM Workbench build` run **`52764366804`**：**ubuntu-latest + windows-latest 均 success**（`editor_find.h` + 查找/跳行/复制改动在 MSVC/FetchContent SDL3 上构建 + 自检含 `find=ok`）。
+- 限制：未在真实 Windows/macOS 桌面/剪贴板/输入法下验证查找与复制（仅 CI 构建/自检 + Linux 离屏 QA）；临时仓库已删。
