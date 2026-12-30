@@ -13,6 +13,13 @@ Copy these inputs and validate them from the repository root. `RELINK` must poin
 | [`enabled.txt.example`](enabled.txt.example) | `runtime_mods/enabled.txt` 的启停与顺序：首次出现优先、`# off: id` 禁用、未列出项默认启用并排在后面。<br>Enablement and load-order template: first mention sets priority, `# off: id` disables, unlisted mods stay enabled after listed ones. | `python3 -B -m rmtool load-plan .work/tutorial/rmtool-out`（先 `cp examples/enabled.txt.example .work/tutorial/rmtool-out/enabled.txt`；详见 [教程](../docs/TUTORIAL.md) 第 4 步） |
 | [`tiers-demo/`](tiers-demo/README.md) | 分级依赖与 `provides` 别名：`lib-a`/`lib-b`/`nice` 提供 `shared-lib`/`shared-extra`/`nice-lib` 别名；`user` 用硬依赖 `shared-lib`、`recommends`、`suggests`（缺失 → advisory）、`soft_conflicts`（命中 → advisory）与 `after = shared-extra` 别名。5 个可校验 sibling 模组。<br>Tiered dependencies and `provides` aliases: three provider mods plus a `user` using required/recommends/suggests/soft_conflicts and an aliased `after`; five runnable sibling mods. | `python3 -B -m rmtool deps examples/tiers-demo` · `python3 -B -m rmtool load-plan examples/tiers-demo --json` · `python3 -B -m rmtool check examples/tiers-demo/user --relink "$RELINK"`（advisory 仅 warning；见 [evidence](../docs/evidence/2026-12-30-rmtools-manifest-tiers.md)） |
 
+## 上游 Relink 示例 · Upstream examples
+
+`MHGUXX-Relink` 的 `sdk/runtime-mod/examples/` 除上述可复制输入外，还包含原生/多文件示例项目；本仓库示例不重复拷贝它们：
+
+- 2026-12-31 合并的 **`examples/xianjue-fx/`**（PR #82）是原生 v17 怪物贴身特效示例（烟焰/光、斩龙示例、可选 Windows Vulkan 深度描边、程序化图集与 C 测试；源码 Mulan PSL-2.0，无游戏数据）。这是**构建项目**：`build.py` 用 Zig/Python 构建，产物落到 `examples/xianjue-fx/build/runtime_mods/{xianjue-fx-demo,xianjue-fx-glavenus}`；模板 `examples/xianjue-fx/examples/relink/mod.ini` 的 id 为 `xianjue-fx-demo`、目录名为 `relink` 且不带 DLL，**不能直接作为模组放入 `runtime_mods/`**（源目录 `rmod_check` 报 id mismatch + 缺 `xjfx.dll` 属预期）。
+- 因此在该 upstream 示例根目录上：`rmtool list`（包装上游 `rmod_list`）统计 **20** 个顶层 mod；`rmtool coexist`/Workbench 递归扫描统计 **21**（含上述模板）；`--self-test` 报告 `mods=21`、`--self-test-authoring` `mods=21 ready=19 problems=2`（town 未构建 + xianjue 模板），均属预期且 rc0。详见 [`docs/evidence/2026-12-31-relink-pr82-sync.md`](../docs/evidence/2026-12-31-relink-pr82-sync.md)。
+
 ## 说明 · Notes
 
 - 四个 JSON 都可直接交给 `content batch SPEC --out DIR [--json]`；成功时生成 `DIR/<mod_id>/`，内含 `mod.ini`、`main.lua`、`lib/{mhgu,content,registry}.lua`、`README.md`，并已运行 `rmod_check`。

@@ -23,6 +23,10 @@
 - Relink 侧独立验证：`make ci`（`test-runtime-mod` 2650×2、native-ABI v17/992B、docs-links、license-bundle）与 `test-gu-content`。
 - 真实上游对照：Relink `090755ba`/`03aa086a`（20 examples、67 exports/195 WASM imports/193 lua API）；`rmod_check` 0/0、`mhgu.lua` mock host（Lua 5.5.1 & LuaJIT）；`ci` 真实临时仓库已删。
 
+### 上游同步（2026-12-31）
+
+- Relink PR #82 `xianjue-fx` 原生怪物贴身特效示例合并（`34caff4e`）；工具无需改代码，`catalog` 计数不变（67 exports / 195 wasm_imports / 193 lua_api），递归示例 21（20 顶层 + 构建模板）、Workbench `--self-test` `mods=21`、`--self-test-authoring` `mods=21 ready=19 ... problems=2`；证据 `docs/evidence/2026-12-31-relink-pr82-sync.md`。
+
 ### 已知限制
 
 见 `README.md`「后续计划」与 `docs/ROADMAP.md`「仍待做」：Windows/macOS 真机交互、`--with-index`/签名归档 UI、town native 旅行 UI/Workbench 表单、`item` 绑定（后端不支持）、模板 provider、原生 monster/独立 controller、真实游戏内验收等。
