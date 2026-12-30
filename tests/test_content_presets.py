@@ -346,10 +346,10 @@ class PresetBuilderTest(unittest.TestCase):
             ("takes template/preset/params fields, not native", dict(ctype="effect_preset", template="mhgu:particle", native={"x": 1})),
             ("--id is not used for effect_preset", dict(ctype="effect_preset", template="mhgu:particle", native_id=1)),
             ("--custom/--controller/--moves/--hunter-arts/--motion-banks/--sync are only valid with --type style", dict(ctype="effect_preset", template="mhgu:particle", controller="stock")),
-            ("--effects/--traits are only valid with --type armor", dict(ctype="effect_preset", template="mhgu:particle", effects=["kit:x"])),
+            ("--effects/--traits are only valid with --type armor or --type weapon", dict(ctype="effect_preset", template="mhgu:particle", effects=["kit:x"])),
             ("--template/--preset/--params are only valid with --type effect_preset or --type trait_preset", dict(ctype="item", native_id=5301, name="Seal", template="mhgu:particle")),
             ("--template/--preset/--params are only valid with --type effect_preset or --type trait_preset", dict(ctype="quest", name="Q", metadata={"kind": "forge"}, template="mhgu:particle")),
-            ("--effects/--traits are only valid with --type armor", dict(ctype="weapon", native_id=31001, name="W", effects=["kit:x"])),
+            ("--effects/--traits are not supported for item", dict(ctype="item", native_id=5301, name="Seal", effects=["kit:x"])),
         ]
         for needle, kwargs in cases:
             with self.subTest(needle=needle, kwargs=kwargs):
@@ -717,7 +717,7 @@ class PresetBuilderTest(unittest.TestCase):
              "builtin effect template, not a trait template"),
             (["content", "new", "x", "--type", "item", "--id", "5301", "--name", "Seal", "--effects", "kit:spark",
               "--dest", str(self.dest), "--relink", str(self.relink_root)],
-             "--effects/--traits are only valid with --type armor"),
+             "--effects/--traits are not supported for item"),
             (["content", "new", "x", "--type", "armor", "--id", "1401", "--name", "Helm", "--traits", "kit:a,,kit:b",
               "--dest", str(self.dest), "--relink", str(self.relink_root)],
              "has an empty value in comma-separated list"),

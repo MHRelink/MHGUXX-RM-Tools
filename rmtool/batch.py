@@ -41,9 +41,12 @@ _LEVEL_FIELDS = {
     "kire_level": "kire_levels", "slots": "slots", "affinity": "affinities",
 }
 _FIELDS = {
-    "item": {"icon_type", "rarity", "sell_price", "max_carry"},
+    # ``effects``/``traits`` are accepted by the field checker so the builder can
+    # report the schema-specific "item has no bindings" error (backend JsonItemEntry
+    # has deny_unknown_fields and no effects/traits; items are not equipment targets).
+    "item": {"icon_type", "rarity", "sell_price", "max_carry", "effects", "traits"},
     "armor": {"part", "model_id", "price", "defense", "shop", "effects", "traits"},
-    "weapon": {"weapon_kind", "model_id", "price", "rarity"} | set(_LEVEL_FIELDS),
+    "weapon": {"weapon_kind", "model_id", "price", "rarity", "effects", "traits"} | set(_LEVEL_FIELDS),
 }
 
 #: Native bundle/preset entry types: no native integer ID, no catalog metadata.
@@ -108,7 +111,9 @@ def add_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentParse
             "(builtin mhgu:* templates or provider mod names); optional non-empty params object; multiple entries merge "
             "into one effect_presets/trait_presets map. Armor entries accept optional effects/traits arrays of "
             "preset/template name strings or {template, preset, params} objects (effect strings are presets; trait "
-            "strings are trait presets first, then templates)."
+            "strings are trait presets first, then templates); native weapon entries also accept effects/traits "
+            "(emitted on a raw weapons row via mhgu.native_rows, with inline weapon_piece claim/content_meta); item "
+            "entries reject effects/traits (GU JsonItemEntry has no binding fields and items are not equipment targets)."
         ),
     )
     parser.add_argument(

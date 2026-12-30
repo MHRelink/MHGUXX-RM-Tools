@@ -630,11 +630,18 @@ def cmd_content_new(args: argparse.Namespace) -> int:
                 raise content_mod.ContentError(
                     "--template/--preset/--params are only valid with --type effect_preset or --type trait_preset"
                 )
-        if ctype == "armor":
+        if ctype in ("armor", "weapon"):
             effects_arg = _parse_name_list("--effects", args.effects)
             traits_arg = _parse_name_list("--traits", args.traits)
         elif args.effects is not None or args.traits is not None:
-            raise content_mod.ContentError("--effects/--traits are only valid with --type armor")
+            if ctype == "item":
+                raise content_mod.ContentError(
+                    "--effects/--traits are not supported for item: the GU item manifest (`runtime/gu/src/item/manifest.rs` "
+                    "`JsonItemEntry`) has `deny_unknown_fields` and no `effects`/`traits` fields, and items are not equipment "
+                    "binding targets (`EquipmentTarget` covers weapon/armor); bind presets/templates on a native `armor` or "
+                    "`weapon` row instead"
+                )
+            raise content_mod.ContentError("--effects/--traits are only valid with --type armor or --type weapon")
         if ctype in content_mod.METADATA_TYPES:
             native_id_arg = None
             if args.native:
@@ -1542,10 +1549,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--params", metavar="JSON",
                    help="effect_preset/trait_preset: optional JSON object of template parameters (no null/empty objects; numbers within +/-4294967295)")
     p.add_argument("--effects", metavar="NAME[,NAME...]",
-                   help="armor: comma-separated effect binding names emitted in the native row's effects[] (bare names are effect preset refs; "
-                        "use `content batch` JSON for detailed {template, preset, params} bindings)")
+                   help="armor or native weapon: comma-separated effect binding names emitted in the native row's effects[] (bare names are "
+                        "effect preset refs; use `content batch` JSON for detailed {template, preset, params} bindings). Not supported for "
+                        "item (GU JsonItemEntry has no effects/traits fields and items are not equipment targets)")
     p.add_argument("--traits", metavar="NAME[,NAME...]",
-                   help="armor: comma-separated trait binding names emitted in the native row's traits[] (Auto: trait preset first, then template, e.g. mhgu:bladescale)")
+                   help="armor or native weapon: comma-separated trait binding names emitted in the native row's traits[] (Auto: trait preset "
+                        "first, then template, e.g. mhgu:bladescale); native weapons are emitted as raw `weapons` rows via mhgu.native_rows")
     p.add_argument("--content-id", dest="content_id", type=_auto_int, default=None, metavar="ID",
                    help="metadata/native quest/map/monster/recipe: catalog content_id 0x100..0xffff (auto-allocated 0x7000..0xffff when omitted)")
     p.add_argument("--meta", action="append", default=[], metavar="KEY=VALUE",

@@ -397,7 +397,7 @@ class AmuletBuilderTest(unittest.TestCase):
             ("top-level name/description/locales are not used", dict(ctype="amulet", native=_bundle(), name_locales={"en": "X"})),
             ("--id is not a native row ID for amulet", dict(ctype="amulet", native=_bundle(), native_id=15)),
             ("--custom/--controller/--moves/--hunter-arts/--motion-banks/--sync are only valid with --type style", dict(ctype="amulet", native=_bundle(), controller="stock")),
-            ("--effects/--traits are only valid with --type armor", dict(ctype="amulet", native=_bundle(), effects=["kit:x"])),
+            ("--effects/--traits are only valid with --type armor or --type weapon", dict(ctype="amulet", native=_bundle(), effects=["kit:x"])),
             ("--template/--preset/--params are only valid with --type effect_preset or --type trait_preset", dict(ctype="amulet", native=_bundle(), template="mhgu:particle")),
         ]
         for needle, kwargs in cases:
