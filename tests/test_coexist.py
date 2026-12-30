@@ -1462,8 +1462,14 @@ class RealCheckoutCoexistTest(unittest.TestCase):
         report = coexist.scan(self.examples)
         self.assertIs(report["ok"], True)
         self.assertEqual(report["errors"], [])
-        self.assertEqual(report["roots"], [str(self.examples.resolve())])
-        self.assertEqual(report["rm"]["dirs"], [str(self.examples.resolve())])
+        root = str(self.examples.resolve())
+        self.assertEqual(report["roots"], [root])
+        # Nested example projects (e.g. PR #82 xianjue-fx/examples/relink build
+        # template) are recursive scan targets too; the root dir must come first
+        # and every reported dir must live under it.
+        self.assertEqual(report["rm"]["dirs"][0], root)
+        for directory in report["rm"]["dirs"]:
+            self.assertTrue(directory == root or directory.startswith(root + os.sep), directory)
         self.assertGreaterEqual(report["rm"]["count"], 19)
         by_id = {mod["id"]: mod for mod in report["rm"]["mods"]}
         for mod_id, kind in (

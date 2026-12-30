@@ -32,3 +32,10 @@
 
 - RM-Tools：本证据与文档同步（commit 见 `git log -- docs/evidence/2026-12-31-relink-pr82-sync.md`）；公开仓库 `main`，Actions 随 push 运行。
 - Relink：`34caff4e`（PR #82 merge）、`90125369`（HAP 许可同步修复，`make ci` 恢复 rc0）、`16729a9e`（PR #82 证据/文档，docs 109/0）。
+
+## 5. 真实检出测试回归与修复（`tests/test_coexist.py`）
+
+- 合并 PR #82 后首次 `MHGUXX_RELINK=<Relink> python3 -m unittest discover -s tests`：`Ran 727 tests ... FAILED (failures=1)` —— `test_coexist.RealCheckoutCoexistTest.test_real_examples_are_rm_only` 原断言 `report["rm"]["dirs"] == [examples]`，而 PR #82 新增的 `xianjue-fx/examples/relink` 模板使递归扫描多出 `examples/xianjue-fx/examples` 目录（`rm=21`）。
+- 修复：断言改为“根目录必须最先出现，且每个 `rm.dirs` 目录都在 examples 根之下”（允许嵌套示例项目目录；不改变 `coexist` 递归语义）。同时保留 `count >= 19`、样例 id/kind 校验。
+- 复验：`MHGUXX_RELINK=... python3 -m unittest discover -s tests` → **Ran 727 tests ... OK**（0 skipped）；默认（无 Relink）→ **Ran 727 tests ... OK (skipped=46)**；`git diff --check` 干净。修复提交见 `git log -- tests/test_coexist.py`。
+- 说明：真实 `rmod_check` 可选测试仍跳过 `xianjue-fx` 模板（其源目录预期 2 error；构建产物 0/0 由作者验证）；`coexist`/Workbench 仍递归纳入该模板（21），`list`/`load-plan` 仍按上游顶层语义（20）。
