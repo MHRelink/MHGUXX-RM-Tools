@@ -45,6 +45,7 @@
 #include "deps_panel.h"
 #include "create_panel.h"
 #include "install.h"
+#include "ui_theme.h"
 
 namespace fs = std::filesystem;
 using nlohmann::json;
@@ -82,6 +83,68 @@ std::string pick_cjk_font() {
     return {};
 }
 
+std::string pick_first_font(const char* env_name, std::initializer_list<const char*> candidates) {
+    if (env_name) {
+        if (const auto env = rmwb::env_value(env_name); !env.empty()) {
+            std::error_code ec;
+            if (fs::is_regular_file(fs::u8path(env), ec)) return env;
+        }
+    }
+    for (const char* path : candidates) {
+        std::error_code ec;
+        if (fs::is_regular_file(path, ec)) return path;
+    }
+    return {};
+}
+
+std::string pick_bold_font() {
+    return pick_first_font("RM_WORKBENCH_FONT_BOLD", {
+#ifdef _WIN32
+        "C:/Windows/Fonts/msyhbd.ttc", "C:/Windows/Fonts/segoeuib.ttf", "C:/Windows/Fonts/seguisb.ttf", "C:/Windows/Fonts/simhei.ttf",
+#elif defined(__APPLE__)
+        "/System/Library/Fonts/PingFang.ttc", "/System/Library/Fonts/STHeiti Medium.ttc",
+#else
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Medium.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
+#endif
+    });
+}
+
+std::string pick_mono_font() {
+    return pick_first_font("RM_WORKBENCH_FONT_MONO", {
+#ifdef _WIN32
+        "C:/Windows/Fonts/consola.ttf", "C:/Windows/Fonts/cour.ttf",
+#elif defined(__APPLE__)
+        "/System/Library/Fonts/Menlo.ttc", "/System/Library/Fonts/SFNSMono.ttf",
+#else
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+#endif
+    });
+}
+
+std::string pick_latin_font(bool bold) {
+    return pick_first_font(bold ? "RM_WORKBENCH_FONT_BOLD" : "RM_WORKBENCH_FONT_LATIN", {
+#ifdef _WIN32
+        bold ? "C:/Windows/Fonts/segoeuib.ttf" : "C:/Windows/Fonts/segoeui.ttf",
+#elif defined(__APPLE__)
+        bold ? "/System/Library/Fonts/SFNS.ttf" : "/System/Library/Fonts/SFNS.ttf",
+#else
+        bold ? "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" : "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        bold ? "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf" : "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+        bold ? "/usr/share/fonts/liberation/LiberationSans-Bold.ttf" : "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+#endif
+    });
+}
+
 // Detail-tab IDs in visual order.  The numeric value is both the internal tab
 // id and the visual position in the tab bar, so `--tab N`, the docs and the
 // rendered tab order always agree.  Keep this in sync with draw_ui().
@@ -111,6 +174,7 @@ struct AppState {
     int selected = -1;
     std::string manifest_text;
     std::string catalog_search;
+    std::string mod_filter;
     int catalog_section = 0;
     json catalog;
     bool catalog_loaded = false;
@@ -266,6 +330,14 @@ struct AppState {
     std::string log;
     std::string status = "ready";
     bool scroll_log = false;
+    bool log_collapsed = false;
+    // Transient UI-only state (never touches CLI/JSON semantics).
+    int path_edit = 0;  // 0 none, 1 workspace, 2 Relink (topbar click-to-edit)
+    bool path_focus = false;
+    int sidebar_last_selected = -2;
+    std::string sidebar_last_filter;
+    bool scroll_mods = false;
+    bool theme_pending = false;
 };
 
 const char* kCatalogSections[] = {"All", "hooks", "events", "exports", "wasm_imports", "lua_api", "manifest", "content_fields"};
@@ -491,6 +563,83 @@ void append_log(AppState& state, const std::string& text) {
     state.scroll_log = true;
 }
 
+// Design-system typography: 17px CJK/Latin body, 19.5px bold headings, 15.5px
+// medium labels/tabs, 13.5px captions and a 13.5px monospace font for log/path/
+// raw code output (ASCII mono + common CJK merged when a CJK font is active).
+// --no-cjk-font / missing CJK fonts fall back to Latin fonts or ImGui's
+// built-in vector font, keeping the UI fully usable.
+void load_ui_fonts(AppState& state, bool no_cjk_font) {
+    ImGuiIO& io = ImGui::GetIO();
+    const ImWchar* cjk_full = io.Fonts->GetGlyphRangesChineseFull();
+    const ImWchar* cjk_common = io.Fonts->GetGlyphRangesChineseSimplifiedCommon();
+    std::string cjk_path = state.cjk_font;
+    std::error_code ec;
+    if (!cjk_path.empty() && !fs::is_regular_file(fs::u8path(cjk_path), ec)) cjk_path.clear();
+    if (cjk_path.empty() && !no_cjk_font) cjk_path = pick_cjk_font();
+
+    if (!cjk_path.empty()) {
+        ImFont* base = io.Fonts->AddFontFromFileTTF(cjk_path.c_str(), 17.0f, nullptr, cjk_full);
+        if (base) {
+            g_cjk = true;
+            ui::g_font_base = base;
+            append_log(state, "[ui] CJK font: " + cjk_path);
+        } else {
+            append_log(state, "[ui] failed to load CJK font, using default: " + cjk_path);
+        }
+    }
+    std::string latin_regular;
+    if (!ui::g_font_base) {
+        latin_regular = pick_latin_font(false);
+        if (!latin_regular.empty()) ui::g_font_base = io.Fonts->AddFontFromFileTTF(latin_regular.c_str(), 17.0f);
+        if (!ui::g_font_base) ui::g_font_base = io.Fonts->AddFontDefaultVector();
+        if (!ui::g_font_base) io.Fonts->AddFontDefault();
+        if (!ui::g_font_base && !io.Fonts->Fonts.empty()) ui::g_font_base = io.Fonts->Fonts[0];
+    }
+    if (g_cjk) {
+        // Bold headings only carry UI text (full range would add ~7M atlas px);
+        // the common range covers every heading/label and keeps the atlas small.
+        const std::string bold_path = pick_bold_font();
+        if (!bold_path.empty())
+            ui::g_font_bold = io.Fonts->AddFontFromFileTTF(bold_path.c_str(), 19.5f, nullptr, cjk_common);
+        if (!ui::g_font_bold) ui::g_font_bold = ui::g_font_base;
+        ui::g_font_tab = io.Fonts->AddFontFromFileTTF(cjk_path.c_str(), 15.5f, nullptr, cjk_common);
+        if (!ui::g_font_tab) ui::g_font_tab = ui::g_font_base;
+        ui::g_font_small = io.Fonts->AddFontFromFileTTF(cjk_path.c_str(), 13.5f, nullptr, cjk_common);
+        if (!ui::g_font_small) ui::g_font_small = ui::g_font_base;
+        const std::string mono_path = pick_mono_font();
+        if (!mono_path.empty()) {
+            ui::g_font_mono = io.Fonts->AddFontFromFileTTF(mono_path.c_str(), 13.5f);
+            if (ui::g_font_mono) {
+                ImFontConfig merge_cfg;
+                merge_cfg.MergeMode = true;
+                merge_cfg.GlyphMinAdvanceX = 0.0f;
+                io.Fonts->AddFontFromFileTTF(cjk_path.c_str(), 13.5f, &merge_cfg, cjk_common);
+            }
+        }
+        if (!ui::g_font_mono) ui::g_font_mono = ui::g_font_small;
+    } else {
+        const std::string bold_path = pick_latin_font(true);
+        if (!bold_path.empty())
+            ui::g_font_bold = io.Fonts->AddFontFromFileTTF(bold_path.c_str(), 19.5f);
+        if (!ui::g_font_bold) ui::g_font_bold = ui::g_font_base;
+        if (!latin_regular.empty())
+            ui::g_font_tab = io.Fonts->AddFontFromFileTTF(latin_regular.c_str(), 15.5f);
+        if (!ui::g_font_tab) ui::g_font_tab = ui::g_font_base;
+        if (!latin_regular.empty())
+            ui::g_font_small = io.Fonts->AddFontFromFileTTF(latin_regular.c_str(), 13.5f);
+        if (!ui::g_font_small) ui::g_font_small = ui::g_font_base;
+        const std::string mono_path = pick_mono_font();
+        if (!mono_path.empty()) ui::g_font_mono = io.Fonts->AddFontFromFileTTF(mono_path.c_str(), 13.5f);
+        if (!ui::g_font_mono) ui::g_font_mono = ui::g_font_small;
+    }
+    // Guarantee every typography handle is usable (the fallback chain above
+    // keeps --no-cjk-font and missing-font hosts fully functional).
+    if (!ui::g_font_bold) ui::g_font_bold = ui::g_font_base;
+    if (!ui::g_font_tab) ui::g_font_tab = ui::g_font_base;
+    if (!ui::g_font_small) ui::g_font_small = ui::g_font_base;
+    if (!ui::g_font_mono) ui::g_font_mono = ui::g_font_small;
+}
+
 std::string clip_output(const std::string& text, size_t limit = 1200) {
     if (text.size() <= limit) return text;
     return text.substr(0, limit) + "\n... (truncated)";
@@ -498,10 +647,16 @@ std::string clip_output(const std::string& text, size_t limit = 1200) {
 
 // --------------------------------------------------------------------------- mod scanning / commands
 
-std::string mod_display_name(const std::string& path) {
+struct ModRowInfo {
+    std::string id;
+    std::string kind;
+    std::string name;
+};
+
+ModRowInfo mod_row_info(const std::string& path) {
     fs::path dir = fs::u8path(path);
     std::string text = read_text_file(dir / "mod.ini");
-    std::string id, kind, name;
+    ModRowInfo info;
     std::istringstream in(text);
     std::string line;
     while (std::getline(in, line)) {
@@ -519,14 +674,19 @@ std::string mod_display_name(const std::string& path) {
         };
         trim(key);
         trim(value);
-        if (key == "id") id = value;
-        else if (key == "kind") kind = value;
-        else if (key == "name") name = value;
+        if (key == "id") info.id = value;
+        else if (key == "kind") info.kind = value;
+        else if (key == "name") info.name = value;
     }
-    if (id.empty()) id = dir.filename().u8string();
-    std::string label = id;
-    if (!kind.empty()) label += " [" + kind + "]";
-    if (!name.empty() && name != id) label += " - " + name;
+    if (info.id.empty()) info.id = dir.filename().u8string();
+    return info;
+}
+
+std::string mod_display_name(const std::string& path) {
+    const ModRowInfo info = mod_row_info(path);
+    std::string label = info.id;
+    if (!info.kind.empty()) label += " [" + info.kind + "]";
+    if (!info.name.empty() && info.name != info.id) label += " - " + info.name;
     return label;
 }
 
@@ -4294,33 +4454,195 @@ const char* item_text(const json& item, std::string& storage) {
     return "?";
 }
 
+// --------------------------------------------------------------------------- shared UI helpers
+
+bool text_is_ascii(const std::string& text) {
+    for (const unsigned char c : text) {
+        if (c >= 0x80) return false;
+    }
+    return true;
+}
+
+// Classify a free-form state.status string for status pills (topbar + inline).
+ImVec4 status_color(const std::string& status) {
+    const std::string s = lower(status);
+    auto has = [&](const char* needle) { return s.find(needle) != std::string::npos; };
+    if (has("fail") || has("error") || has("invalid") || has("reject") || has("required") || has("not found") || has("not set") ||
+        has("unavailable") || has("missing") || has("parse error") || has("no mod selected") || has("nothing to copy") || has("unmatched"))
+        return ui::g_pal.err;
+    if (has("issue") || has("warning") || has("pending") || has("cancelled") || has("empty"))
+        return ui::g_pal.warn;
+    if (has("ok") || has("ready") || has("complete") || has("loaded") || has("saved") || has("scanned") || has("copied") || has("inserted") ||
+        has("filled") || has("written") || has("launched") || has("opened") || has("refreshed") || has("selected") || has("modules") ||
+        has("command"))
+        return ui::g_pal.ok;
+    return ui::g_pal.info;
+}
+
+// Human-readable status pill text; unknown statuses stay as-is (tooltip always
+// shows the raw state.status token used by logs/tests).
+std::string status_label(const std::string& status) {
+    if (!g_cjk) return status;
+    static const std::pair<const char*, const char*> kExact[] = {
+        {"ready", "就绪"},
+        {"catalog loaded", "目录已加载"},
+        {"catalog failed", "目录加载失败"},
+        {"check OK", "检查通过"},
+        {"check reported errors", "检查发现错误"},
+        {"inspect OK", "体检通过"},
+        {"inspect reported errors", "体检发现错误"},
+        {"audit complete", "审计完成"},
+        {"deps OK", "依赖检查通过"},
+        {"deps reported issues", "依赖发现问题"},
+        {"deps failed", "依赖检查失败"},
+        {"diagnostics refreshed", "诊断已刷新"},
+        {"release review OK", "发布检查通过"},
+        {"release review found issues", "发布检查发现问题"},
+        {"release review failed", "发布检查失败"},
+        {"release summary copied", "发布摘要已复制"},
+        {"index OK", "索引生成成功"},
+        {"install OK", "安装成功"},
+        {"install dry-run OK", "安装预检通过"},
+        {"ci preview OK", "CI 预览成功"},
+        {"ci workflow written", "CI 工作流已写入"},
+        {"keygen OK", "密钥生成成功"},
+        {"Relink launched", "已启动 Relink"},
+        {"snippet copied", "片段已复制"},
+        {"path selected", "已选择路径"},
+        {"workspace not found", "工作区不存在"},
+        {"no editable file selected", "未选择可编辑文件"},
+        {"file save failed", "文件保存失败"},
+        {"file save OK", "文件已保存"},
+        {"mods reloaded", "模组已重新加载"},
+        {"catalog refreshed", "目录已刷新"},
+        {"locale fill dry-run complete", "本地化补全预览完成"},
+        {"locale fill (write) failed", "本地化补全写入失败"},
+        {"explain check OK", "错误解释检查通过"},
+        {"explain reported errors", "错误解释发现错误"},
+        {"locale report OK", "本地化报告通过"},
+        {"locale report found issues", "本地化报告发现问题"},
+        {"ports command OK", "移植命令执行成功"},
+        {"ports command failed", "移植命令执行失败"},
+    };
+    for (const auto& [en, zh] : kExact) {
+        if (status == en) return zh;
+    }
+    if (status.rfind("scanned ", 0) == 0) {
+        std::string n = status.substr(8);
+        const auto pos = n.find(" mod(s)");
+        if (pos != std::string::npos) n = n.substr(0, pos);
+        return "已扫描 " + n + " 个模组";
+    }
+    if (status.rfind("ports modules: ", 0) == 0) return "已加载 " + status.substr(15) + " 个移植模块";
+    if (status.rfind("saved ", 0) == 0) return "已保存 " + status.substr(6);
+    if (status.rfind("opened ", 0) == 0) return "已打开 " + status.substr(7);
+    if (status.rfind("inserted into ", 0) == 0) return "已插入 " + status.substr(14);
+    if (status.rfind("build command filled", 0) == 0) return "已生成构建命令";
+    if (status.rfind("menu command filled", 0) == 0) return "已生成菜单命令";
+    if (status.rfind("map-port command filled", 0) == 0) return "已生成地图移植命令";
+    return status;
+}
+
+// Localized risk word for display; raw risk tokens (low/medium/high) remain in
+// JSON, logs and the release summary text.
+std::string risk_name(const std::string& risk) {
+    if (!g_cjk) return risk.empty() ? "?" : risk;
+    if (risk == "low") return "低";
+    if (risk == "medium") return "中";
+    if (risk == "high") return "高";
+    return risk.empty() ? "?" : risk;
+}
+
+// Pill + muted inline detail on one row (status summaries in tab bodies).
+void status_row(const char* pill_text, const ImVec4& color, const char* detail = nullptr) {
+    ui::pill(pill_text, color, true);
+    if (detail && *detail) {
+        ImGui::SameLine(0.0f, 8.0f);
+        const float offset = std::max(0.0f, (ui::font_size(ui::small_font()) + 6.0f - ui::font_size(ui::body_font())) * 0.5f);
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + offset);
+        ImGui::TextDisabled("%s", detail);
+    }
+}
+
+// Small "no result yet" hint inside result panes.
+void not_run_hint(const char* title, const char* hint) {
+    ui::empty_state(title, hint);
+}
+
+// Optional, compact secondary hints under a tab's toolbar.
+void small_hint(const char* text) {
+    ui::push_font(ui::small_font());
+    ImGui::TextDisabled("%s", text);
+    ui::pop_font(ui::small_font());
+}
+
+// Draw a result text block in the monospace code box (mono only when ASCII so
+// CJK content in read-only files can never hit missing glyphs).
+void ascii_code_box(const char* id, const std::string& text, float height) {
+    ui::box_begin(id, height, text_is_ascii(text));
+    ImGui::TextUnformatted(text.c_str());
+    ui::box_end();
+}
+
 void draw_catalog_items(AppState& state) {
     if (!run_catalog(state, false)) {
-        ImGui::TextWrapped("%s", tr("Catalog unavailable. Set the Relink path and press Reload.", "目录不可用；请填写 Relink 路径并点击“重新加载”。"));
+        ui::empty_state(tr("Catalog unavailable", "目录不可用"),
+                        tr("Set the Relink path and press Reload, or press Refresh catalog to load `rmtool catalog --json`.",
+                           "请填写 Relink 路径并点击「重新加载」，或点击「刷新目录」加载 `rmtool catalog --json`。"));
         return;
     }
-    ImGui::SetNextItemWidth(240);
-    ImGui::InputTextWithHint("##catalog-search", tr("search names/fields...", "搜索名称/字段..."), &state.catalog_search);
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(150);
+    ImGuiStyle& style = ImGui::GetStyle();
+    const float row_x = ImGui::GetCursorScreenPos().x;
+    const float row_y = ImGui::GetCursorScreenPos().y;
+    const float row_w = ImGui::GetContentRegionAvail().x;
+    const float row_h = ImGui::GetFrameHeight();
+    const char* refresh_label = tr("Refresh catalog", "刷新目录");
+    const float refresh_w = ui::button_width(refresh_label);
+    const float combo_w = 140.0f;
+    const float search_w = std::max(140.0f, row_w - combo_w - refresh_w - 24.0f);
+    ImGui::SetCursorScreenPos(ImVec2(row_x, row_y));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(30, 5));
+    ImGui::SetNextItemWidth(search_w);
+    ImGui::InputTextWithHint("##catalog-search", tr("Search names / fields…", "搜索名称 / 字段…"), &state.catalog_search);
+    ImGui::PopStyleVar();
+    {
+        const ImVec2 rmin = ImGui::GetItemRectMin();
+        const ImVec2 rmax = ImGui::GetItemRectMax();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const ImVec2 c(rmin.x + 14.0f, (rmin.y + rmax.y) * 0.5f - 1.0f);
+        const ImU32 mc = ImGui::GetColorU32(ui::g_pal.muted);
+        dl->AddCircle(c, 4.2f, mc, 12, 1.5f);
+        dl->AddLine(ImVec2(c.x + 3.0f, c.y + 3.0f), ImVec2(c.x + 6.5f, c.y + 6.5f), mc, 1.5f);
+    }
+    ImGui::SetCursorScreenPos(ImVec2(row_x + search_w + 8.0f, row_y));
+    ImGui::SetNextItemWidth(combo_w);
     ImGui::Combo("##catalog-section", &state.catalog_section, kCatalogSections, IM_ARRAYSIZE(kCatalogSections));
-    ImGui::SameLine();
-    if (ImGui::Button(tr("Refresh catalog", "刷新目录"))) run_catalog(state, true);
-    ImGui::SameLine();
-    ImGui::TextDisabled(tr("hooks %zu | events %zu | exports %zu | imports %zu | lua %zu", "hooks %zu | events %zu | exports %zu | imports %zu | lua %zu"),
-                        state.catalog["hooks"].size(), state.catalog["events"].size(), state.catalog["exports"].size(),
-                        state.catalog["wasm_imports"].size(), state.catalog["lua_api"].size());
+    ImGui::SetCursorScreenPos(ImVec2(row_x + row_w - refresh_w, row_y));
+    if (ui::secondary_button(refresh_label, ImVec2(refresh_w, row_h))) run_catalog(state, true);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Reload `rmtool catalog --json` from the Relink checkout", "从 Relink 检出重新加载 `rmtool catalog --json`"));
+    ImGui::SetCursorScreenPos(ImVec2(row_x, row_y + row_h + style.ItemSpacing.y));
+    {
+        ui::push_font(ui::small_font());
+        ImGui::TextDisabled(tr("hooks %zu · events %zu · exports %zu · imports %zu · lua_api %zu · manifest %zu · content_fields %zu",
+                               "hooks %zu · events %zu · exports %zu · imports %zu · lua_api %zu · manifest %zu · content_fields %zu"),
+                           state.catalog["hooks"].size(), state.catalog["events"].size(), state.catalog["exports"].size(), state.catalog["wasm_imports"].size(),
+                           state.catalog["lua_api"].size(), state.catalog["manifest"].size(), state.catalog["content_fields"].size());
+        ui::pop_font(ui::small_font());
+    }
+    ImGui::Dummy(ImVec2(0.0f, 1.0f));
 
     const std::string needle = lower(state.catalog_search);
     const bool all = state.catalog_section == 0;
     const std::string section = all ? "" : kCatalogSections[state.catalog_section];
     int shown = 0;
-    ImGui::BeginChild("catalog-scroll", ImVec2(0, -126), true);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ui::g_pal.panel_alt);
+    ImGui::BeginChild("catalog-scroll", ImVec2(0, -152.0f), ImGuiChildFlags_Borders);
+    ImGui::PopStyleColor();
     for (int i = 1; i < IM_ARRAYSIZE(kCatalogSections); ++i) {
         const std::string name = kCatalogSections[i];
         if (!all && name != section) continue;
         if (!state.catalog.contains(name) || !state.catalog[name].is_array()) continue;
-        if (!all) ImGui::SeparatorText(name.c_str());
+        if (!all) ui::section(name.c_str());
         for (const auto& item : state.catalog[name]) {
             std::string storage;
             const std::string text = item_text(item, storage);
@@ -4340,76 +4662,107 @@ void draw_catalog_items(AppState& state) {
             ++shown;
         }
     }
-    if (shown == 0) ImGui::TextDisabled("%s", tr("No matching catalog entries.", "没有匹配的目录条目。"));
-    else if (shown > 600) ImGui::TextDisabled(tr("... %d more (narrow the search/filter)", "... 还有 %d 条（请缩小搜索/过滤范围）"), shown - 600);
+    if (shown == 0) {
+        ui::empty_state(tr("No matching catalog entries", "没有匹配的目录条目"), tr("Try a different search term or switch the section filter.", "请调整搜索关键词或切换分节过滤。"));
+    } else if (shown > 600) {
+        ui::push_font(ui::small_font());
+        ImGui::TextDisabled(tr("... %d more (narrow the search/filter)", "... 还有 %d 条（请缩小搜索/过滤范围）"), shown - 600);
+        ui::pop_font(ui::small_font());
+    }
     ImGui::EndChild();
+    ImGui::Dummy(ImVec2(0.0f, 1.0f));
 
-    ImGui::Separator();
     if (state.catalog_selected.empty()) {
-        ImGui::TextDisabled("%s", tr("Select a catalog entry to copy it or its pasteable snippet, then press Search docs to locate its documentation.",
-                                     "选择一条目录条目后可复制条目或可粘贴片段；点“检索文档”在 RM API 文档/SDK/示例中查找说明。"));
+        ui::empty_state(tr("Select a catalog entry", "选择一条目录条目"),
+                        tr("Pick an entry above to copy it or a pasteable snippet; Insert snippet appends it to the current editable code file; Search docs locates its documentation in RM API docs/SDK/examples.",
+                           "在上方选择条目后可复制条目或可粘贴片段；「插入片段」会追加到当前可编辑代码文件；「检索文档」在 RM API 文档/SDK/示例中查找说明。"));
         return;
     }
-    ImGui::TextWrapped("%s", state.catalog_selected.c_str());
-    if (ImGui::SmallButton(tr("Copy", "复制"))) {
-        ImGui::SetClipboardText(state.catalog_selected.c_str());
-        append_log(state, "[catalog] copied raw entry: " + clip_output(state.catalog_selected, 160));
+    {
+        const float w = ImGui::GetContentRegionAvail().x;
+        ImFont* mf = text_is_ascii(state.catalog_selected) ? ui::mono_font() : ui::body_font();
+        const float fs = ui::font_size(mf);
+        (void)fs;
+        ui::push_font(mf);
+        ImVec2 ts = ImGui::CalcTextSize(state.catalog_selected.c_str(), nullptr, false, std::max(120.0f, w - 22.0f));
+        ui::pop_font(mf);
+        const float box_h = std::clamp(ts.y + 14.0f, 28.0f, 52.0f);
+        ui::box_begin("catalog-selected", box_h, text_is_ascii(state.catalog_selected));
+        ImGui::PushTextWrapPos(w - 22.0f);
+        ImGui::TextUnformatted(state.catalog_selected.c_str());
+        ImGui::PopTextWrapPos();
+        ui::box_end();
     }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Copy the raw catalog entry", "复制原始目录条目"));
-    ImGui::SameLine();
-    if (ImGui::SmallButton(tr("Copy snippet", "复制片段"))) {
-        const std::string snippet = catalog_snippet(state.catalog_selected_section, state.catalog_selected);
-        ImGui::SetClipboardText(snippet.c_str());
-        std::string flat = snippet;
-        std::replace(flat.begin(), flat.end(), '\n', ' ');
-        append_log(state, "[catalog] copied snippet [" + (state.catalog_selected_section.empty() ? std::string("raw") : state.catalog_selected_section) +
-                               "]: " + clip_output(flat, 200));
-        state.status = "snippet copied";
-    }
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("%s",
-                          tr("Copy a pasteable snippet for the selected catalog section: hooks/events -> rm.hook/rm.event template; "
-                             "lua_api -> TODO comment (or raw entry if it starts with rm.); wasm_imports -> declaration; manifest -> sample; "
-                             "exports/content_fields -> raw entry",
-                             "按所选分节复制可粘贴片段：hooks/events 生成 rm.hook/rm.event 模板；lua_api 生成 TODO 注释（rm.* 开头则原样）；"
-                             "wasm_imports 复制声明；manifest 复制样例；exports/content_fields 原样复制"));
-    }
-    ImGui::SameLine();
-    if (ImGui::SmallButton(tr("Insert snippet", "插入片段"))) {
-        insert_catalog_snippet(state);
-    }
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("%s",
-                          tr("Append the same snippet plus a comment header (-- for .lua, // for .c/.h/.hpp/.rs) to the current editable code file, "
-                             "otherwise to the first .lua in this mod (loaded first); marks it unsaved (Save in Files tab). Unsaved edits to non-code "
-                             "files are never discarded.",
-                             "把与“复制片段”相同的片段加上注释头（.lua 用 --，.c/.h/.hpp/.rs 用 //）追加到当前可编辑代码文件；否则追加到本模组第一个 .lua（先加载）；"
-                             "标记为未保存（到“源码”页保存）。不会丢弃非代码文件的未保存修改。"));
-    }
-    ImGui::SameLine();
-    if (ImGui::SmallButton(tr("Search docs", "检索文档"))) {
-        // Use the leading identifier/name for documentation lookup (declarations/samples contain extra text).
-        std::string query = state.catalog_selected;
-        auto cut = query.find_first_of(" =(\t");
-        if (cut != std::string::npos && cut > 0) query.erase(cut);
-        run_api_search(state, query);
-    }
-    ImGui::SameLine();
-    if (ImGui::SmallButton(tr("Clear", "清除"))) {
-        state.catalog_selected.clear();
-        state.catalog_selected_section.clear();
-        state.api_ran = false;
-        state.api_result = json();
-        state.api_error.clear();
+    ImGui::Dummy(ImVec2(0.0f, 1.0f));
+    {
+        const float bh = ImGui::GetFrameHeight();
+        const char* copy_label = tr("Copy", "复制");
+        const char* copy_snippet_label = tr("Copy snippet", "复制片段");
+        const char* insert_label = tr("Insert snippet", "插入片段");
+        const char* search_label = tr("Search docs", "检索文档");
+        const char* clear_label = tr("Clear", "清除");
+        if (ui::primary_button(copy_snippet_label, ImVec2(ui::button_width(copy_snippet_label), bh))) {
+            const std::string snippet = catalog_snippet(state.catalog_selected_section, state.catalog_selected);
+            ImGui::SetClipboardText(snippet.c_str());
+            std::string flat = snippet;
+            std::replace(flat.begin(), flat.end(), '\n', ' ');
+            append_log(state, "[catalog] copied snippet [" + (state.catalog_selected_section.empty() ? std::string("raw") : state.catalog_selected_section) +
+                                   "]: " + clip_output(flat, 200));
+            state.status = "snippet copied";
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s",
+                              tr("Copy a pasteable snippet for the selected catalog section: hooks/events -> rm.hook/rm.event template; "
+                                 "lua_api -> TODO comment (or raw entry if it starts with rm.); wasm_imports -> declaration; manifest -> sample; "
+                                 "exports/content_fields -> raw entry",
+                                 "按所选分节复制可粘贴片段：hooks/events 生成 rm.hook/rm.event 模板；lua_api 生成 TODO 注释（rm.* 开头则原样）；"
+                                 "wasm_imports 复制声明；manifest 复制样例；exports/content_fields 原样复制"));
+        }
+        ImGui::SameLine(0.0f, 8.0f);
+        if (ui::secondary_button(copy_label, ImVec2(ui::button_width(copy_label), bh))) {
+            ImGui::SetClipboardText(state.catalog_selected.c_str());
+            append_log(state, "[catalog] copied raw entry: " + clip_output(state.catalog_selected, 160));
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Copy the raw catalog entry", "复制原始目录条目"));
+        ImGui::SameLine(0.0f, 8.0f);
+        if (ui::secondary_button(insert_label, ImVec2(ui::button_width(insert_label), bh))) insert_catalog_snippet(state);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s",
+                              tr("Append the same snippet plus a comment header (-- for .lua, // for .c/.h/.hpp/.rs) to the current editable code file, "
+                                 "otherwise to the first .lua in this mod (loaded first); marks it unsaved (Save in Files tab). Unsaved edits to non-code "
+                                 "files are never discarded.",
+                                 "把与“复制片段”相同的片段加上注释头（.lua 用 --，.c/.h/.hpp/.rs 用 //）追加到当前可编辑代码文件；否则追加到本模组第一个 .lua（先加载）；"
+                                 "标记为未保存（到“源码”页保存）。不会丢弃非代码文件的未保存修改。"));
+        }
+        ImGui::SameLine(0.0f, 8.0f);
+        if (ui::secondary_button(search_label, ImVec2(ui::button_width(search_label), bh))) {
+            // Use the leading identifier/name for documentation lookup (declarations/samples contain extra text).
+            std::string query = state.catalog_selected;
+            auto cut = query.find_first_of(" =(\t");
+            if (cut != std::string::npos && cut > 0) query.erase(cut);
+            run_api_search(state, query);
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Search RM API docs / SDK / examples for the selected entry", "在 RM API 文档/SDK/示例中检索所选条目"));
+        ImGui::SameLine(0.0f, 8.0f);
+        if (ui::ghost_button(clear_label, ImVec2(ui::button_width(clear_label), bh))) {
+            state.catalog_selected.clear();
+            state.catalog_selected_section.clear();
+            state.api_ran = false;
+            state.api_result = json();
+            state.api_error.clear();
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Clear the selection and any docs search result", "清除所选条目与文档检索结果"));
     }
     if (state.api_ran) {
         ImGui::BeginChild("catalog-docs", ImVec2(0, 0), false);
         if (!state.api_error.empty()) {
-            ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.45f, 1.0f), "%s", state.api_error.c_str());
+            ImGui::TextColored(ui::g_pal.err, "%s", state.api_error.c_str());
         } else if (state.api_result.contains("matches") && state.api_result["matches"].is_array()) {
             for (const auto& match : state.api_result["matches"]) {
                 if (!match.is_object()) continue;
+                ui::push_font(ui::small_font());
                 ImGui::BulletText("%s:%lld  %s", match.value("file", "").c_str(), match.value("line", 0LL), match.value("text", "").c_str());
+                ui::pop_font(ui::small_font());
             }
         }
         ImGui::EndChild();
@@ -4428,46 +4781,99 @@ bool begin_ports_form(const char* id, const char* title, const char* fill_label,
     ImGui::PushID(id);
     const ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_Framed | ImGuiTreeNodeFlags_AllowOverlap |
                                      ImGuiTreeNodeFlags_NoAutoOpenOnLog | ImGuiTreeNodeFlags_NoTreePushOnOpen;
+    // Subtle accordion header (panel_alt bar + border) instead of the bright
+    // selected-row Header color; arrow/title keep the normal text color.
+    ImGui::PushStyleColor(ImGuiCol_Header, ui::g_pal.panel_alt);
+    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ui::g_pal.raised_hover);
+    ImGui::PushStyleColor(ImGuiCol_HeaderActive, ui::g_pal.raised_active);
+    ImGui::PushStyleColor(ImGuiCol_Border, ui::g_pal.border);
     const bool open = ImGui::TreeNodeEx("##header", flags, "%s", title);
+    ImGui::PopStyleColor(4);
     const ImGuiStyle& style = ImGui::GetStyle();
-    const float fill_width = ImGui::CalcTextSize(fill_label).x + style.FramePadding.x * 2.0f;
-    const float validate_width = ImGui::CalcTextSize(validate_label).x + style.FramePadding.x * 2.0f;
-    const float run_width = ImGui::CalcTextSize(run_label).x + style.FramePadding.x * 2.0f;
+    const float fill_width = ui::button_width(fill_label);
+    const float validate_width = ui::button_width(validate_label);
+    const float run_width = ui::button_width(run_label);
     const float total = fill_width + validate_width + run_width + style.ItemSpacing.x * 2.0f;
     ImGui::SameLine();
     const float avail = ImGui::GetContentRegionAvail().x;
     if (avail > total) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail - total));
-    fill_pressed = ImGui::Button(fill_label);
+    const float btn_h = ImGui::GetFrameHeight();
+    fill_pressed = ui::secondary_button(fill_label, ImVec2(fill_width, btn_h));
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", fill_tip);
     ImGui::SameLine();
-    validate_pressed = ImGui::Button(validate_label);
+    validate_pressed = ui::secondary_button(validate_label, ImVec2(validate_width, btn_h));
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", validate_tip);
     ImGui::SameLine();
-    run_pressed = ImGui::Button(run_label);
+    run_pressed = ui::primary_button(run_label, ImVec2(run_width, btn_h));
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", run_tip);
     ImGui::PopID();
     return open;
 }
 
 void draw_ports_tab(AppState& state) {
-    ImGui::SetNextItemWidth(400);
-    ImGui::InputTextWithHint("##ports-path", tr("MHGUXX-Monster-Ports checkout", "MHGUXX-Monster-Ports 检出路径"), &state.bridge.ports);
-    ImGui::SameLine();
-    if (ImGui::Button("...##pick-ports")) pick_folder(state, DialogTarget::Ports);
-    ImGui::SameLine();
-    if (ImGui::Button(tr("Load ports (registry list --json)", "加载移植列表 (registry list --json)"))) run_ports_list(state);
-    ImGui::SameLine();
-    ImGui::TextDisabled("%s", tr("delegates to Monster-Ports via rmtool --ports", "通过 rmtool --ports 委托 Monster-Ports"));
+    // Dense forms: compact local metrics so the three default-open forms and
+    // the registry table stay usable at 1360x860; the tab itself scrolls as a
+    // safety net on smaller windows. RAII ends the child + pops styles on the
+    // early returns below.
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8, 3));
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(7, 2));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8, 4));
+    ImGui::BeginChild("ports-scroll", ImVec2(0, 0), false);
+    struct PortsScope {
+        ~PortsScope() {
+            ImGui::EndChild();
+            ImGui::PopStyleVar(3);
+        }
+    } ports_scope;
+    (void)ports_scope;
 
-    ImGui::SetNextItemWidth(300);
-    ImGui::InputTextWithHint("##ports-mods", tr("runtime_mods for check --mods (optional)", "check --mods 的 runtime_mods（可选）"), &state.ports_mods);
-    ImGui::SameLine();
-    if (ImGui::Button(tr("Check registry", "检查 registry"))) run_ports_action(state, "check");
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(260);
-    ImGui::InputTextWithHint("##ports-out", tr("hunts.tsv output path", "hunts.tsv 输出路径"), &state.ports_hunts_out);
-    ImGui::SameLine();
-    if (ImGui::Button(tr("Render hunts.tsv", "生成 hunts.tsv"))) run_ports_action(state, "render");
+    ImGuiStyle& style = ImGui::GetStyle();
+    const float row_x = ImGui::GetCursorScreenPos().x;
+    const float row_w = ImGui::GetContentRegionAvail().x;
+    const float row_h = ImGui::GetFrameHeight();
+    {
+        const char* load_label = tr("Load ports", "加载移植列表");
+        const float load_w = ui::button_width(load_label);
+        const float browse_w = 30.0f;
+        const float input_w = std::max(180.0f, row_w - browse_w - 8.0f - load_w - 10.0f);
+        const float y = ImGui::GetCursorScreenPos().y;
+        ImGui::SetCursorScreenPos(ImVec2(row_x, y));
+        ImGui::SetNextItemWidth(input_w);
+        ImGui::InputTextWithHint("##ports-path", tr("MHGUXX-Monster-Ports checkout", "MHGUXX-Monster-Ports 检出路径"), &state.bridge.ports);
+        ImGui::SetCursorScreenPos(ImVec2(row_x + input_w + 6.0f, y));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 3));
+        if (ImGui::Button("…##pick-ports", ImVec2(browse_w, row_h))) pick_folder(state, DialogTarget::Ports);
+        ImGui::PopStyleVar();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Choose MHGUXX-Monster-Ports checkout", "选择 MHGUXX-Monster-Ports 检出目录"));
+        ImGui::SetCursorScreenPos(ImVec2(row_x + row_w - load_w, y));
+        if (ui::primary_button(load_label, ImVec2(load_w, row_h))) run_ports_list(state);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Run `rmtool ports list --json` through --ports (read-only registry list; also fills the Build module pick list)",
+                                                               "通过 --ports 运行 `rmtool ports list --json`（只读 registry 列表；同时填充构建模块下拉列表）"));
+        ImGui::SetCursorScreenPos(ImVec2(row_x, y + row_h + style.ItemSpacing.y));
+    }
+    {
+        const char* check_label = tr("Check registry", "检查 registry");
+        const char* render_label = tr("Render hunts.tsv", "生成 hunts.tsv");
+        const float check_w = ui::button_width(check_label);
+        const float render_w = ui::button_width(render_label);
+        const float y = ImGui::GetCursorScreenPos().y;
+        const float mods_w = std::clamp((row_w - check_w - render_w - 44.0f) * 0.5f, 180.0f, 320.0f);
+        ImGui::SetCursorScreenPos(ImVec2(row_x, y));
+        ImGui::SetNextItemWidth(mods_w);
+        ImGui::InputTextWithHint("##ports-mods", tr("runtime_mods for check --mods (optional)", "check --mods 的 runtime_mods（可选）"), &state.ports_mods);
+        ImGui::SetCursorScreenPos(ImVec2(row_x + mods_w + 6.0f, y));
+        if (ui::secondary_button(check_label, ImVec2(check_w, row_h))) run_ports_action(state, "check");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Run `rmtool ports check [--mods DIR] --json` (read-only registry consistency check)", "运行 `rmtool ports check [--mods DIR] --json`（只读 registry 一致性检查）"));
+        const float out_x = row_x + mods_w + 6.0f + check_w + 12.0f;
+        const float out_w = std::max(140.0f, row_x + row_w - render_w - 8.0f - out_x);
+        ImGui::SetCursorScreenPos(ImVec2(out_x, y));
+        ImGui::SetNextItemWidth(out_w);
+        ImGui::InputTextWithHint("##ports-out", tr("hunts.tsv output path", "hunts.tsv 输出路径"), &state.ports_hunts_out);
+        ImGui::SetCursorScreenPos(ImVec2(row_x + row_w - render_w, y));
+        if (ui::secondary_button(render_label, ImVec2(render_w, row_h))) run_ports_action(state, "render");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Run `rmtool ports render --out FILE` to write hunts.tsv (read-only registry data)", "运行 `rmtool ports render --out FILE` 生成 hunts.tsv（只读 registry 数据）"));
+        ImGui::SetCursorScreenPos(ImVec2(row_x, y + row_h + style.ItemSpacing.y));
+    }
 
     bool fill_build = false;
     bool validate_build = false;
@@ -4717,32 +5123,47 @@ void draw_ports_tab(AppState& state) {
         if (build_map_port_command(state)) run_ports_custom(state);
     }
 
-    ImGui::SetNextItemWidth(620);
-    ImGui::InputTextWithHint("##ports-cmd", tr("custom ports command: build pink-rathian --root ... --sdk ... --cc ... --ndk ... --out ... | menu ... | map-port ...",
-                                               "自定义移植命令：build pink-rathian --root ... --sdk ... --cc ... --ndk ... --out ... | menu ... | map-port ..."),
-                             &state.ports_command);
-    ImGui::SameLine();
-    if (ImGui::Button(tr("Run command", "执行命令"))) run_ports_custom(state);
-    ImGui::SameLine();
-    ImGui::TextDisabled("%s", tr("args pass through as typed (relative paths resolve from Monster-Ports root)", "参数原样透传（相对路径相对 Monster-Ports 根目录）"));
+    {
+        const float y = ImGui::GetCursorScreenPos().y;
+        const char* run_label = tr("Run command", "执行命令");
+        const float run_w = ui::button_width(run_label);
+        const float cmd_w = std::max(240.0f, row_w - run_w - 10.0f);
+        ImGui::SetCursorScreenPos(ImVec2(row_x, y));
+        ImGui::SetNextItemWidth(cmd_w);
+        ImGui::InputTextWithHint("##ports-cmd", tr("custom ports command: build pink-rathian --root ... --sdk ... --cc ... --ndk ... --out ... | menu ... | map-port ...",
+                                                   "自定义移植命令：build pink-rathian --root ... --sdk ... --cc ... --ndk ... --out ... | menu ... | map-port ..."),
+                                 &state.ports_command);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s", tr("Arguments pass through as typed; relative paths resolve from the Monster-Ports root. Use the form Fill/Validate buttons for --dry-run preflight.",
+                                       "参数原样透传；相对路径相对 Monster-Ports 根目录。需要 --dry-run 预检请用表单的 Fill/Validate。"));
+        }
+        ImGui::SetCursorScreenPos(ImVec2(row_x + row_w - run_w, y));
+        if (ui::secondary_button(run_label, ImVec2(run_w, row_h))) run_ports_custom(state);
+        ImGui::SetCursorScreenPos(ImVec2(row_x, y + row_h + style.ItemSpacing.y));
+    }
     if (!state.ports_output.empty()) {
-        ImGui::BeginChild("ports-output", ImVec2(0, 96), true);
-        ImGui::TextUnformatted(state.ports_output.c_str());
-        ImGui::EndChild();
+        ascii_code_box("ports-output", state.ports_output, 96.0f);
     }
     ImGui::Separator();
     if (!state.ports_loaded) {
-        ImGui::TextDisabled("%s", tr("Set the MHGUXX-Monster-Ports checkout path and press Load to list registry modules (and populate the module pick list). Use the forms above or the custom command to build.",
-                                     "填写 MHGUXX-Monster-Ports 检出路径后点击“加载移植列表”显示登记模块（并填充模块下拉列表）；构建请用上方表单或自定义命令。"));
+        ui::empty_state(tr("Registry not loaded", "尚未加载移植列表"),
+                        tr("Set the MHGUXX-Monster-Ports checkout path and press Load ports to list registry modules (and populate the module pick list). Use the forms above or the custom command to build.",
+                           "填写 MHGUXX-Monster-Ports 检出路径后点击「加载移植列表」显示登记模块（并填充模块下拉列表）；构建请用上方表单或自定义命令。"));
         return;
     }
     if (!state.ports_result.is_object() || !state.ports_result.contains("modules") || !state.ports_result["modules"].is_array()) {
-        ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.45f, 1.0f), "%s", tr("ports list returned no modules (see log).", "移植列表没有模块（见日志）。"));
+        ImGui::TextColored(ui::g_pal.err, "%s", tr("ports list returned no modules (see log).", "移植列表没有模块（见日志）。"));
         return;
     }
     const auto& modules = state.ports_result["modules"];
-    if (ImGui::BeginTable("ports-table", 8, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable)) {
-        ImGui::TableSetupScrollFreeze(0, 1);
+    ui::push_font(ui::small_font());
+    ImGui::TextDisabled("%s: %zu", tr("registry modules", "登记模块"), modules.size());
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", tr("Build / Menu / Map-port forms fill, validate (--dry-run preflight) or run the custom command; flags match tools/{build_port,build_menu,map_port}.py; registry check/render stay read-only.",
+                                   "构建 / 菜单 / 地图移植表单生成、预检（--dry-run 校验，不执行不写输出）或运行自定义命令；参数与 tools/{build_port,build_menu,map_port}.py 一致；registry 检查与 hunts.tsv 生成为只读。"));
+    }
+    ui::pop_font(ui::small_font());
+    if (ImGui::BeginTable("ports-table", 8, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable)) {
         ImGui::TableSetupColumn(tr("Module", "模块"));
         ImGui::TableSetupColumn(tr("State", "状态"));
         ImGui::TableSetupColumn(tr("Maintainer", "维护者"));
@@ -4773,172 +5194,334 @@ void draw_ports_tab(AppState& state) {
         }
         ImGui::EndTable();
     }
-    ImGui::TextDisabled("%s", tr("Build / Menu / Map-port forms fill, validate (--dry-run preflight) or run the custom command; flags match tools/{build_port,build_menu,map_port}.py; registry check/render stay read-only.",
-                                 "构建 / 菜单 / 地图移植表单生成、预检（--dry-run 校验，不执行不写输出）或运行自定义命令；参数与 tools/{build_port,build_menu,map_port}.py 一致；registry 检查与 hunts.tsv 生成为只读。"));
 }
 
 
 
 void draw_files_tab(AppState& state) {
     if (state.selected < 0) {
-        ImGui::TextWrapped("%s", tr("Select a mod first.", "请先在左侧选择一个模组。"));
+        ui::empty_state(tr("Select a mod first", "请先选择模组"), tr("Pick a mod in the left panel to browse and edit its files.", "请先在左侧选择一个模组，再浏览和编辑其文件。"));
         return;
     }
-    ImGui::SetNextItemWidth(380);
-    ImGui::InputTextWithHint("##editor-exe", tr("External editor executable (empty = OS default app)", "外部编辑器可执行文件（留空=系统默认程序）"), &state.editor);
-    ImGui::SameLine();
-    if (ImGui::Button("...##pick-editor")) pick_file_target(state, DialogTarget::Editor, state.editor);
-    ImGui::SameLine();
-    if (ImGui::Button(tr("Open in editor", "用编辑器打开"))) {
+    ImGuiStyle& style = ImGui::GetStyle();
+    const float row_x = ImGui::GetCursorScreenPos().x;
+    const float row_y = ImGui::GetCursorScreenPos().y;
+    const float row_w = ImGui::GetContentRegionAvail().x;
+    const float row_h = ImGui::GetFrameHeight();
+    const char* open_editor_label = tr("Open in editor", "用编辑器打开");
+    const char* refresh_label = tr("Refresh files", "刷新文件");
+    const char* open_folder_label = tr("Open folder", "打开目录");
+    const float open_editor_w = ui::button_width(open_editor_label);
+    const float refresh_w = ui::button_width(refresh_label);
+    const float open_folder_w = ui::button_width(open_folder_label);
+    const float browse_w = 30.0f;
+    const float buttons_w = browse_w + 8.0f + open_editor_w + 8.0f + refresh_w + 8.0f + open_folder_w;
+    const float input_w = std::clamp(row_w - buttons_w - 10.0f, 150.0f, 430.0f);
+    ImGui::SetCursorScreenPos(ImVec2(row_x, row_y));
+    ImGui::SetNextItemWidth(input_w);
+    ImGui::InputTextWithHint("##editor-exe", tr("External editor executable (empty = OS default app)", "外部编辑器可执行文件（留空 = 系统默认程序）"), &state.editor);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", tr("Optional external editor executable (--editor / RM_WORKBENCH_EDITOR); empty = OS default app for the file type",
+                                   "可选的外部编辑器可执行文件（--editor / RM_WORKBENCH_EDITOR）；留空 = 用系统默认程序打开"));
+    }
+    float bx = row_x + input_w + 6.0f;
+    ImGui::SetCursorScreenPos(ImVec2(bx, row_y));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 5));
+    if (ImGui::Button("…##pick-editor", ImVec2(browse_w, row_h))) pick_file_target(state, DialogTarget::Editor, state.editor);
+    ImGui::PopStyleVar();
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Choose external editor executable", "选择外部编辑器可执行文件"));
+    bx += browse_w + 8.0f;
+    ImGui::SetCursorScreenPos(ImVec2(bx, row_y));
+    if (ui::secondary_button(open_editor_label, ImVec2(open_editor_w, row_h))) {
         if (!state.selected_file.empty()) open_editor(state, fs::u8path(state.mods[state.selected]) / fs::u8path(state.selected_file));
     }
-    ImGui::SameLine();
-    if (ImGui::Button(tr("Refresh files", "刷新文件"))) scan_mod_files(state);
-    ImGui::SameLine();
-    if (ImGui::Button(tr("Open folder", "打开目录"))) open_path(state, fs::u8path(state.mods[state.selected]), "mod folder");
-    ImGui::TextDisabled("%s", tr("built-in editor: edit/save text files (explicit Save only); external editor optional (--editor / RM_WORKBENCH_EDITOR)",
-                                 "内置编辑器：可编辑/保存文本文件（仅点击保存才写文件）；外部编辑器可选（--editor / RM_WORKBENCH_EDITOR）"));
-    ImGui::Separator();
-    ImGui::BeginChild("files-list", ImVec2(240, 0), true);
-    if (state.mod_files.empty()) ImGui::TextDisabled("%s", tr("no source/data files", "未找到源码/数据文件"));
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Open the selected file in the external editor (or OS default app)", "用外部编辑器（或系统默认程序）打开所选文件"));
+    bx += open_editor_w + 8.0f;
+    ImGui::SetCursorScreenPos(ImVec2(bx, row_y));
+    if (ui::secondary_button(refresh_label, ImVec2(refresh_w, row_h))) scan_mod_files(state);
+    bx += refresh_w + 8.0f;
+    ImGui::SetCursorScreenPos(ImVec2(bx, row_y));
+    if (ui::secondary_button(open_folder_label, ImVec2(open_folder_w, row_h))) open_path(state, fs::u8path(state.mods[state.selected]), "mod folder");
+    ImGui::SetCursorScreenPos(ImVec2(row_x, row_y + row_h + style.ItemSpacing.y));
+    small_hint(tr("Built-in editor: edit/save text files (explicit Save only; ≤96KB) · external editor optional · unsaved edits are discarded when switching files",
+                  "内置编辑器：可编辑/保存文本文件（仅点击保存才写文件；≤96KB）· 外部编辑器可选 · 切换文件会丢弃未保存修改"));
+
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ui::g_pal.panel_alt);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8, 8));
+    ImGui::BeginChild("files-list", ImVec2(232, 0), ImGuiChildFlags_Borders);
+    if (state.mod_files.empty()) {
+        ImGui::TextDisabled("%s", tr("no source/data files", "未找到源码/数据文件"));
+    }
+    int file_index = 0;
     for (const std::string& file : state.mod_files) {
-        if (ImGui::Selectable(file.c_str(), state.selected_file == file)) {
+        ImGui::PushID(file_index++);
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float w = ImGui::GetContentRegionAvail().x;
+        const float h = 28.0f;
+        ImGui::InvisibleButton("##file-row", ImVec2(w, h));
+        const bool hovered = ImGui::IsItemHovered();
+        const bool clicked = ImGui::IsItemClicked();
+        const bool selected = state.selected_file == file;
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        if (selected) {
+            dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), ImGui::GetColorU32(ui::g_pal.row_selected), 7.0f);
+            dl->AddRectFilled(ImVec2(p.x + 1.0f, p.y + 6.0f), ImVec2(p.x + 4.0f, p.y + h - 6.0f), ImGui::GetColorU32(ui::g_pal.accent), 1.5f);
+        } else if (hovered) {
+            dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), ImGui::GetColorU32(ui::g_pal.row_hover), 7.0f);
+        }
+        ImFont* tf = ui::tab_font();
+        const float fs = ui::font_size(tf);
+        const std::string shown = ui::elide_tail(file, std::max(40.0f, w - 18.0f), tf);
+        dl->AddText(tf, fs, ImVec2(p.x + 11.0f, p.y + (h - fs) * 0.5f),
+                    ImGui::GetColorU32(selected ? ui::g_pal.text : (hovered ? ui::g_pal.text : ui::g_pal.muted)), shown.c_str());
+        if (hovered) ImGui::SetTooltip("%s", file.c_str());
+        if (clicked) {
             if (state.file_modified) append_log(state, "[files] unsaved edits to " + state.selected_file + " discarded");
             state.selected_file = file;
             load_file_preview(state);
         }
+        ImGui::PopID();
     }
     ImGui::EndChild();
-    ImGui::SameLine();
-    ImGui::BeginChild("files-preview", ImVec2(0, 0), true);
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
+    ImGui::SameLine(0.0f, 8.0f);
+
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ui::g_pal.panel_alt);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12, 10));
+    ImGui::BeginChild("files-preview", ImVec2(0, 0), ImGuiChildFlags_Borders);
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
     if (state.selected_file.empty()) {
-        ImGui::TextDisabled("%s", tr("Select a file on the left.", "请在左侧选择文件。"));
+        ui::empty_state(tr("Select a file", "请选择文件"), tr("Pick a file on the left to preview or edit it.", "在左侧选择一个文件以预览或编辑。"));
+        ImGui::EndChild();
+        return;
+    }
+    const std::string file_path = (fs::u8path(state.mods[state.selected]) / fs::u8path(state.selected_file)).u8string();
+    {
+        const float px = ImGui::GetCursorScreenPos().x;
+        const float py = ImGui::GetCursorScreenPos().y;
+        const float pw = ImGui::GetContentRegionAvail().x;
+        const float ph = ImGui::GetFrameHeight();
+        const char* save_label = tr("Save file", "保存文件");
+        const char* reload_label = tr("Reload file", "重新读取");
+        const float save_w = ui::button_width(save_label);
+        const float reload_w = ui::button_width(reload_label);
+        const float buttons_w = state.file_editable ? (save_w + 8.0f + reload_w + 12.0f) : 0.0f;
+        const float mod_w = state.file_modified ? 78.0f : 0.0f;
+        ImFont* tf = ui::tab_font();
+        const float fs = ui::font_size(tf);
+        const std::string shown = ui::elide_tail(state.selected_file, std::max(60.0f, pw - buttons_w - mod_w - 8.0f), tf);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddText(tf, fs, ImVec2(px, py + (ph - fs) * 0.5f), ImGui::GetColorU32(ui::g_pal.text), shown.c_str());
+        ImGui::SetCursorScreenPos(ImVec2(px, py + (ph - fs) * 0.5f));
+        ImGui::InvisibleButton("##file-caption", ImVec2(std::max(60.0f, pw - buttons_w - mod_w - 8.0f), fs + 4.0f));
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", file_path.c_str());
+        if (state.file_modified) {
+            ImGui::SetCursorScreenPos(ImVec2(px + std::min(pw - buttons_w - mod_w - 8.0f, ui::text_width(shown.c_str(), tf)) + 8.0f, py + 3.0f));
+            ui::pill(tr("modified", "已修改"), ui::g_pal.warn, true, tr("Unsaved edits; press Save file (or Ctrl+S) to write them", "有未保存修改；点击「保存文件」（或 Ctrl+S）写回"));
+        }
+        float bx = px + pw - buttons_w;
+        if (state.file_editable) {
+            ImGui::SetCursorScreenPos(ImVec2(bx, py));
+            if (ui::primary_button(save_label, ImVec2(save_w, ph))) save_file(state);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Write the edited file to disk (Ctrl+S while this tab is active)", "把编辑内容写回文件（本页激活时 Ctrl+S）"));
+            bx += save_w + 8.0f;
+            ImGui::SetCursorScreenPos(ImVec2(bx, py));
+            if (ui::secondary_button(reload_label, ImVec2(reload_w, ph))) load_file_preview(state);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Re-read the file from disk (discard unsaved edits)", "从磁盘重新读取文件（丢弃未保存修改）"));
+        }
+        ImGui::SetCursorScreenPos(ImVec2(px, py + ph + style.ItemSpacing.y));
+        small_hint(state.file_editable ? tr("Editable text file · Ctrl+S saves this file while this tab is active", "可编辑文本文件 · 本页激活时 Ctrl+S 保存此文件")
+                                       : tr("Read-only preview (binary file or larger than 96KB); open with the external editor to change it", "只读预览（二进制文件或超过 96KB）；如需修改请用外部编辑器打开"));
+    }
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    const float body_h = std::max(80.0f, avail.y - 2.0f);
+    if (state.file_editable) {
+        ImFont* edit_font = state.file_edit.empty() || text_is_ascii(state.file_edit) ? ui::mono_font() : ui::body_font();
+        ui::push_font(edit_font);
+        if (ImGui::InputTextMultiline("##file-edit", &state.file_edit, ImVec2(-1.0f, body_h), 0)) state.file_modified = true;
+        ui::pop_font(edit_font);
     } else {
-        ImGui::TextDisabled("%s%s", (fs::u8path(state.mods[state.selected]) / fs::u8path(state.selected_file)).u8string().c_str(),
-                            state.file_modified ? tr("  [modified]", "  [已修改]") : "");
-        ImGui::SameLine();
-        if (state.file_editable) {
-            if (ImGui::SmallButton(tr("Save file", "保存文件"))) save_file(state);
-            ImGui::SameLine();
-            if (ImGui::SmallButton(tr("Reload file", "重新读取"))) load_file_preview(state);
-            ImGui::SameLine();
-        }
-        ImGui::TextDisabled("%s", state.file_editable ? tr("editable; Ctrl+S saves this file while this tab is active",
-                                                           "可编辑；本页激活时 Ctrl+S 保存此文件")
-                                                      : tr("read-only/binary or >96KB", "只读/二进制或超过 96KB"));
-        ImGui::Separator();
-        if (state.file_editable) {
-            if (ImGui::InputTextMultiline("##file-edit", &state.file_edit,
-                                          ImVec2(-1.0f, std::max(80.0f, ImGui::GetContentRegionAvail().y)), 0)) {
-                state.file_modified = true;
-            }
-        } else {
-            ImGui::TextUnformatted(state.file_preview.c_str());
-        }
+        ascii_code_box("file-preview-box", state.file_preview, body_h);
     }
     ImGui::EndChild();
 }
 
-
-
 void draw_manifest_tab(AppState& state) {
     if (state.selected < 0) {
-        ImGui::TextWrapped("%s", tr("Select a mod in the left panel. Set the Workspace path above to a runtime_mods folder, a mod directory, or an examples directory.", "请在左侧选择模组；上方 Workspace 可填 runtime_mods、单个模组目录或 examples 目录。"));
+        ui::empty_state(tr("Select a mod first", "请先选择模组"),
+                        tr("Pick a mod in the left panel, or set the Workspace path above to a runtime_mods folder, a mod directory, or an examples directory.",
+                           "请在左侧选择模组；上方「工作区」可填 runtime_mods、单个模组目录或 examples 目录。"));
         return;
     }
-    ImGui::TextDisabled("%s", state.mods[state.selected].c_str());
-    ImGui::SameLine();
-    if (ImGui::Button(tr("Save mod.ini", "保存 mod.ini"))) save_manifest(state);
-    ImGui::SameLine();
-    if (ImGui::Button(tr("Reload file", "重新读取"))) load_manifest(state);
-    ImGui::SameLine();
-    if (ImGui::Button(tr("Open folder", "打开目录"))) open_path(state, fs::u8path(state.mods[state.selected]), "mod folder");
-    ImGui::SameLine();
-    ImGui::TextDisabled("%s", tr("edit mod.ini; Save writes file | F5 reload | Ctrl+S save | Ctrl+Enter check | Ctrl+Shift+Enter inspect | Ctrl+Shift+A audit",
-                                 "编辑 mod.ini；保存才写文件 | F5 重载 | Ctrl+S 保存（源码页保存当前文件） | Ctrl+T 主题 | Ctrl+Enter 检查 | Ctrl+Shift+Enter 体检 | Ctrl+Shift+A 审计"));
-    ImGui::Separator();
+    ImGuiStyle& style = ImGui::GetStyle();
+    const std::string mod_dir = state.mods[state.selected];
+    const std::string mod_ini = (fs::u8path(mod_dir) / "mod.ini").u8string();
+    const float row_x = ImGui::GetCursorScreenPos().x;
+    const float row_y = ImGui::GetCursorScreenPos().y;
+    const float row_w = ImGui::GetContentRegionAvail().x;
+    const float row_h = ImGui::GetFrameHeight();
+    const char* save_label = tr("Save mod.ini", "保存 mod.ini");
+    const char* reload_label = tr("Reload file", "重新读取");
+    const char* open_label = tr("Open folder", "打开目录");
+    const float save_w = ui::button_width(save_label);
+    const float reload_w = ui::button_width(reload_label);
+    const float open_w = ui::button_width(open_label);
+    const float buttons_w = save_w + 8.0f + reload_w + 8.0f + open_w;
+    // Left: elided path caption (tooltip shows the full path).
+    {
+        ImFont* mf = ui::mono_font();
+        const float fs = ui::font_size(mf);
+        const float max_w = std::max(80.0f, row_w - buttons_w - 18.0f);
+        const std::string shown = ui::elide_head(mod_ini, max_w, mf);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddText(mf, fs, ImVec2(row_x, row_y + (row_h - fs) * 0.5f), ImGui::GetColorU32(ui::g_pal.muted), shown.c_str());
+        ImGui::SetCursorScreenPos(ImVec2(row_x, row_y + (row_h - fs) * 0.5f));
+        ImGui::InvisibleButton("##manifest-path", ImVec2(max_w, fs + 4.0f));
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", mod_ini.c_str());
+    }
+    float bx = row_x + row_w - buttons_w;
+    ImGui::SetCursorScreenPos(ImVec2(bx, row_y));
+    if (ui::primary_button(save_label, ImVec2(save_w, row_h))) save_manifest(state);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Write mod.ini (Ctrl+S)", "写回 mod.ini（Ctrl+S）"));
+    bx += save_w + 8.0f;
+    ImGui::SetCursorScreenPos(ImVec2(bx, row_y));
+    if (ui::secondary_button(reload_label, ImVec2(reload_w, row_h))) load_manifest(state);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Reload mod.ini from disk (discard unsaved edits)", "从磁盘重新读取 mod.ini（丢弃未保存修改）"));
+    bx += reload_w + 8.0f;
+    ImGui::SetCursorScreenPos(ImVec2(bx, row_y));
+    if (ui::secondary_button(open_label, ImVec2(open_w, row_h))) open_path(state, fs::u8path(mod_dir), "mod folder");
+    ImGui::SetCursorScreenPos(ImVec2(row_x, row_y + row_h + style.ItemSpacing.y));
+    small_hint(tr("Edit mod.ini · Ctrl+S save · F5 reload · Ctrl+Enter check · Ctrl+Shift+Enter inspect · Ctrl+Shift+A audit",
+                  "编辑 mod.ini · Ctrl+S 保存 · F5 重载 · Ctrl+Enter 检查 · Ctrl+Shift+Enter 体检 · Ctrl+Shift+A 审计"));
     const ImVec2 avail = ImGui::GetContentRegionAvail();
-    ImGui::InputTextMultiline("##manifest", &state.manifest_text, ImVec2(-1.0f, std::max(120.0f, avail.y - 8.0f)));
+    ImGui::InputTextMultiline("##manifest", &state.manifest_text, ImVec2(-1.0f, std::max(120.0f, avail.y - 4.0f)));
 }
 
 void draw_check_tab(AppState& state) {
     if (state.selected < 0) {
-        ImGui::TextWrapped("%s", tr("Select a mod first.", "请先选择一个模组。"));
+        ui::empty_state(tr("Select a mod first", "请先选择模组"), tr("Pick a mod in the left panel to run the SDK check.", "请先在左侧选择一个模组，再运行检查。"));
         return;
     }
-    if (ImGui::Button(tr("Run check (rmod_check.py)", "运行检查 (rmod_check.py)"))) run_check(state);
-    ImGui::SameLine();
-    ImGui::TextDisabled("%s", tr("per-target errors/warnings; exit code preserved", "按目标列出错误/警告；保留退出码"));
-    ImGui::Separator();
+    ImGuiStyle& style = ImGui::GetStyle();
+    const float row_x = ImGui::GetCursorScreenPos().x;
+    const float row_y = ImGui::GetCursorScreenPos().y;
+    const float row_h = ImGui::GetFrameHeight();
+    const char* run_label = tr("Run check", "运行检查");
+    if (ui::primary_button(run_label, ImVec2(ui::button_width(run_label), row_h))) run_check(state);
+    ui::toolbar_hint(tr("rmod_check.py · per-target errors/warnings; exit code preserved", "rmod_check.py · 按目标列出错误/警告，保留退出码"));
+    ImGui::SetCursorScreenPos(ImVec2(row_x, row_y + row_h + style.ItemSpacing.y));
     if (!state.check_ran) {
-        ImGui::TextDisabled("%s", tr("Press Run check to validate manifest, API names, dependencies and files.", "点击“运行检查”校验清单、API 名称、依赖与文件。"));
+        ui::empty_state(tr("Not run yet", "尚未运行检查"),
+                        tr("Press Run check to validate the manifest, API names, dependencies and files.", "点击「运行检查」校验清单、API 名称、依赖与文件。"));
         return;
     }
     if (!state.check_result.is_object()) {
-        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "%s", tr("check failed to run; see log.", "检查运行失败，见日志。"));
+        ImGui::TextColored(ui::g_pal.err, "%s", tr("check failed to run; see log.", "检查运行失败，见日志。"));
         return;
     }
     const bool ok = state.check_result.value("ok", false);
-    ImGui::TextColored(ok ? ImVec4(0.45f, 0.9f, 0.5f, 1.0f) : ImVec4(1.0f, 0.5f, 0.45f, 1.0f),
-                       ok ? "check OK" : "check reported errors");
-    ImGui::SameLine();
-    ImGui::TextDisabled("returncode=%d", state.check_result.value("returncode", 0));
-    ImGui::Separator();
+    char detail[48];
+    std::snprintf(detail, sizeof detail, "returncode=%d", state.check_result.value("returncode", 0));
+    status_row(ok ? tr("check OK", "检查通过") : tr("check reported errors", "检查发现错误"), ok ? ui::g_pal.ok : ui::g_pal.err, detail);
+    ImGui::Spacing();
     ImGui::BeginChild("check-scroll", ImVec2(0, 0), false);
-    if (state.check_result.contains("results") && state.check_result["results"].is_array()) {
-        for (const auto& entry : state.check_result["results"]) {
-            if (!entry.is_object()) continue;
-            ImGui::Text("Target: %s", entry.value("target", "").c_str());
-            if (entry.contains("errors") && entry["errors"].is_array()) {
-                for (const auto& err : entry["errors"]) ImGui::BulletText("error: %s", err.get<std::string>().c_str());
-            }
-            if (entry.contains("warnings") && entry["warnings"].is_array()) {
-                for (const auto& warn : entry["warnings"]) ImGui::BulletText("warning: %s", warn.get<std::string>().c_str());
-            }
-            if (entry.contains("hints") && !entry["hints"].empty()) {
-                ImGui::SeparatorText(tr("Suggested fixes", "修复建议"));
-                for (const auto& hint : entry["hints"]) {
-                    ImGui::TextWrapped("[%s] %s", hint.value("id", "").c_str(),
-                                       hint.value(g_cjk ? "fix" : "fix_en", "").c_str());
-                }
+    const json& results = state.check_result.contains("results") && state.check_result["results"].is_array() ? state.check_result["results"] : json::array();
+    if (results.empty()) {
+        ui::empty_state(tr("No check results", "没有检查结果"), tr("The CLI returned no per-target results; see the raw output below.", "CLI 未返回按目标的结果；请查看下方原始输出。"));
+    }
+    int index = 0;
+    for (const auto& entry : results) {
+        if (!entry.is_object()) continue;
+        ImGui::PushID(index++);
+        ui::card_begin("result");
+        const std::string target = entry.value("target", "");
+        if (!target.empty()) {
+            ImFont* mf = ui::mono_font();
+            const std::string shown = ui::elide_head(target, std::max(80.0f, ImGui::GetContentRegionAvail().x), mf);
+            ui::push_font(mf);
+            ImGui::TextDisabled("%s", shown.c_str());
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", target.c_str());
+            ui::pop_font(mf);
+        }
+        size_t errs = 0;
+        size_t warns = 0;
+        if (entry.contains("errors") && entry["errors"].is_array()) {
+            for (const auto& err : entry["errors"]) {
+                if (!err.is_string()) continue;
+                ++errs;
+                ImGui::PushStyleColor(ImGuiCol_Text, ui::g_pal.err);
+                ImGui::TextWrapped("%s: %s", tr("error", "错误"), err.get<std::string>().c_str());
+                ImGui::PopStyleColor();
             }
         }
+        if (entry.contains("warnings") && entry["warnings"].is_array()) {
+            for (const auto& warn : entry["warnings"]) {
+                if (!warn.is_string()) continue;
+                ++warns;
+                ImGui::PushStyleColor(ImGuiCol_Text, ui::g_pal.warn);
+                ImGui::TextWrapped("%s: %s", tr("warning", "警告"), warn.get<std::string>().c_str());
+                ImGui::PopStyleColor();
+            }
+        }
+        if (errs == 0 && warns == 0) ui::pill(tr("0 errors, 0 warnings", "0 个错误，0 个警告"), ui::g_pal.ok, true);
+        if (entry.contains("hints") && !entry["hints"].empty()) {
+            ui::section(tr("Suggested fixes", "修复建议"));
+            for (const auto& hint : entry["hints"]) {
+                if (!hint.is_object()) continue;
+                ImGui::PushStyleColor(ImGuiCol_Text, ui::g_pal.info);
+                ImGui::TextWrapped("[%s]", hint.value("id", "").c_str());
+                ImGui::PopStyleColor();
+                ImGui::TextWrapped("%s", hint.value(g_cjk ? "fix" : "fix_en", "").c_str());
+            }
+        }
+        ui::card_end();
+        ImGui::PopID();
     }
-    if (state.check_result.contains("stdout") && !state.check_result["stdout"].get<std::string>().empty()) {
-        ImGui::SeparatorText("rmod_check output");
-        ImGui::TextUnformatted(clip_output(state.check_result["stdout"].get<std::string>(), 4000).c_str());
+    if (state.check_result.contains("stdout") && state.check_result["stdout"].is_string() && !state.check_result["stdout"].get<std::string>().empty()) {
+        ui::section("rmod_check output");
+        ascii_code_box("check-raw", clip_output(state.check_result["stdout"].get<std::string>(), 4000), 120.0f);
     }
     ImGui::EndChild();
 }
 
 void draw_inspect_tab(AppState& state) {
     if (state.selected < 0) {
-        ImGui::TextWrapped("Select a mod first.");
+        ui::empty_state(tr("Select a mod first", "请先选择模组"), tr("Pick a mod in the left panel to run inspect.", "请先在左侧选择一个模组，再运行体检。"));
         return;
     }
-    if (ImGui::Button(tr("Run inspect (manifest + artifacts)", "运行体检（清单 + 产物）"))) run_inspect(state);
-    ImGui::SameLine();
-    ImGui::TextDisabled("%s", tr("static only; never executes mod code", "纯静态检查；不执行 mod 代码"));
-    ImGui::Separator();
+    ImGuiStyle& style = ImGui::GetStyle();
+    const float row_x = ImGui::GetCursorScreenPos().x;
+    const float row_y = ImGui::GetCursorScreenPos().y;
+    const float row_h = ImGui::GetFrameHeight();
+    const char* run_label = tr("Run inspect", "运行体检");
+    if (ui::primary_button(run_label, ImVec2(ui::button_width(run_label), row_h))) run_inspect(state);
+    ui::toolbar_hint(tr("static only · checks manifest, Lua entry, WASM imports/exports, Native format/symbols; never runs mod code",
+                        "纯静态检查 · 清单、Lua 入口、WASM imports/exports、Native 格式/符号；不执行 mod 代码"));
+    ImGui::SetCursorScreenPos(ImVec2(row_x, row_y + row_h + style.ItemSpacing.y));
     if (!state.inspect_ran) {
-        ImGui::TextDisabled("Press Run inspect to check mod.ini, Lua entry, WASM imports/exports and Native format/symbols.");
+        ui::empty_state(tr("Not run yet", "尚未运行体检"),
+                        tr("Press Run inspect to check mod.ini, the Lua entry, WASM imports/exports and Native format/symbols.",
+                           "点击「运行体检」检查 mod.ini、Lua 入口、WASM imports/exports 与 Native 格式/符号。"));
         return;
     }
     if (!state.inspect_result.is_object()) {
-        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "%s", tr("inspect failed to run; see log.", "体检运行失败，见日志。"));
+        ImGui::TextColored(ui::g_pal.err, "%s", tr("inspect failed to run; see log.", "体检运行失败，见日志。"));
         return;
     }
     const bool ok = state.inspect_result.value("ok", false);
-    ImGui::TextColored(ok ? ImVec4(0.45f, 0.9f, 0.5f, 1.0f) : ImVec4(1.0f, 0.5f, 0.45f, 1.0f), ok ? "inspect OK" : "inspect reported errors");
-    ImGui::Separator();
+    status_row(ok ? tr("inspect OK", "体检通过") : tr("inspect reported errors", "体检发现错误"), ok ? ui::g_pal.ok : ui::g_pal.err);
+    ImGui::Spacing();
     ImGui::BeginChild("inspect-scroll", ImVec2(0, 0), false);
     if (state.inspect_result.contains("checks") && state.inspect_result["checks"].is_object()) {
         const auto& checks = state.inspect_result["checks"];
+        int index = 0;
         for (auto it = checks.begin(); it != checks.end(); ++it) {
             const std::string kind = it.key();
             const json& info = it.value();
             if (!info.is_object()) continue;
-            ImGui::SeparatorText(kind.c_str());
+            ui::section(kind.c_str());
             if (kind == "wasm") {
                 ImGui::Text("file: %s  size: %lld B", info.value("file", "").c_str(), info.value("size", 0LL));
                 if (info.contains("imports") && info["imports"].is_array()) {
@@ -4965,211 +5548,390 @@ void draw_inspect_tab(AppState& state) {
             } else if (kind == "lua") {
                 ImGui::Text("entry: %s  exists: %s", info.value("entry", "").c_str(), info.value("exists", false) ? "yes" : "no");
             } else {
-                ImGui::TextUnformatted(info.dump(2).c_str());
+                ImGui::PushID(index);
+                ascii_code_box("inspect-extra", info.dump(2), 110.0f);
+                ImGui::PopID();
             }
+            ++index;
         }
     }
     if (state.inspect_result.contains("errors") && state.inspect_result["errors"].is_array()) {
-        for (const auto& err : state.inspect_result["errors"]) ImGui::BulletText("error: %s", err.get<std::string>().c_str());
+        for (const auto& err : state.inspect_result["errors"]) {
+            if (!err.is_string()) continue;
+            ImGui::PushStyleColor(ImGuiCol_Text, ui::g_pal.err);
+            ImGui::TextWrapped("%s: %s", tr("error", "错误"), err.get<std::string>().c_str());
+            ImGui::PopStyleColor();
+        }
     }
     if (state.inspect_result.contains("warnings") && state.inspect_result["warnings"].is_array()) {
-        for (const auto& warn : state.inspect_result["warnings"]) ImGui::BulletText("warning: %s", warn.get<std::string>().c_str());
+        for (const auto& warn : state.inspect_result["warnings"]) {
+            if (!warn.is_string()) continue;
+            ImGui::PushStyleColor(ImGuiCol_Text, ui::g_pal.warn);
+            ImGui::TextWrapped("%s: %s", tr("warning", "警告"), warn.get<std::string>().c_str());
+            ImGui::PopStyleColor();
+        }
     }
     ImGui::EndChild();
 }
 
 void draw_audit_tab(AppState& state) {
     if (state.selected < 0) {
-        ImGui::TextWrapped("%s", tr("Select a mod first.", "请先在左侧选择一个模组。"));
+        ui::empty_state(tr("Select a mod first", "请先选择模组"), tr("Pick a mod in the left panel to run the audit.", "请先在左侧选择一个模组，再运行审计。"));
         return;
     }
-    if (ImGui::Button(tr("Run audit (rmod_audit.py)", "运行审计 (rmod_audit.py)"))) run_audit(state);
-    ImGui::SameLine();
-    ImGui::TextDisabled("%s", tr("Read-only risk report; audit never blocks loading", "只读风险审计；不阻止加载"));
-    ImGui::Separator();
+    ImGuiStyle& style = ImGui::GetStyle();
+    const float row_x = ImGui::GetCursorScreenPos().x;
+    const float row_y = ImGui::GetCursorScreenPos().y;
+    const float row_h = ImGui::GetFrameHeight();
+    const char* run_label = tr("Run audit", "运行审计");
+    if (ui::primary_button(run_label, ImVec2(ui::button_width(run_label), row_h))) run_audit(state);
+    ui::toolbar_hint(tr("rmod_audit.py · read-only risk report; audit never blocks loading", "rmod_audit.py · 只读风险审计；不阻止加载"));
+    ImGui::SetCursorScreenPos(ImVec2(row_x, row_y + row_h + style.ItemSpacing.y));
     if (!state.audit_ran) {
-        ImGui::TextDisabled("%s", tr("Press Run audit to list risk levels and source locations (hooks/events/UI/native/patch).",
-                                     "点击“运行审计”查看风险等级与源码位置（hooks/events/UI/native/patch）。"));
+        ui::empty_state(tr("Not run yet", "尚未运行审计"),
+                        tr("Press Run audit to list risk levels and source locations (hooks/events/UI/native/patch).",
+                           "点击「运行审计」查看风险等级与源码位置（hooks/events/UI/native/patch）。"));
         return;
     }
     if (!state.audit_result.is_array()) {
-        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.45f, 1.0f), "%s", tr("audit failed to run; see log.", "审计运行失败，见日志。"));
+        ImGui::TextColored(ui::g_pal.err, "%s", tr("audit failed to run; see log.", "审计运行失败，见日志。"));
         return;
     }
     ImGui::BeginChild("audit-scroll", ImVec2(0, 0), false);
+    int index = 0;
     for (const auto& entry : state.audit_result) {
         if (!entry.is_object()) continue;
+        ImGui::PushID(index++);
+        ui::card_begin("audit-entry");
         const std::string id = entry.value("id", "");
         const std::string version = entry.value("version", "");
         const std::string kind = entry.value("kind", "");
         const std::string api = entry.value("api", "");
         const std::string game = entry.value("game", "");
-        ImGui::Text("%s %s  (%s, api %s, game %s)", id.c_str(), version.c_str(), kind.c_str(), api.c_str(), game.c_str());
         const std::string risk = entry.value("risk", "?");
-        const ImVec4 risk_col = risk == "high" ? ImVec4(1.0f, 0.4f, 0.4f, 1.0f)
-                               : risk == "medium" ? ImVec4(1.0f, 0.8f, 0.35f, 1.0f)
-                               : ImVec4(0.5f, 0.9f, 0.55f, 1.0f);
-        ImGui::TextColored(risk_col, "%s: %s", tr("risk", "风险"), risk.c_str());
+        const ImVec4 risk_col = risk == "high" ? ui::g_pal.err : risk == "medium" ? ui::g_pal.warn : risk == "low" ? ui::g_pal.ok : ui::g_pal.muted;
+        {
+            ui::push_font(ui::bold_font());
+            ImGui::TextUnformatted((id + " " + version).c_str());
+            ui::pop_font(ui::bold_font());
+            ImGui::SameLine(0.0f, 8.0f);
+            ui::push_font(ui::small_font());
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 3.0f);
+            ImGui::TextDisabled("(%s, api %s, game %s)", kind.c_str(), api.c_str(), game.c_str());
+            ui::pop_font(ui::small_font());
+        }
+        ui::pill((std::string(tr("risk", "风险")) + ": " + risk_name(risk)).c_str(), risk_col, true, ("risk=" + risk).c_str());
         if (entry.contains("errors") && entry["errors"].is_array()) {
-            for (const auto& err : entry["errors"]) ImGui::BulletText("%s: %s", tr("error", "错误"), err.get<std::string>().c_str());
+            for (const auto& err : entry["errors"]) {
+                if (!err.is_string()) continue;
+                ImGui::PushStyleColor(ImGuiCol_Text, ui::g_pal.err);
+                ImGui::TextWrapped("%s: %s", tr("error", "错误"), err.get<std::string>().c_str());
+                ImGui::PopStyleColor();
+            }
         }
         if (entry.contains("warnings") && entry["warnings"].is_array()) {
-            for (const auto& warn : entry["warnings"]) ImGui::BulletText("%s: %s", tr("warning", "警告"), warn.get<std::string>().c_str());
+            for (const auto& warn : entry["warnings"]) {
+                if (!warn.is_string()) continue;
+                ImGui::PushStyleColor(ImGuiCol_Text, ui::g_pal.warn);
+                ImGui::TextWrapped("%s: %s", tr("warning", "警告"), warn.get<std::string>().c_str());
+                ImGui::PopStyleColor();
+            }
         }
         if (entry.contains("hits") && entry["hits"].is_object()) {
+            ui::push_font(ui::small_font());
             for (auto sev = entry["hits"].begin(); sev != entry["hits"].end(); ++sev) {
                 if (!sev.value().is_object()) continue;
+                const ImVec4 hit_col = sev.key() == "high" ? ui::g_pal.err : sev.key() == "medium" ? ui::g_pal.warn : ui::g_pal.ok;
                 for (auto cat = sev.value().begin(); cat != sev.value().end(); ++cat) {
                     if (!cat.value().is_array()) continue;
                     std::string locs;
                     for (const auto& loc : cat.value()) locs += (locs.empty() ? "" : ", ") + loc.get<std::string>();
-                    ImGui::BulletText("%s / %s: %s", sev.key().c_str(), cat.key().c_str(), locs.c_str());
+                    ImGui::PushStyleColor(ImGuiCol_Text, hit_col);
+                    ImGui::TextWrapped("[%s] %s: %s", sev.key().c_str(), cat.key().c_str(), locs.c_str());
+                    ImGui::PopStyleColor();
                 }
             }
+            ui::pop_font(ui::small_font());
         }
         if (entry.contains("files") && entry["files"].is_array()) {
             std::string files;
             for (const auto& f : entry["files"]) files += (files.empty() ? "" : ", ") + f.get<std::string>();
+            ui::push_font(ui::small_font());
             ImGui::TextDisabled("%s: %s", tr("files", "文件"), files.c_str());
+            ui::pop_font(ui::small_font());
         }
-        ImGui::Separator();
+        ui::card_end();
+        ImGui::PopID();
+        ImGui::Dummy(ImVec2(0.0f, 1.0f));
     }
     ImGui::EndChild();
 }
 
 void draw_pack_tab(AppState& state) {
     if (state.selected < 0) {
-        ImGui::TextWrapped("%s", tr("Select a mod first.", "请先在左侧选择一个模组。"));
+        ui::empty_state(tr("Select a mod first", "请先选择模组"), tr("Pick a mod in the left panel to pack and verify it.", "请先在左侧选择一个模组，再打包与验签。"));
         return;
     }
-    ImGui::SetNextItemWidth(460);
-    ImGui::InputText(tr("Output .rmod", "输出 .rmod 路径"), &state.pack_out);
-    ImGui::SameLine();
-    if (ImGui::Button(tr("Pack (.rmod)", "打包 (.rmod)"))) run_pack(state, false);
-    ImGui::SameLine();
-    if (ImGui::Button(tr("Verify", "校验"))) run_pack(state, true);
-    ImGui::SameLine();
-    ImGui::TextDisabled("%s", tr("signed when a signing key is set", "设置签名私钥时为签名归档"));
-    ImGui::Separator();
+    ImGuiStyle& style = ImGui::GetStyle();
+    const float row_x = ImGui::GetCursorScreenPos().x;
+    const float row_y = ImGui::GetCursorScreenPos().y;
+    const float row_w = ImGui::GetContentRegionAvail().x;
+    const float row_h = ImGui::GetFrameHeight();
+    const char* pack_label = tr("Pack (.rmod)", "打包 (.rmod)");
+    const char* verify_label = tr("Verify", "校验");
+    const float pack_w = ui::button_width(pack_label);
+    const float verify_w = ui::button_width(verify_label);
+    const float buttons_w = pack_w + 8.0f + verify_w;
+    const float input_w = std::max(200.0f, row_w - buttons_w - 14.0f);
+    ImGui::SetCursorScreenPos(ImVec2(row_x, row_y));
+    ImGui::SetNextItemWidth(input_w);
+    ImGui::InputTextWithHint("##pack-out", tr("Output .rmod path", "输出 .rmod 路径"), &state.pack_out);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Output .rmod archive path (default rmtool-out/<mod-dir>.rmod); the index section on Release uses its parent folder",
+                                                          "输出 .rmod 归档路径（默认 rmtool-out/<模组目录>.rmod）；发布页的索引区块使用其父目录"));
+    float bx = row_x + row_w - buttons_w;
+    ImGui::SetCursorScreenPos(ImVec2(bx, row_y));
+    if (ui::primary_button(pack_label, ImVec2(pack_w, row_h))) run_pack(state, false);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Pack the selected mod into an .rmod archive via rmtool pack (signed when a signing key is set)",
+                                                          "通过 rmtool pack 将所选模组打包为 .rmod 归档（设置签名私钥时为签名归档）"));
+    bx += pack_w + 8.0f;
+    ImGui::SetCursorScreenPos(ImVec2(bx, row_y));
+    if (ui::secondary_button(verify_label, ImVec2(verify_w, row_h))) run_pack(state, true);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Verify an existing .rmod archive; pass the public key field below for signed archives",
+                                                          "校验已有的 .rmod 归档；签名归档需填写下方验签公钥"));
+    ImGui::SetCursorScreenPos(ImVec2(row_x, row_y + row_h + style.ItemSpacing.y));
 
-    ImGui::SetNextItemWidth(400);
-    ImGui::InputTextWithHint("##pack-key", tr("Signing key (ed25519.key PEM; optional)", "签名私钥 (ed25519.key PEM；可选)"), &state.pack_key);
-    ImGui::SameLine();
-    if (ImGui::Button("...##pick-key")) pick_file_target(state, DialogTarget::PackKey, state.pack_key);
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(280);
+    ui::section(tr("Signing & keys", "签名与密钥"), "ed25519");
+    const float browse_w = 30.0f;
+    ImGui::SetCursorScreenPos(ImVec2(row_x, ImGui::GetCursorScreenPos().y));
+    const float key_w = std::max(180.0f, (row_w - (browse_w + 8.0f) * 2.0f - 14.0f) * 0.5f);
+    ImGui::SetNextItemWidth(key_w);
+    ImGui::InputTextWithHint("##pack-key", tr("Signing key PEM (optional)", "签名私钥 PEM（可选）"), &state.pack_key);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Ed25519 private key PEM (--ed25519-key); empty = unsigned archive. Signing needs the Python cryptography package.",
+                                                          "Ed25519 私钥 PEM（--ed25519-key）；留空 = 未签名归档。签名需要 Python cryptography 包。"));
+    ImGui::SameLine(0.0f, 4.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 5));
+    if (ImGui::Button("…##pick-key", ImVec2(browse_w, row_h))) pick_file_target(state, DialogTarget::PackKey, state.pack_key);
+    ImGui::PopStyleVar();
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Choose the Ed25519 signing key PEM", "选择 Ed25519 签名私钥 PEM"));
+    ImGui::SameLine(0.0f, 10.0f);
+    const float pub_x = row_x + key_w + browse_w + 8.0f + 10.0f;
+    ImGui::SetCursorScreenPos(ImVec2(pub_x, ImGui::GetCursorScreenPos().y));
+    ImGui::SetNextItemWidth(std::max(160.0f, row_w - (pub_x - row_x) - browse_w - 8.0f));
     ImGui::InputTextWithHint("##pack-pub", tr("Public key for verify (optional)", "验签公钥（可选）"), &state.pack_pub);
-    ImGui::SameLine();
-    if (ImGui::Button("...##pick-pub")) pick_file_target(state, DialogTarget::PackPub, state.pack_pub);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Ed25519 public key for Verify and for Release index/install signature checks (--ed25519-pub / --pub)",
+                                                          "用于校验以及发布页索引/安装签名验证的 Ed25519 公钥（--ed25519-pub / --pub）"));
+    ImGui::SameLine(0.0f, 4.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 5));
+    if (ImGui::Button("…##pick-pub", ImVec2(browse_w, row_h))) pick_file_target(state, DialogTarget::PackPub, state.pack_pub);
+    ImGui::PopStyleVar();
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Choose the Ed25519 public key file", "选择 Ed25519 公钥文件"));
 
-    ImGui::SetNextItemWidth(280);
+    const float keygen_w = 180.0f;
+    const char* keygen_label = tr("Keygen (ed25519)", "生成密钥 (ed25519)");
+    const float keygen_btn_w = ui::button_width(keygen_label);
+    const float keygen_x = row_x + keygen_w + 8.0f;
+    ImGui::SetCursorScreenPos(ImVec2(row_x, ImGui::GetCursorScreenPos().y + 4.0f));
+    ImGui::SetNextItemWidth(keygen_w);
     ImGui::InputTextWithHint("##keygen-dir", tr("Keygen output directory", "密钥生成输出目录"), &state.pack_keygen_dir);
-    ImGui::SameLine();
-    if (ImGui::Button(tr("Keygen (ed25519)", "生成密钥 (ed25519)"))) run_keygen(state);
-    ImGui::SameLine();
-    ImGui::TextDisabled("%s", tr("writes ed25519.key (private, back up!) + ed25519.pub; key/pub paths are filled on success",
-                                 "生成 ed25519.key（私钥，请备份！）+ ed25519.pub；成功后自动填入路径"));
-    ImGui::Separator();
+    ImGui::SameLine(0.0f, 8.0f);
+    if (ui::secondary_button(keygen_label, ImVec2(keygen_btn_w, row_h))) run_keygen(state);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Write ed25519.key (private - back it up!) and ed25519.pub into the output directory; the paths are filled on success",
+                                                          "在输出目录生成 ed25519.key（私钥，请备份！）与 ed25519.pub；成功后自动填入路径"));
+    ui::toolbar_hint(tr("writes ed25519.key (private, back up!) + ed25519.pub; key/pub paths are filled on success",
+                        "写入 ed25519.key（私钥，请备份！）+ ed25519.pub；成功后自动填入路径"));
+    (void)keygen_x;
+
+    ImGui::Dummy(ImVec2(0.0f, 2.0f));
     if (state.pack_ran) {
-        ImGui::BeginChild("pack-scroll", ImVec2(0, 0), true);
-        ImGui::TextUnformatted(state.pack_output.c_str());
-        ImGui::EndChild();
+        const float h = std::max(100.0f, ImGui::GetContentRegionAvail().y - 2.0f);
+        ascii_code_box("pack-output", state.pack_output, h);
     } else {
-        ImGui::TextDisabled("%s", tr("Pack creates an .rmod archive (pack + verify through rmtool); nothing is written until you press Pack/Keygen.",
-                                     "打包会通过 rmtool 生成 .rmod 并校验；只有点击“打包/生成密钥”才会写文件。"));
+        ui::empty_state(tr("No output yet", "尚未生成归档"),
+                        tr("Pack creates and verifies an .rmod archive through rmtool; nothing is written until you press Pack or Keygen. Signed archives need a signing key and Python cryptography.",
+                           "打包会通过 rmtool 生成并校验 .rmod；只有点击「打包」或「生成密钥」才会写文件。签名归档需要签名私钥与 Python cryptography。"));
     }
 }
 
-
-
 void draw_run_tab(AppState& state) {
-    ImGui::SetNextItemWidth(520);
-    ImGui::InputTextWithHint("##relink-exe", tr("Relink executable (mhguxx-relink / .exe)", "Relink 可执行文件 (mhguxx-relink / .exe)"), &state.relink_exe);
-    ImGui::SameLine();
-    if (ImGui::Button("...##pick-exe")) pick_executable(state);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Choose Relink executable", "选择 Relink 可执行文件"));
-    ImGui::SameLine();
-    if (ImGui::Button(tr("Launch Relink", "启动 Relink"))) {
-        launch_relink(state);
-        refresh_run_log(state);
-    }
-    ImGui::SameLine();
-    ImGui::TextDisabled("%s", tr("uses .work/workbench-logs/ (never /tmp); no save edits", "日志写 .work/workbench-logs/（不用 /tmp）；不改存档"));
+    ImGuiStyle& style = ImGui::GetStyle();
+    const float row_x = ImGui::GetCursorScreenPos().x;
+    const float row_w = ImGui::GetContentRegionAvail().x;
+    const float row_h = ImGui::GetFrameHeight();
+    const float browse_w = 30.0f;
+    auto browse_button = [&](const char* id, float bx, float by, const char* tip, auto&& action) {
+        ImGui::SetCursorScreenPos(ImVec2(bx, by));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 5));
+        const bool clicked = ImGui::Button(id, ImVec2(browse_w, row_h));
+        ImGui::PopStyleVar();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tip);
+        if (clicked) action();
+    };
 
-    ImGui::SetNextItemWidth(520);
-    if (ImGui::InputTextWithHint("##game-dir", tr("Game root (contains data/ and runtime_mods/)", "游戏根目录（含 data/ 与 runtime_mods/）"), &state.game_dir)) {
-        state.overwrite_installed = false;
-        state.install_backup.clear();
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("...##pick-game")) pick_folder(state, DialogTarget::GameDir);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Choose game root folder", "选择游戏根目录"));
-    ImGui::SameLine();
-    if (ImGui::Button(tr("Open game folder", "打开游戏目录"))) open_path(state, fs::u8path(state.game_dir), "game folder");
-    ImGui::Separator();
-
-    ImGui::Checkbox(tr("Overwrite installed mod", "覆盖已安装模组"), &state.overwrite_installed);
-    ImGui::SameLine();
-    if (ImGui::Button(tr("Install selected mod -> runtime_mods", "安装当前模组到 runtime_mods"))) install_mod(state);
-    ImGui::TextWrapped("%s", tr("Restart Relink to load. Replaced mods are kept outside runtime_mods.",
-                                "重启 Relink 生效。覆盖安装会将旧目录保留在 runtime_mods 之外。"));
-    if (!state.install_backup.empty())
-        ImGui::TextWrapped("%s  %s", tr("Previous mod", "旧模组备份"), state.install_backup.c_str());
-    ImGui::Separator();
-
-    ImGui::TextDisabled("%s", tr("Last launch log:", "最近启动日志:"));
-    ImGui::SameLine();
-    ImGui::TextUnformatted(state.run_log_path.empty() ? tr("(none)", "（无）") : state.run_log_path.c_str());
-    ImGui::SameLine();
-    if (ImGui::Button(tr("Refresh log", "刷新日志"))) refresh_run_log(state);
-    ImGui::SameLine();
-    if (ImGui::Button(tr("Open log file", "打开日志文件")) && !state.run_log_path.empty()) open_path(state, fs::u8path(state.run_log_path), "log file");
-    ImGui::SameLine();
-    if (ImGui::Button(tr("Open mod folder", "打开模组目录")) && state.selected >= 0) open_path(state, fs::u8path(state.mods[state.selected]), "mod folder");
-    ImGui::SameLine();
-    ImGui::Checkbox(tr("Auto refresh (0.75s)", "自动刷新 (0.75s)"), &state.auto_refresh_log);
-    if (state.auto_refresh_log && !state.run_log_path.empty() && ImGui::GetTime() - state.last_log_refresh > 0.75) {
-        state.last_log_refresh = ImGui::GetTime();
-        refresh_run_log(state);
-    }
-    ImGui::BeginChild("run-log", ImVec2(0, 0), true);
-    if (!state.run_ran || state.run_log.empty()) {
-        ImGui::TextDisabled("%s", tr("Launch Relink (or pick a log and press Refresh) to inspect its stdout/stderr here. Errors are highlighted.",
-                                     "启动 Relink（或刷新日志）后在这里查看 stdout/stderr；错误行会高亮。"));
-    } else {
-        std::istringstream stream(state.run_log);
-        std::string line;
-        int lines = 0;
-        while (std::getline(stream, line)) {
-            ++lines;
-            if (lines > 400) {
-                ImGui::TextDisabled("... (%d more lines; see the log file)", 0);
-                break;
-            }
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            const std::string low = lower(line);
-            const bool is_error = low.find("error") != std::string::npos || low.find("fatal") != std::string::npos ||
-                                  low.find("failed") != std::string::npos || low.find("bad-") != std::string::npos ||
-                                  low.find("crash") != std::string::npos || low.find("[rm] ") != std::string::npos && low.find("load") != std::string::npos;
-            const bool is_warn = !is_error && (low.find("warn") != std::string::npos || low.find("hint") != std::string::npos);
-            const ImVec4 color = is_error ? ImVec4(1.0f, 0.45f, 0.42f, 1.0f)
-                               : is_warn ? ImVec4(1.0f, 0.82f, 0.4f, 1.0f)
-                               : ImVec4(0.88f, 0.9f, 0.93f, 1.0f);
-            ImGui::TextColored(color, "%s", line.c_str());
+    // Row 1: Relink executable.
+    {
+        float y = ImGui::GetCursorScreenPos().y;
+        const char* launch_label = tr("Launch Relink", "启动 Relink");
+        const float launch_w = ui::button_width(launch_label);
+        const float input_w = std::max(180.0f, row_w - browse_w - 8.0f - launch_w - 10.0f);
+        ImGui::SetCursorScreenPos(ImVec2(row_x, y));
+        ImGui::SetNextItemWidth(input_w);
+        ImGui::InputTextWithHint("##relink-exe", tr("Relink executable (mhguxx-relink / .exe)", "Relink 可执行文件 (mhguxx-relink / .exe)"), &state.relink_exe);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Relink executable launched with cwd = Game root; stdout/stderr go to .work/workbench-logs/", "启动的 Relink 可执行文件（工作目录 = 游戏根目录）；stdout/stderr 写入 .work/workbench-logs/"));
+        browse_button("…##pick-exe", row_x + input_w + 6.0f, y, tr("Choose Relink executable", "选择 Relink 可执行文件"), [&] { pick_executable(state); });
+        ImGui::SetCursorScreenPos(ImVec2(row_x + row_w - launch_w, y));
+        if (ui::primary_button(launch_label, ImVec2(launch_w, row_h))) {
+            launch_relink(state);
+            refresh_run_log(state);
         }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Launch Relink detached from the game root; logs go to .work/workbench-logs/ (never /tmp); no save edits",
+                                                               "从游戏根目录脱离启动 Relink；日志写入 .work/workbench-logs/（不用 /tmp）；不改存档"));
+        ImGui::SetCursorScreenPos(ImVec2(row_x, y + row_h + style.ItemSpacing.y));
     }
-    ImGui::EndChild();
+    // Row 2: Game root.
+    {
+        float y = ImGui::GetCursorScreenPos().y;
+        const char* open_label = tr("Open game folder", "打开游戏目录");
+        const float open_w = ui::button_width(open_label);
+        const float input_w = std::max(180.0f, row_w - browse_w - 8.0f - open_w - 10.0f);
+        ImGui::SetCursorScreenPos(ImVec2(row_x, y));
+        ImGui::SetNextItemWidth(input_w);
+        if (ImGui::InputTextWithHint("##game-dir", tr("Game root (contains data/ and runtime_mods/)", "游戏根目录（含 data/ 与 runtime_mods/）"), &state.game_dir)) {
+            state.overwrite_installed = false;
+            state.install_backup.clear();
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Game root containing data/ and runtime_mods/ (default: directory of the Relink executable; --game-dir overrides)",
+                                                               "含 data/ 与 runtime_mods/ 的游戏根目录（默认 Relink 可执行文件所在目录；可用 --game-dir 覆盖）"));
+        browse_button("…##pick-game", row_x + input_w + 6.0f, y, tr("Choose game root folder", "选择游戏根目录"), [&] { pick_folder(state, DialogTarget::GameDir); });
+        ImGui::SetCursorScreenPos(ImVec2(row_x + row_w - open_w, y));
+        if (ui::secondary_button(open_label, ImVec2(open_w, row_h))) open_path(state, fs::u8path(state.game_dir), "game folder");
+        ImGui::SetCursorScreenPos(ImVec2(row_x, y + row_h + style.ItemSpacing.y));
+    }
+
+    // Row 3: Install current mod into <game>/runtime_mods.
+    {
+        float y = ImGui::GetCursorScreenPos().y;
+        ImGui::SetCursorScreenPos(ImVec2(row_x, y + (row_h - ImGui::GetTextLineHeight()) * 0.5f));
+        ImGui::Checkbox(tr("Overwrite installed mod", "覆盖已安装模组"), &state.overwrite_installed);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Replace an existing <game>/runtime_mods/<source-folder>; the previous copy is kept under <game>/.rmworkbench-install-*/previous/ before swapping",
+                                                               "覆盖已存在的 <游戏根>/runtime_mods/<源目录>；切换前旧版本保留在 <游戏根>/.rmworkbench-install-*/previous/"));
+        const char* install_label = tr("Install selected mod -> runtime_mods", "安装当前模组到 runtime_mods");
+        const float install_w = ui::button_width(install_label);
+        ImGui::SetCursorScreenPos(ImVec2(row_x + 260.0f, y));
+        const bool clicked = state.overwrite_installed ? ui::danger_button(install_label, ImVec2(install_w, row_h))
+                                                       : ui::secondary_button(install_label, ImVec2(install_w, row_h));
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s", state.overwrite_installed
+                                      ? tr("Overwrite is enabled: the existing installed copy is replaced (previous copy kept as backup outside runtime_mods)",
+                                           "已勾选覆盖：替换已安装的旧版本（旧版本保留在 runtime_mods 之外的备份目录）")
+                                      : tr("Copy the selected mod into <game>/runtime_mods/<source-folder>; overwrite is refused unless Overwrite installed mod is checked",
+                                           "复制当前模组到 <游戏根>/runtime_mods/<源目录>；未勾选“覆盖已安装模组”时拒绝覆盖"));
+        }
+        if (clicked) install_mod(state);
+        ImGui::SetCursorScreenPos(ImVec2(row_x, y + row_h + style.ItemSpacing.y));
+        small_hint(tr("Restart Relink to load. Replaced mods are kept outside runtime_mods; saves and enabled.txt are untouched.",
+                      "重启 Relink 生效。覆盖安装的旧目录保留在 runtime_mods 之外；不改存档与 enabled.txt。"));
+        if (!state.install_backup.empty()) {
+            small_hint((std::string(tr("Previous mod backup: ", "旧模组备份：")) + state.install_backup).c_str());
+        }
+        ImGui::Dummy(ImVec2(0.0f, 1.0f));
+    }
+
+    // Row 4: Launch log controls + tail viewer.
+    {
+        float y = ImGui::GetCursorScreenPos().y;
+        const char* refresh_label = tr("Refresh log", "刷新日志");
+        const char* open_log_label = tr("Open log file", "打开日志文件");
+        const char* open_mod_label = tr("Open mod folder", "打开模组目录");
+        const float refresh_w = ui::button_width(refresh_label);
+        const float open_log_w = ui::button_width(open_log_label);
+        const float open_mod_w = ui::button_width(open_mod_label);
+        const float buttons_w = refresh_w + 8.0f + open_log_w + 8.0f + open_mod_w;
+        const float caption_w = std::max(80.0f, row_w - buttons_w - 14.0f);
+        const char* cap_prefix = tr("Last launch log: ", "最近启动日志: ");
+        ImFont* mf = ui::mono_font();
+        {
+            const float fs = ui::font_size(mf);
+            const std::string cap = state.run_log_path.empty() ? std::string(tr("(none)", "（无）")) : state.run_log_path;
+            const float pre_w = ui::text_width(cap_prefix, mf);
+            const std::string shown = ui::elide_head(cap, std::max(20.0f, caption_w - pre_w), mf);
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->AddText(mf, fs, ImVec2(row_x, y + (row_h - fs) * 0.5f), ImGui::GetColorU32(ui::g_pal.muted), cap_prefix);
+            dl->AddText(mf, fs, ImVec2(row_x + pre_w, y + (row_h - fs) * 0.5f), ImGui::GetColorU32(state.run_log_path.empty() ? ui::g_pal.muted : ui::g_pal.text), shown.c_str());
+            if (!state.run_log_path.empty()) {
+                ImGui::SetCursorScreenPos(ImVec2(row_x, y));
+                ImGui::InvisibleButton("##run-log-path", ImVec2(caption_w, row_h));
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", state.run_log_path.c_str());
+            }
+        }
+        float bx = row_x + row_w - buttons_w;
+        ImGui::SetCursorScreenPos(ImVec2(bx, y));
+        if (ui::secondary_button(refresh_label, ImVec2(refresh_w, row_h))) refresh_run_log(state);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Read the tail of the last launch log (max 16KB)", "读取最近启动日志尾部（最多 16KB）"));
+        bx += refresh_w + 8.0f;
+        ImGui::SetCursorScreenPos(ImVec2(bx, y));
+        if (ui::secondary_button(open_log_label, ImVec2(open_log_w, row_h)) && !state.run_log_path.empty()) open_path(state, fs::u8path(state.run_log_path), "log file");
+        bx += open_log_w + 8.0f;
+        ImGui::SetCursorScreenPos(ImVec2(bx, y));
+        if (ui::secondary_button(open_mod_label, ImVec2(open_mod_w, row_h)) && state.selected >= 0) open_path(state, fs::u8path(state.mods[state.selected]), "mod folder");
+        ImGui::SetCursorScreenPos(ImVec2(row_x, y + row_h + style.ItemSpacing.y));
+        ImGui::Checkbox(tr("Auto refresh (0.75s)", "自动刷新 (0.75s)"), &state.auto_refresh_log);
+        ui::toolbar_hint(tr("log written under .work/workbench-logs/ (never /tmp); errors/warnings are highlighted", "日志写 .work/workbench-logs/（不用 /tmp）；错误/警告行会高亮"));
+        if (state.auto_refresh_log && !state.run_log_path.empty() && ImGui::GetTime() - state.last_log_refresh > 0.75) {
+            state.last_log_refresh = ImGui::GetTime();
+            refresh_run_log(state);
+        }
+        ImGui::Dummy(ImVec2(0.0f, 1.0f));
+    }
+
+    if (!state.run_ran || state.run_log.empty()) {
+        ui::empty_state(tr("No launch log yet", "尚无启动日志"),
+                        tr("Launch Relink (or pick a log and press Refresh log) to inspect its stdout/stderr here. Errors are highlighted; the log file is written under .work/workbench-logs/.",
+                           "启动 Relink（或刷新日志）后在这里查看 stdout/stderr；错误行会高亮；日志文件写入 .work/workbench-logs/。"));
+        return;
+    }
+    const float body_h = std::max(120.0f, ImGui::GetContentRegionAvail().y - 2.0f);
+    ui::box_begin("run-log", body_h, true);
+    std::istringstream stream(state.run_log);
+    std::string line;
+    int lines = 0;
+    while (std::getline(stream, line)) {
+        ++lines;
+        if (lines > 400) {
+            ImGui::TextDisabled("... (more lines; see the log file)");
+            break;
+        }
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const std::string low = lower(line);
+        const bool is_error = low.find("error") != std::string::npos || low.find("fatal") != std::string::npos || low.find("failed") != std::string::npos ||
+                              low.find("bad-") != std::string::npos || low.find("crash") != std::string::npos ||
+                              (low.find("[rm] ") != std::string::npos && low.find("load") != std::string::npos);
+        const bool is_warn = !is_error && (low.find("warn") != std::string::npos || low.find("hint") != std::string::npos);
+        if (is_error) ImGui::PushStyleColor(ImGuiCol_Text, ui::g_pal.err);
+        else if (is_warn) ImGui::PushStyleColor(ImGuiCol_Text, ui::g_pal.warn);
+        ImGui::TextUnformatted(line.c_str());
+        if (is_error || is_warn) ImGui::PopStyleColor();
+    }
+    ui::box_end();
 }
 
 void draw_builder_tab(AppState& state) {
-    ImGui::TextDisabled("%s", tr("M3 content builder: generate a Lua content mod (item/armor/weapon) via rmtool content new + rmod_check.",
-                                 "M3 内容构建器：通过 rmtool content new 生成 Lua 内容模组（item/armor/weapon）并自动 rmod_check。"));
-    ImGui::Separator();
+    small_hint(tr("M3 content builder: generate a Lua content mod (item/armor/weapon) via rmtool content new + rmod_check.",
+                  "M3 内容构建器：通过 rmtool content new 生成 Lua 内容模组（item/armor/weapon）并自动 rmod_check。"));
+    ImGui::Dummy(ImVec2(0.0f, 1.0f));
+    auto small_label = [](const char* text) {
+        ui::push_font(ui::small_font());
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (ImGui::GetFrameHeight() - ui::font_size(ui::small_font())) * 0.5f);
+        ImGui::TextDisabled("%s", text);
+        ui::pop_font(ui::small_font());
+    };
+    const float row_w = ImGui::GetContentRegionAvail().x;
     const char* types[] = {"item", "armor", "weapon"};
     int type_index = 0;
     for (int i = 0; i < 3; ++i) if (state.builder_type == types[i]) type_index = i;
-    ImGui::SetNextItemWidth(160);
-    if (ImGui::Combo(tr("Type", "类型"), &type_index, types, 3)) {
+    small_label(tr("Type", "类型"));
+    ImGui::SameLine(0.0f, 6.0f);
+    ImGui::SetNextItemWidth(110);
+    if (ImGui::Combo("##builder-type", &type_index, types, 3)) {
         state.builder_type = types[type_index];
         if (state.builder_type == "item") {
             state.builder_native_id = "5301";
@@ -5182,106 +5944,109 @@ void draw_builder_tab(AppState& state) {
             state.builder_name = "My Weapon";
         }
     }
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(180);
-    ImGui::InputText(tr("Mod ID", "模组 ID"), &state.builder_mod_id);
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(140);
-    ImGui::InputText(tr("Native ID", "游戏原生 ID"), &state.builder_native_id);
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(260);
-    ImGui::InputText(tr("Display name", "显示名称"), &state.builder_name);
+    ImGui::SameLine(0.0f, 10.0f);
+    small_label(tr("Mod ID", "模组 ID"));
+    ImGui::SameLine(0.0f, 6.0f);
+    ImGui::SetNextItemWidth(190);
+    ImGui::InputText("##builder-mod-id", &state.builder_mod_id);
+    ImGui::SameLine(0.0f, 10.0f);
+    small_label(tr("Native ID", "游戏原生 ID"));
+    ImGui::SameLine(0.0f, 6.0f);
+    ImGui::SetNextItemWidth(130);
+    ImGui::InputText("##builder-native-id", &state.builder_native_id);
+    ImGui::SameLine(0.0f, 10.0f);
+    small_label(tr("Display name", "显示名称"));
+    ImGui::SameLine(0.0f, 6.0f);
+    ImGui::SetNextItemWidth(std::max(140.0f, ImGui::GetContentRegionAvail().x - 4.0f));
+    ImGui::InputText("##builder-name", &state.builder_name);
 
-    ImGui::SetNextItemWidth(520);
+    // Row 2: description / content key / destination.
+    small_label(tr("Description", "描述"));
+    ImGui::SameLine(0.0f, 6.0f);
+    const float key_w = 170.0f;
+    const float dest_w = 210.0f;
+    const float desc_w = std::max(160.0f, row_w - (key_w + dest_w) - 110.0f);
+    ImGui::SetNextItemWidth(desc_w);
     ImGui::InputTextWithHint("##builder-desc", tr("Description (optional)", "描述（可选）"), &state.builder_description);
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(240);
+    ImGui::SameLine(0.0f, 10.0f);
+    small_label(tr("Content key", "内容键"));
+    ImGui::SameLine(0.0f, 6.0f);
+    ImGui::SetNextItemWidth(key_w);
     ImGui::InputTextWithHint("##builder-key", tr("Content key (optional)", "内容键（可选）"), &state.builder_content_key);
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(240);
+    ImGui::SameLine(0.0f, 10.0f);
+    small_label(tr("Destination", "输出目录"));
+    ImGui::SameLine(0.0f, 6.0f);
+    ImGui::SetNextItemWidth(std::max(120.0f, ImGui::GetContentRegionAvail().x - 4.0f));
     ImGui::InputTextWithHint("##builder-dest", tr("Destination root", "输出目录"), &state.builder_dest);
 
-    ImGui::SeparatorText(tr("Per-type fields", "按类型参数"));
+    ui::section(tr("Per-type fields", "按类型参数"));
+    auto field = [&](const char* label, const char* id, std::string* value, float width) {
+        small_label(label);
+        ImGui::SameLine(0.0f, 6.0f);
+        ImGui::SetNextItemWidth(width);
+        ImGui::InputText(id, value);
+    };
     if (state.builder_type == "item") {
-        ImGui::SetNextItemWidth(120);
-        ImGui::InputText(tr("Icon type", "图标类型"), &state.builder_icon_type);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(100);
-        ImGui::InputText(tr("Rarity", "稀有度"), &state.builder_rarity);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(120);
-        ImGui::InputText(tr("Sell price", "售价"), &state.builder_sell_price);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(120);
-        ImGui::InputText(tr("Max carry", "最大携带"), &state.builder_max_carry);
+        field(tr("Icon type", "图标类型"), "##builder-icon", &state.builder_icon_type, 110.0f);
+        ImGui::SameLine(0.0f, 12.0f);
+        field(tr("Rarity", "稀有度"), "##builder-rarity-item", &state.builder_rarity, 100.0f);
+        ImGui::SameLine(0.0f, 12.0f);
+        field(tr("Sell price", "售价"), "##builder-sell", &state.builder_sell_price, 110.0f);
+        ImGui::SameLine(0.0f, 12.0f);
+        field(tr("Max carry", "最大携带"), "##builder-carry", &state.builder_max_carry, 110.0f);
     } else if (state.builder_type == "armor") {
-        ImGui::SetNextItemWidth(120);
-        ImGui::InputText(tr("Part (0..4)", "部位 (0..4)"), &state.builder_part);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(120);
-        ImGui::InputText(tr("Model ID", "模型 ID"), &state.builder_model_id);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(120);
-        ImGui::InputText(tr("Price", "价格"), &state.builder_price);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(120);
-        ImGui::InputText(tr("Defense (0..255)", "防御 (0..255)"), &state.builder_defense);
+        field(tr("Part (0..4)", "部位 (0..4)"), "##builder-part", &state.builder_part, 100.0f);
+        ImGui::SameLine(0.0f, 12.0f);
+        field(tr("Model ID", "模型 ID"), "##builder-model-armor", &state.builder_model_id, 100.0f);
+        ImGui::SameLine(0.0f, 12.0f);
+        field(tr("Price", "价格"), "##builder-price-armor", &state.builder_price, 100.0f);
+        ImGui::SameLine(0.0f, 12.0f);
+        field(tr("Defense (0..255)", "防御 (0..255)"), "##builder-defense", &state.builder_defense, 100.0f);
     } else {
         static const char* weapon_kinds[] = {"gs", "ls", "sns", "db", "hammer", "hh", "lance", "gl", "sa", "cb", "ig", "lbg", "hbg", "bow"};
         int kind_index = 0;
         for (int i = 0; i < 14; ++i) if (state.builder_weapon_kind == weapon_kinds[i]) kind_index = i;
-        ImGui::SetNextItemWidth(120);
-        if (ImGui::Combo(tr("Weapon kind", "武器种类"), &kind_index, weapon_kinds, 14)) state.builder_weapon_kind = weapon_kinds[kind_index];
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(120);
-        ImGui::InputText(tr("Attack", "攻击"), &state.builder_attack);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(120);
-        ImGui::InputText(tr("Kire type (0..163)", "斩味类型 (0..163)"), &state.builder_kire_type);
-        ImGui::SetNextItemWidth(110);
-        ImGui::InputText(tr("Model ID", "模型 ID"), &state.builder_model_id);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(110);
-        ImGui::InputText(tr("Price", "价格"), &state.builder_price);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(90);
-        ImGui::InputText(tr("Rarity (1..11)", "稀有度 (1..11)"), &state.builder_rarity);
+        small_label(tr("Weapon kind", "武器种类"));
+        ImGui::SameLine(0.0f, 6.0f);
+        ImGui::SetNextItemWidth(100);
+        if (ImGui::Combo("##builder-weapon-kind", &kind_index, weapon_kinds, 14)) state.builder_weapon_kind = weapon_kinds[kind_index];
+        ImGui::SameLine(0.0f, 10.0f);
+        field(tr("Attack", "攻击"), "##builder-attack", &state.builder_attack, 80.0f);
+        ImGui::SameLine(0.0f, 10.0f);
+        field(tr("Kire type (0..163)", "斩味类型 (0..163)"), "##builder-kire", &state.builder_kire_type, 95.0f);
+        ImGui::SameLine(0.0f, 10.0f);
+        field(tr("Model ID", "模型 ID"), "##builder-model-weapon", &state.builder_model_id, 80.0f);
+        ImGui::SameLine(0.0f, 10.0f);
+        field(tr("Price", "价格"), "##builder-price-weapon", &state.builder_price, 80.0f);
+        ImGui::SameLine(0.0f, 10.0f);
+        field(tr("Rarity (1..11)", "稀有度 (1..11)"), "##builder-rarity-weapon", &state.builder_rarity, 80.0f);
     }
-    ImGui::Separator();
-    if (ImGui::Button(tr("Generate content mod", "生成内容模组"))) run_content_builder(state);
-    ImGui::SameLine();
-    if (ImGui::Button(tr("Open output folder", "打开输出目录"))) open_path(state, abs_from_cwd(state.builder_dest), "output folder");
-    ImGui::SameLine();
-    ImGui::TextDisabled("%s", tr("native IDs must not collide with vanilla/other mods; back up saves before testing",
-                                 "原生 ID 不得与原版/其他模组冲突；测试前备份存档"));
-    ImGui::Separator();
-    ImGui::BeginChild("builder-output", ImVec2(0, 0), true);
+    ImGui::Dummy(ImVec2(0.0f, 1.0f));
+    const char* generate_label = tr("Generate content mod", "生成内容模组");
+    const char* open_label = tr("Open output folder", "打开输出目录");
+    const float generate_w = ui::button_width(generate_label);
+    const float open_w = ui::button_width(open_label);
+    if (ui::primary_button(generate_label, ImVec2(generate_w, ImGui::GetFrameHeight()))) run_content_builder(state);
+    ImGui::SameLine(0.0f, 8.0f);
+    if (ui::secondary_button(open_label, ImVec2(open_w, ImGui::GetFrameHeight()))) open_path(state, abs_from_cwd(state.builder_dest), "output folder");
+    ui::toolbar_hint(tr("native IDs must not collide with vanilla/other mods; back up saves before testing", "原生 ID 不得与原版/其他模组冲突；测试前备份存档"));
+    ImGui::Dummy(ImVec2(0.0f, 1.0f));
     if (state.builder_output.empty()) {
-        ImGui::TextDisabled("%s", tr("Fill fields and press Generate. Output: <dest>/<mod-id>/ with mod.ini, main.lua, lib/ and README.",
-                                     "填写参数后点击“生成内容模组”。输出：<dest>/<mod-id>/（mod.ini、main.lua、lib/、README）。"));
+        ui::empty_state(tr("No output yet", "尚未生成内容模组"),
+                        tr("Fill the fields and press Generate. Output: <dest>/<mod-id>/ with mod.ini, main.lua, lib/ and README.",
+                           "填写参数后点击「生成内容模组」。输出：<dest>/<mod-id>/（mod.ini、main.lua、lib/、README）。"));
     } else {
-        ImGui::TextUnformatted(state.builder_output.c_str());
+        const float h = std::max(100.0f, ImGui::GetContentRegionAvail().y - 2.0f);
+        ascii_code_box("builder-output", state.builder_output, h);
     }
-    ImGui::EndChild();
 }
 
 // --------------------------------------------------------------------------- diagnostics tab UI
 
-ImVec4 diag_ok_color(const AppState& state) {
-    return state.light_theme ? ImVec4(0.08f, 0.46f, 0.18f, 1.0f) : ImVec4(0.45f, 0.90f, 0.50f, 1.0f);
-}
-
-ImVec4 diag_error_color(const AppState& state) {
-    return state.light_theme ? ImVec4(0.72f, 0.12f, 0.10f, 1.0f) : ImVec4(1.0f, 0.50f, 0.45f, 1.0f);
-}
-
-ImVec4 diag_warn_color(const AppState& state) {
-    return state.light_theme ? ImVec4(0.58f, 0.38f, 0.02f, 1.0f) : ImVec4(1.0f, 0.82f, 0.40f, 1.0f);
-}
-
-ImVec4 diag_info_color(const AppState& state) {
-    return state.light_theme ? ImVec4(0.08f, 0.30f, 0.55f, 1.0f) : ImVec4(0.60f, 0.84f, 1.0f, 1.0f);
-}
+ImVec4 diag_ok_color(const AppState&) { return ui::g_pal.ok; }
+ImVec4 diag_error_color(const AppState&) { return ui::g_pal.err; }
+ImVec4 diag_warn_color(const AppState&) { return ui::g_pal.warn; }
+ImVec4 diag_info_color(const AppState&) { return ui::g_pal.info; }
 
 std::string join_string_array(const json& value, const std::string& sep) {
     std::string out;
@@ -5343,7 +6108,7 @@ void draw_explain_message(AppState& state, const char* kind, const json& entry) 
 
 void draw_diagnostics_tab(AppState& state) {
     if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) {
-        ImGui::TextWrapped("%s", tr("Select a mod in the left panel to run diagnostics.", "请先在左侧选择一个模组，再运行诊断。"));
+        ui::empty_state(tr("Select a mod first", "请先选择模组"), tr("Pick a mod in the left panel to run diagnostics for it.", "请先在左侧选择一个模组，再运行诊断。"));
         return;
     }
     const std::string mod = state.mods[state.selected];
@@ -5351,40 +6116,46 @@ void draw_diagnostics_tab(AppState& state) {
     // so opening/reopening this tab for a mod runs all three sections once.
     if (state.diag_mod != mod) run_all_diagnostics(state);
 
-    if (ImGui::Button(tr("Refresh all diagnostics", "刷新全部诊断"))) run_all_diagnostics(state);
+    ImGuiStyle& style = ImGui::GetStyle();
+    const float row_x = ImGui::GetCursorScreenPos().x;
+    const float row_y = ImGui::GetCursorScreenPos().y;
+    const float row_h = ImGui::GetFrameHeight();
+    const char* refresh_label = tr("Refresh all diagnostics", "刷新全部诊断");
+    if (ui::primary_button(refresh_label, ImVec2(ui::button_width(refresh_label), row_h))) run_all_diagnostics(state);
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("%s", tr("Re-run explain --check, locale report and deps for this mod (read-only; only the locale write button writes files)",
                                    "重新运行当前模组的 explain --check、locale report 与 deps（只读；只有本地化写入按钮会写文件）"));
     }
-    ImGui::SameLine();
-    ImGui::TextDisabled("%s", tr("read-only except Fill missing keys (write)", "除“补全缺失键（写入）”外均为只读"));
-    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-    ImGui::TextWrapped("%s: %s", tr("selected mod", "当前模组"), mod.c_str());
-    ImGui::PopStyleColor();
-    ImGui::Separator();
+    ui::toolbar_hint(tr("read-only except Fill missing keys (write) · re-runs explain --check, locale report and deps",
+                        "除「补全缺失键（写入）」外均为只读 · 重跑 explain --check、locale report 与 deps"));
+    ImGui::SetCursorScreenPos(ImVec2(row_x, row_y + row_h + style.ItemSpacing.y));
+    ui::path_caption(mod, tr("Selected mod: ", "当前模组: "));
+    ImGui::Dummy(ImVec2(0.0f, 1.0f));
     ImGui::BeginChild("diag-scroll", ImVec2(0, 0), false);
 
     // ---- Explain check -----------------------------------------------------
-    ImGui::SeparatorText(tr("Explain check (rmtool explain --check)", "错误解释（explain --check）"));
-    if (ImGui::Button(tr("Run explain check", "运行错误解释"))) run_explain_check(state);
-    ImGui::SameLine();
-    ImGui::TextDisabled("%s", tr("rmod_check errors/warnings -> topics with cause/fix/see", "rmod_check 错误/警告 -> 主题（cause/fix/see）"));
+    ui::section(tr("Explain check", "错误解释"), "rmtool explain --check");
+    {
+        const char* run_label = tr("Run explain check", "运行错误解释");
+        const float bh = ImGui::GetFrameHeight();
+        if (ui::secondary_button(run_label, ImVec2(ui::button_width(run_label), bh))) run_explain_check(state);
+        ui::toolbar_hint(tr("rmod_check errors/warnings -> topics with cause/fix/see", "rmod_check 错误/警告 -> 主题（cause/fix/see）"));
+    }
     if (!state.explain_ran) {
-        ImGui::TextDisabled("%s", tr("Not run yet.", "尚未运行。"));
+        ui::empty_state(tr("Not run yet", "尚未运行"), tr("Press Run explain check to map rmod_check errors/warnings to explain topics.", "点击「运行错误解释」把 rmod_check 错误/警告映射到 explain 主题。"));
     } else if (!state.explain_result.is_object()) {
         ImGui::TextColored(diag_error_color(state), "%s", tr("explain failed to run; see log.", "explain 运行失败，见日志。"));
         if (!state.explain_error.empty()) ImGui::TextWrapped("%s", cli_error_summary(state.explain_error).c_str());
     } else {
         const bool ok = state.explain_result.value("ok", false);
         const int rc = state.explain_result.value("returncode", 0);
-        ImGui::TextColored(ok ? diag_ok_color(state) : diag_error_color(state), "%s",
-                           ok ? tr("explain check: OK (no errors)", "explain 检查：通过（无错误）") : tr("explain check: errors found", "explain 检查：发现错误"));
-        ImGui::SameLine();
-        ImGui::TextDisabled("returncode=%d", rc);
+        char detail[48];
+        std::snprintf(detail, sizeof detail, "returncode=%d", rc);
+        status_row(ok ? tr("explain check OK", "explain 检查通过") : tr("explain found errors", "explain 检查发现错误"),
+                   ok ? diag_ok_color(state) : diag_error_color(state), detail);
         if (state.explain_result.contains("results") && state.explain_result["results"].is_array()) {
             for (const auto& entry : state.explain_result["results"]) {
                 if (!entry.is_object()) continue;
-                ImGui::TextDisabled("%s: %s", tr("target", "目标"), entry.value("target", "").c_str());
                 int n_errors = 0;
                 int n_warnings = 0;
                 for (const char* kind : {"errors", "warnings"}) {
@@ -5395,44 +6166,53 @@ void draw_diagnostics_tab(AppState& state) {
                         if (item.is_object()) draw_explain_message(state, kind, item);
                     }
                 }
-                if (n_errors == 0 && n_warnings == 0) ImGui::TextDisabled("%s", tr("0 errors, 0 warnings", "0 个错误，0 个警告"));
+                if (n_errors == 0 && n_warnings == 0) ui::pill(tr("0 errors, 0 warnings", "0 个错误，0 个警告"), ui::g_pal.ok, true);
             }
         }
     }
 
     // ---- Locale report + explicit fill ------------------------------------
-    ImGui::SeparatorText(tr("Locale report (rmtool locale report / fill)", "本地化报告（locale report / fill）"));
-    if (ImGui::Button(tr("Run locale report", "运行本地化报告"))) run_locale_report(state);
-    ImGui::SameLine();
-    if (ImGui::Button(tr("Fill dry-run", "补全预览（dry-run）"))) run_locale_fill(state, false);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Plan missing locale keys from the reference language; writes nothing", "预览从参考语言补齐缺失键的计划；不写文件"));
-    ImGui::SameLine();
+    ui::section(tr("Locale report", "本地化报告"), "rmtool locale report / fill");
     const size_t additions = diagnostic_additions(state);
     const bool dirty = state.file_modified && state.selected_file.rfind("locales/", 0) == 0;
     const char* popup = tr("Confirm missing keys", "确认补全缺失键");
-    ImGui::BeginDisabled(!additions || dirty);
-    if (ImGui::Button(tr("Fill missing keys (write)", "补全缺失键（写入）"))) ImGui::OpenPopup(popup);
-    ImGui::EndDisabled();
+    {
+        const float bh = ImGui::GetFrameHeight();
+        const char* run_label = tr("Run locale report", "运行本地化报告");
+        const char* dry_label = tr("Fill dry-run", "补全预览（dry-run）");
+        const char* write_label = tr("Fill missing keys (write)", "补全缺失键（写入）");
+        if (ui::secondary_button(run_label, ImVec2(ui::button_width(run_label), bh))) run_locale_report(state);
+        ImGui::SameLine(0.0f, 8.0f);
+        if (ui::secondary_button(dry_label, ImVec2(ui::button_width(dry_label), bh))) run_locale_fill(state, false);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Plan missing locale keys from the reference language; writes nothing", "预览从参考语言补齐缺失键的计划；不写文件"));
+        ImGui::SameLine(0.0f, 8.0f);
+        ImGui::BeginDisabled(!additions || dirty);
+        if (ui::primary_button(write_label, ImVec2(ui::button_width(write_label), bh))) ImGui::OpenPopup(popup);
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("%s", (!additions || dirty)
+                                      ? tr("Needs a Fill dry-run with planned additions and no unsaved locale edits", "需要先「补全预览」得到待补键，且没有未保存的语言文件修改")
+                                      : tr("Write the previewed additions from en.ini to existing language files (confirm in the dialog; save/reload pending locale edits first)",
+                                           "把预览的 en.ini 缺失键写入现有语言文件（需在弹窗确认；请先保存/重读未保存的语言文件修改）"));
+        }
+    }
     if (ImGui::BeginPopupModal(popup, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::PushTextWrapPos(460);
         ImGui::TextWrapped("%s", mod.c_str());
         ImGui::TextWrapped(tr("Copy %zu missing value(s) from en.ini to existing languages? Review and translate them afterwards.",
                               "从 en.ini 向现有语言文件补齐 %zu 个值。写入后仍需翻译。"), additions);
         ImGui::PopTextWrapPos();
-        if (ImGui::Button(tr("Cancel", "取消"))) ImGui::CloseCurrentPopup();
+        if (ui::secondary_button(tr("Cancel", "取消"))) ImGui::CloseCurrentPopup();
         ImGui::SameLine();
         ImGui::BeginDisabled(!additions || dirty);
-        if (ImGui::Button(tr("Write files", "确认写入"))) {
+        if (ui::primary_button(tr("Write files", "确认写入"))) {
             run_locale_fill(state, true);
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndDisabled();
         ImGui::EndPopup();
     }
-    ImGui::TextWrapped("%s", dirty
-        ? tr("Save or reload your locale edits in Files first.", "请先在源码页保存或重读语言文件。")
-        : tr("Preview before writing. Use Locales for other reference languages or new files.",
-             "请先预览后再确认写入。切换参考语言或新建语言文件请使用本地化页。"));
+    if (dirty) ImGui::TextColored(diag_warn_color(state), "%s", tr("Save or reload your locale edits in Files first.", "请先在源码页保存或重读语言文件。"));
     if (state.locale_fill_ran) {
         if (!state.locale_fill_result.is_object()) {
             ImGui::TextColored(diag_error_color(state), "%s", state.locale_fill_write ? tr("locale fill (write) failed; see log.", "本地化补全（写入）失败，见日志。")
@@ -5445,7 +6225,7 @@ void draw_diagnostics_tab(AppState& state) {
                 ? (changed ? tr("locale fill (write): files updated", "本地化补全（写入）：文件已更新")
                            : tr("locale fill (write): nothing to write", "本地化补全（写入）：没有需要写入的键"))
                 : tr("locale fill (dry-run): planned additions, nothing written", "本地化补全（dry-run）：仅预览，未写入");
-            ImGui::TextColored(write ? (changed ? diag_ok_color(state) : diag_warn_color(state)) : diag_info_color(state), "%s", summary);
+            status_row(summary, write ? (changed ? diag_ok_color(state) : diag_warn_color(state)) : diag_info_color(state));
             const json* changes = state.locale_fill_result.contains("changes") && state.locale_fill_result["changes"].is_object()
                                       ? &state.locale_fill_result["changes"]
                                       : nullptr;
@@ -5469,14 +6249,15 @@ void draw_diagnostics_tab(AppState& state) {
         }
     }
     if (!state.locale_ran) {
-        ImGui::TextDisabled("%s", tr("Not run yet.", "尚未运行。"));
+        small_hint(tr("Not run yet.", "尚未运行。"));
     } else if (!state.locale_report.is_object()) {
         ImGui::TextColored(diag_error_color(state), "%s",
                            tr("locale report failed (no locales/ directory or CLI error); see log.", "本地化报告失败（缺少 locales/ 目录或 CLI 错误），见日志。"));
         if (!state.locale_error.empty()) ImGui::TextWrapped("%s", cli_error_summary(state.locale_error).c_str());
     } else {
         const bool ok = state.locale_report.value("ok", false);
-        ImGui::TextColored(ok ? diag_ok_color(state) : diag_error_color(state), "%s", ok ? tr("locale report: OK", "本地化报告：通过") : tr("locale report: issues found", "本地化报告：发现问题"));
+        status_row(ok ? tr("locale report OK", "本地化报告通过") : tr("locale report found issues", "本地化报告发现问题"),
+                   ok ? diag_ok_color(state) : diag_error_color(state));
         const std::string reference = state.locale_report.value("reference", "en");
         const std::string langs = state.locale_report.contains("languages") ? join_string_array(state.locale_report["languages"], ", ") : std::string();
         ImGui::TextWrapped("%s: %s | %s: %s | %s: %lld", tr("reference", "参考语言"), reference.c_str(),
@@ -5536,12 +6317,15 @@ void draw_diagnostics_tab(AppState& state) {
     }
 
     // ---- Deps --------------------------------------------------------------
-    ImGui::SeparatorText(tr("Dependencies (rmtool deps)", "依赖分析（deps）"));
-    if (ImGui::Button(tr("Run deps", "运行依赖分析"))) run_deps_check(state);
-    ImGui::SameLine();
-    ImGui::TextDisabled("%s", tr("mods, load order, edges, conflicts, issues (rmtool deps MOD --json)", "模组、加载顺序、依赖边、冲突、问题（rmtool deps MOD --json）"));
+    ui::section(tr("Dependencies", "依赖分析"), "rmtool deps");
+    {
+        const float bh = ImGui::GetFrameHeight();
+        const char* run_label = tr("Run deps", "运行依赖分析");
+        if (ui::secondary_button(run_label, ImVec2(ui::button_width(run_label), bh))) run_deps_check(state);
+        ui::toolbar_hint(tr("mods, load order, edges, conflicts, advisories and issues", "模组、加载顺序、依赖边、冲突、advisory 提示与问题"));
+    }
     if (!state.deps_ran) {
-        ImGui::TextDisabled("%s", tr("Not run yet.", "尚未运行。"));
+        ui::empty_state(tr("Not run yet", "尚未运行"), tr("Press Run deps to trace the selected mod and its sibling dependencies.", "点击「运行依赖分析」检查所选模组及其同级依赖。"));
     } else if (!state.deps_result.is_object()) {
         ImGui::TextColored(diag_error_color(state), "%s",
                            state.deps_available ? tr("deps failed; see log.", "deps 运行失败，见日志。")
@@ -5551,12 +6335,33 @@ void draw_diagnostics_tab(AppState& state) {
     } else {
         const json& deps = state.deps_result;
         const bool ok = json_bool(deps, "ok", false);
-        ImGui::TextColored(ok ? diag_ok_color(state) : diag_error_color(state), "%s", ok ? tr("deps: OK", "依赖：通过") : tr("deps: issues found", "依赖：发现问题"));
+        status_row(ok ? tr("deps OK", "依赖检查通过") : tr("deps found issues", "依赖发现问题"), ok ? diag_ok_color(state) : diag_error_color(state));
         const std::string target = json_string(deps, "target");
-        if (!target.empty()) {
-            ImGui::SameLine();
-            ImGui::TextDisabled("%s: %s", tr("target", "目标"), target.c_str());
-        }
+        if (!target.empty() && target != mod) ui::path_caption(target, tr("Target: ", "目标: "));
+        // Alias-resolved edges/conflicts/advisories carry `alias: true` and
+        // `providers: [{id, version}]`; show them inline so the new
+        // provides/alias tiers are visible in the panel.
+        auto alias_suffix = [&](const json& item) {
+            std::string suffix;
+            if (json_bool(item, "alias", false)) {
+                suffix += tr(" (alias", "（别名");
+                if (item.contains("providers") && item["providers"].is_array() && !item["providers"].empty()) {
+                    std::string ps;
+                    for (const auto& provider : item["providers"]) {
+                        if (!provider.is_object()) continue;
+                        const std::string pid = json_string(provider, "id");
+                        if (pid.empty()) continue;
+                        if (!ps.empty()) ps += ", ";
+                        ps += pid;
+                        const std::string pver = json_string(provider, "version");
+                        if (!pver.empty()) ps += "@" + pver;
+                    }
+                    if (!ps.empty()) suffix += " -> " + ps;
+                }
+                suffix += ")";
+            }
+            return suffix;
+        };
         if (deps.contains("mods") && deps["mods"].is_array()) {
             std::string mod_list;
             for (const auto& mod_entry : deps["mods"]) {
@@ -5567,8 +6372,19 @@ void draw_diagnostics_tab(AppState& state) {
                 if (!mod_list.empty()) mod_list += ", ";
                 mod_list += mod_id;
                 if (!version.empty()) mod_list += "@" + version;
+                if (mod_entry.contains("provides") && mod_entry["provides"].is_array() && !mod_entry["provides"].empty()) {
+                    mod_list += " " + std::string(tr("provides", "提供")) + " " + join_string_array(mod_entry["provides"], ", ");
+                }
             }
             if (!mod_list.empty()) ImGui::TextWrapped("%s (%zu): %s", tr("mods", "模组"), deps["mods"].size(), mod_list.c_str());
+        }
+        if (deps.contains("aliases") && deps["aliases"].is_object() && !deps["aliases"].empty()) {
+            std::string aliases;
+            for (auto it = deps["aliases"].begin(); it != deps["aliases"].end(); ++it) {
+                if (!aliases.empty()) aliases += "; ";
+                aliases += it.key() + " -> " + join_string_array(it.value(), ", ");
+            }
+            ImGui::TextWrapped("%s: %s", tr("aliases", "别名"), aliases.c_str());
         }
         const std::string order = deps.contains("order") ? join_string_array(deps["order"], " -> ") : std::string();
         ImGui::TextWrapped("%s: %s", tr("load order", "加载顺序"), order.empty() ? tr("(none)", "（无）") : order.c_str());
@@ -5589,6 +6405,8 @@ void draw_diagnostics_tab(AppState& state) {
         }
         const bool no_edges = !deps.contains("edges") || !deps["edges"].is_array() || deps["edges"].empty();
         const bool no_conflicts = !deps.contains("conflicts") || !deps["conflicts"].is_array() || deps["conflicts"].empty();
+        const bool no_soft = !deps.contains("soft_conflicts") || !deps["soft_conflicts"].is_array() || deps["soft_conflicts"].empty();
+        const bool no_advisories = !deps.contains("advisories") || !deps["advisories"].is_array() || deps["advisories"].empty();
         const bool no_issues = !deps.contains("issues") || !deps["issues"].is_array() || deps["issues"].empty();
         const bool no_errors = !deps.contains("errors") || !deps["errors"].is_array() || deps["errors"].empty();
         const bool no_warnings = !deps.contains("warnings") || !deps["warnings"].is_array() || deps["warnings"].empty();
@@ -5599,7 +6417,8 @@ void draw_diagnostics_tab(AppState& state) {
             empty_bits += tr(en_text, zh_text);
         };
         if (no_edges) add_empty_bit("edges: none", "依赖边：无");
-        if (no_conflicts) add_empty_bit("conflicts: none", "冲突：无");
+        if (no_conflicts && no_soft) add_empty_bit("conflicts: none", "冲突：无");
+        if (no_advisories) add_empty_bit("advisories: none", "advisory：无");
         if (no_issues && no_errors && no_warnings && no_cycles) add_empty_bit("issues: none", "问题：无");
         if (!empty_bits.empty()) ImGui::TextDisabled("%s", empty_bits.c_str());
         if (!no_edges) {
@@ -5621,6 +6440,7 @@ void draw_diagnostics_tab(AppState& state) {
                 line += " " + tag;
                 if (optional) line += tr(" (optional)", "（可选）");
                 if (!installed_version.empty()) line += " @" + installed_version;
+                line += alias_suffix(edge);
                 if (!issue.empty()) line += " - " + issue;
                 ImGui::PushStyleColor(ImGuiCol_Text, color);
                 ImGui::TextWrapped("%s", line.c_str());
@@ -5643,7 +6463,54 @@ void draw_diagnostics_tab(AppState& state) {
                     const std::string version = json_string(conflict, "installed_version");
                     if (!version.empty()) line += " @" + version;
                 }
+                line += alias_suffix(conflict);
                 ImGui::PushStyleColor(ImGuiCol_Text, is_conflict ? diag_error_color(state) : diag_warn_color(state));
+                ImGui::TextWrapped("%s", line.c_str());
+                ImGui::PopStyleColor();
+            }
+        }
+        if (!no_soft) {
+            ImGui::TextDisabled("%s:", tr("soft conflicts (advisory)", "软冲突（advisory）"));
+            for (const auto& conflict : deps["soft_conflicts"]) {
+                if (!conflict.is_object()) continue;
+                const std::string from = json_string(conflict, "from");
+                const std::string to = json_string(conflict, "to");
+                const std::string range = json_string(conflict, "range");
+                const bool installed = json_bool(conflict, "installed", false);
+                const bool is_conflict = json_bool(conflict, "conflict", installed);
+                std::string line = "  " + from + " vs " + to;
+                if (!range.empty()) line += " [" + range + "]";
+                line += is_conflict ? tr(" SOFT-CONFLICT (warning)", " 软冲突（警告）") : tr(" (not installed)", "（未安装）");
+                if (installed) {
+                    const std::string version = json_string(conflict, "installed_version");
+                    if (!version.empty()) line += " @" + version;
+                }
+                line += alias_suffix(conflict);
+                ImGui::PushStyleColor(ImGuiCol_Text, is_conflict ? diag_warn_color(state) : diag_ok_color(state));
+                ImGui::TextWrapped("%s", line.c_str());
+                ImGui::PopStyleColor();
+            }
+        }
+        if (!no_advisories) {
+            ImGui::TextDisabled("%s:", tr("advisories (recommends / suggests)", "advisory 建议（recommends / suggests）"));
+            for (const auto& adv : deps["advisories"]) {
+                if (!adv.is_object()) continue;
+                const std::string from = json_string(adv, "from");
+                const std::string to = json_string(adv, "to");
+                const std::string range = json_string(adv, "range");
+                const std::string tier = json_string(adv, "tier", "recommends");
+                const bool installed = json_bool(adv, "installed", false);
+                const bool satisfied = json_bool(adv, "satisfied", installed);
+                std::string line = "  " + from + " " + tier + " " + to;
+                if (!range.empty()) line += " [" + range + "]";
+                if (satisfied) line += " OK";
+                else line += installed ? " UNSAT" : " MISSING";
+                const std::string version = json_string(adv, "installed_version");
+                if (!version.empty()) line += " @" + version;
+                line += alias_suffix(adv);
+                const std::string issue = json_string(adv, "issue");
+                if (!issue.empty()) line += " - " + issue;
+                ImGui::PushStyleColor(ImGuiCol_Text, satisfied ? diag_ok_color(state) : diag_warn_color(state));
                 ImGui::TextWrapped("%s", line.c_str());
                 ImGui::PopStyleColor();
             }
@@ -5773,13 +6640,17 @@ void draw_release_hits(AppState& state, const json& hits, size_t max_lines = 8, 
             const std::string locations = join_limited(category.value(), ", ", max_locations, total);
             std::string line = "  [" + risk + "] " + category.key() + ": " + locations;
             if (total > max_locations) line += " (+" + std::to_string(total - max_locations) + " " + tr("more", "条未显示") + ")";
+            ui::push_font(ui::mono_font());
             ImGui::PushStyleColor(ImGuiCol_Text, release_risk_color(state, risk));
             ImGui::TextWrapped("%s", line.c_str());
             ImGui::PopStyleColor();
+            ui::pop_font(ui::mono_font());
         }
     }
     if (skipped_lines) {
+        ui::push_font(ui::small_font());
         ImGui::TextDisabled("  (+%zu %s)", skipped_lines, tr("more category lines; see the CLI report", "个分类未显示；详见 CLI 报告"));
+        ui::pop_font(ui::small_font());
     }
 }
 
@@ -5829,17 +6700,19 @@ void draw_release_issue(AppState& state, const json& issue) {
     ImGui::PopStyleColor();
 }
 
-// One-line section heading: blue label | colored status | gray counts.  Keeps
-// the five checks compact on 1360x860 so the manual checklist stays visible.
+// One-line section heading: info label + status pill + muted small counts.
+// Keeps the five checks compact so the manual checklist stays reachable.
 void release_section_line(AppState& state, const char* label, const std::string& status, const ImVec4& status_color, const std::string& details) {
-    ImGui::TextColored(diag_info_color(state), "%s", label);
-    ImGui::SameLine();
-    ImGui::TextDisabled("|");
-    ImGui::SameLine();
-    ImGui::TextColored(status_color, "%s", status.c_str());
+    (void)state;
+    ImGui::TextUnformatted(label);
+    ImGui::SameLine(0.0f, 8.0f);
+    ui::pill(status.c_str(), status_color, true);
     if (!details.empty()) {
-        ImGui::SameLine();
-        ImGui::TextDisabled("| %s", details.c_str());
+        ImGui::SameLine(0.0f, 8.0f);
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.5f);
+        ui::push_font(ui::small_font());
+        ImGui::TextDisabled("%s", details.c_str());
+        ui::pop_font(ui::small_font());
     }
 }
 
@@ -5904,11 +6777,23 @@ std::string release_summary(const AppState& state) {
 // (same interaction pattern as the Ports forms).  Default open so the action
 // buttons are visible at 1360x860; the parent `release-dist` child scrolls when
 // results/YAML are shown.  NoTreePushOnOpen means no TreePop is needed.
-bool release_section_header(const char* id, const char* title) {
+bool release_section_header(const char* id, const char* title, const char* hint = nullptr) {
     ImGui::PushID(id);
     const ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_Framed | ImGuiTreeNodeFlags_AllowOverlap |
                                      ImGuiTreeNodeFlags_NoAutoOpenOnLog | ImGuiTreeNodeFlags_NoTreePushOnOpen;
+    ImGui::PushStyleColor(ImGuiCol_Header, ui::g_pal.panel_alt);
+    ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ui::g_pal.raised_hover);
+    ImGui::PushStyleColor(ImGuiCol_HeaderActive, ui::g_pal.raised_active);
+    ImGui::PushStyleColor(ImGuiCol_Border, ui::g_pal.border);
     const bool open = ImGui::TreeNodeEx("##header", flags, "%s", title);
+    ImGui::PopStyleColor(4);
+    if (hint && *hint) {
+        ImGui::SameLine(0.0f, 8.0f);
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (ImGui::GetFrameHeight() - ui::font_size(ui::small_font())) * 0.5f);
+        ui::push_font(ui::small_font());
+        ImGui::TextColored(ui::g_pal.muted, "%s", hint);
+        ui::pop_font(ui::small_font());
+    }
     ImGui::PopID();
     return open;
 }
@@ -5918,12 +6803,12 @@ bool release_section_header(const char* id, const char* title) {
 // Returns a bitmask: bit 0..2 = button i pressed, bit 3 = checkbox changed.
 // Controls stay clickable while the section is collapsed (AllowOverlap).
 int release_header_controls(const char* const labels[3], const char* const tips[3], bool* checkbox_value, const char* checkbox_label,
-                            const char* checkbox_tip) {
+                            const char* checkbox_tip, int primary_index = 0) {
     const ImGuiStyle& style = ImGui::GetStyle();
     float total = 0.0f;
     int count = 0;
     for (int i = 0; i < 3 && labels[i]; ++i) {
-        total += ImGui::CalcTextSize(labels[i]).x + style.FramePadding.x * 2.0f;
+        total += ui::button_width(labels[i]);
         if (count) total += style.ItemSpacing.x;
         ++count;
     }
@@ -5935,9 +6820,12 @@ int release_header_controls(const char* const labels[3], const char* const tips[
     const float avail = ImGui::GetContentRegionAvail().x;
     if (avail > total) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail - total));
     int pressed = 0;
+    const float btn_h = ImGui::GetFrameHeight();
     for (int i = 0; i < count; ++i) {
         if (i) ImGui::SameLine();
-        if (ImGui::Button(labels[i])) pressed |= (1 << i);
+        const bool clicked = (i == primary_index) ? ui::primary_button(labels[i], ImVec2(ui::button_width(labels[i]), btn_h))
+                                                   : ui::secondary_button(labels[i], ImVec2(ui::button_width(labels[i]), btn_h));
+        if (clicked) pressed |= (1 << i);
         if (ImGui::IsItemHovered() && tips[i]) ImGui::SetTooltip("%s", tips[i]);
     }
     if (checkbox_label) {
@@ -5950,7 +6838,7 @@ int release_header_controls(const char* const labels[3], const char* const tips[
 
 // ---- Index: build <pack_out parent>/index.json via `rmtool index --json` ----
 void draw_release_index_section(AppState& state) {
-    const bool open = release_section_header("release-index", tr("Index (rmtool index)", "索引（rmtool index）"));
+    const bool open = release_section_header("release-index", tr("Index", "索引"), "rmtool index");
     const char* labels[3] = {tr("Build index", "生成索引"), tr("Open output folder", "打开输出目录"), nullptr};
     const char* tips[3] = {
         tr("Run `rmtool index <pack_out parent dir> --relink ... [--sign-key KEY] [--sig-out FILE] [--pub ...] [--force] --json`; writes <out dir>/index.json and, with Signing key, a detached Ed25519 signature (default <out>/index.json.sig). Explicit click only; an existing index/signature is refused unless --force is checked.",
@@ -5974,25 +6862,36 @@ void draw_release_index_section(AppState& state) {
     const bool pack_key_available = !trim_copy(state.pack_key).empty();
 
     // Signing options (independent fields; empty Signing key = unsigned; empty
-    // Signature output = CLI default <out>/index.json.sig).
-    ImGui::TextUnformatted(tr("Signing key (--sign-key)", "签名私钥（--sign-key）"));
-    ImGui::SameLine();
+    // Signature output = CLI default <out>/index.json.sig). Kept on one compact
+    // row with small labels so both options + info stay on screen at 1360x860.
+    auto small_label = [](const char* text) {
+        ui::push_font(ui::small_font());
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (ImGui::GetFrameHeight() - ui::font_size(ui::small_font())) * 0.5f);
+        ImGui::TextDisabled("%s", text);
+        ui::pop_font(ui::small_font());
+    };
+    const float bh = ImGui::GetFrameHeight();
+    const float browse_w = 28.0f;
+    small_label(tr("Signing key (--sign-key)", "签名私钥 (--sign-key)"));
+    ImGui::SameLine(0.0f, 6.0f);
     ImGui::SetNextItemWidth(190);
-    ImGui::InputTextWithHint("##release-index-sign-key", tr("ed25519.key PEM (empty = no signature)", "ed25519.key PEM（留空 = 不签名）"),
-                             &state.release_index_sign_key);
+    ImGui::InputTextWithHint("##release-index-sign-key", "ed25519.key PEM", &state.release_index_sign_key);
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("%s",
                           tr("Optional Ed25519 private key PEM passed as `--sign-key` to `rmtool index` on Build index; empty = unsigned index (no --sign-key). The Pack key is not reused implicitly: click Use Pack key or browse. Signing needs the Python `cryptography` package.",
                              "可选的 Ed25519 私钥 PEM，点击“生成索引”时作为 `--sign-key` 传给 `rmtool index`；留空 = 不签名（不传 --sign-key）。不会自动复用打包页私钥：请点击“使用打包页私钥”或浏览选择。签名需要 Python `cryptography`。"));
     }
-    ImGui::SameLine();
-    if (ImGui::Button("...##release-index-sign-key-pick")) pick_file_target(state, DialogTarget::ReleaseSignKey, state.release_index_sign_key);
+    ImGui::SameLine(0.0f, 4.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 5));
+    if (ImGui::Button("…##release-index-sign-key-pick", ImVec2(browse_w, bh))) pick_file_target(state, DialogTarget::ReleaseSignKey, state.release_index_sign_key);
+    ImGui::PopStyleVar();
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("%s", tr("Choose the Ed25519 private key PEM for --sign-key", "选择用于 --sign-key 的 Ed25519 私钥 PEM"));
     }
-    ImGui::SameLine();
+    ImGui::SameLine(0.0f, 6.0f);
     ImGui::BeginDisabled(!pack_key_available);
-    if (ImGui::Button(tr("Use Pack key", "使用打包页私钥"))) {
+    const char* use_pack_label = tr("Use Pack key", "使用打包页私钥");
+    if (ui::secondary_button(use_pack_label, ImVec2(ui::button_width(use_pack_label), bh))) {
         state.release_index_sign_key = state.pack_key;
         state.status = "signing key copied from Pack tab";
         append_log(state, "[index] signing key set from Pack tab: " + state.pack_key);
@@ -6005,20 +6904,22 @@ void draw_release_index_section(AppState& state) {
                                   : tr("Set a signing key in the Pack tab (Keygen or Signing key field) first",
                                        "请先在“打包”页设置签名私钥（生成密钥或填写签名私钥）"));
     }
-    ImGui::SameLine(0.0f, 16.0f);
-    ImGui::TextUnformatted(tr("Signature output (--sig-out)", "签名输出（--sig-out）"));
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(205);
-    ImGui::InputTextWithHint("##release-index-sig-out", derived_sig.c_str(), &state.release_index_sig_out);
+    ImGui::SameLine(0.0f, 12.0f);
+    small_label(tr("Signature output (--sig-out)", "签名输出 (--sig-out)"));
+    ImGui::SameLine(0.0f, 6.0f);
+    ImGui::SetNextItemWidth(195);
+    ImGui::InputTextWithHint("##release-index-sig-out", "index.json.sig", &state.release_index_sig_out);
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("%s",
                           tr("Optional detached signature path passed as `--sig-out` to `rmtool index` only when non-empty (requires Signing key). Empty = CLI default <out>/index.json.sig (shown as the hint). Relative paths resolve from the current directory. `--sig-out` only overrides the path; signing needs Signing key.",
                              "可选的分离签名输出路径；仅非空时作为 `--sig-out` 传给 `rmtool index`（需同时设置签名私钥）。留空 = CLI 默认 <out>/index.json.sig（即占位提示）。相对路径按当前目录解析。`--sig-out` 只覆盖输出路径，签名仍需设置签名私钥。"));
     }
-    ImGui::SameLine();
-    if (ImGui::Button("...##release-index-sig-out-pick")) {
+    ImGui::SameLine(0.0f, 4.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 5));
+    if (ImGui::Button("…##release-index-sig-out-pick", ImVec2(browse_w, bh))) {
         pick_save_target(state, DialogTarget::ReleaseSigOut, sig_out_raw.empty() ? derived_sig : abs_from_cwd(sig_out_raw).u8string());
     }
+    ImGui::PopStyleVar();
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("%s", tr("Choose where the detached index signature is written (--sig-out)", "选择索引签名输出文件（--sig-out）"));
     }
@@ -6033,21 +6934,21 @@ void draw_release_index_section(AppState& state) {
     } else if (orphan_sig_out) {
         info += "  |  --sig-out requires --sign-key (set Signing key or clear Signature output)";
     }
+    ui::push_font(ui::mono_font());
     ImGui::TextWrapped("%s", info.c_str());
+    ui::pop_font(ui::mono_font());
     ImGui::PopStyleColor();
     if (state.release_index_ran) {
         ImGui::TextColored(state.release_index_ok ? diag_ok_color(state) : diag_error_color(state), "%s", state.release_index_log.c_str());
         if (!state.release_index_output.empty()) {
-            ImGui::BeginChild("release-index-output", ImVec2(0, 84), true);
-            ImGui::TextUnformatted(state.release_index_output.c_str());
-            ImGui::EndChild();
+            ascii_code_box("release-index-output", state.release_index_output, 84.0f);
         }
     }
 }
 
 // ---- Install from index: `rmtool install ... --dest <game>/runtime_mods ----
 void draw_release_install_section(AppState& state) {
-    const bool open = release_section_header("release-install", tr("Install from index (rmtool install)", "从索引安装（rmtool install）"));
+    const bool open = release_section_header("release-install", tr("Install from index", "从索引安装"), "rmtool install");
     const char* labels[3] = {tr("Install dry-run", "安装预检"), tr("Install", "安装"), nullptr};
     const char* tips[3] = {
         tr("Run `rmtool install <index> <mod id> --relink ... --dest <game>/runtime_mods [--index-sig FILE] [--pub ...] [--force] --dry-run --json`: validates index/archive/signature (including a signed index when --index-sig is passed) and reports the planned target; writes nothing.",
@@ -6058,7 +6959,7 @@ void draw_release_install_section(AppState& state) {
     const int pressed = release_header_controls(
         labels, tips, &state.release_install_force, tr("Overwrite installed target (--force)", "覆盖已安装目标（--force）"),
         tr("Pass --force to `rmtool install` so an existing <game>/runtime_mods/<mod id> target is replaced (old files may be overwritten; see the CLI report for details)",
-           "向 `rmtool install` 传 --force 以覆盖已存在的 <游戏根>/runtime_mods/<模组 ID> 目标（旧文件可能被覆盖；详见 CLI 报告）"));
+           "向 `rmtool install` 传 --force 以覆盖已存在的 <游戏根>/runtime_mods/<模组 ID> 目标（旧文件可能被覆盖；详见 CLI 报告）"), 1);
     if (pressed & 1) run_release_install(state, true);
     if (pressed & 2) run_release_install(state, false);
     if (!open) return;
@@ -6074,17 +6975,24 @@ void draw_release_install_section(AppState& state) {
     const std::string sig_field = trim_copy(state.release_install_sig);
     const std::string dest = install_dest_dir(state.game_dir, cwd);
     const std::string target = install_target_dir(dest, mod_id);
+    auto small_label = [](const char* text) {
+        ui::push_font(ui::small_font());
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (ImGui::GetFrameHeight() - ui::font_size(ui::small_font())) * 0.5f);
+        ImGui::TextDisabled("%s", text);
+        ui::pop_font(ui::small_font());
+    };
+    const float bh = ImGui::GetFrameHeight();
+    const float browse_w = 28.0f;
     ImGui::SetNextItemWidth(420);
     ImGui::InputTextWithHint("##release-install-index", derived.c_str(), &state.release_install_index);
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("%s", tr("Index path; empty = derived <pack out dir>/index.json. Relative paths resolve from the current directory. The CLI resolves and validates the file.",
                                    "索引路径；留空 = 派生的 <打包输出目录>/index.json。相对路径相对当前目录。文件由 CLI 解析并校验。"));
     }
-    ImGui::SameLine();
-    ImGui::TextDisabled("%s", tr("(empty = derived index.json)", "（留空 = 派生的 index.json）"));
-    ImGui::TextUnformatted(tr("Index signature", "索引签名"));
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(340);
+    ui::toolbar_hint(tr("(empty = derived index.json)", "（留空 = 派生的 index.json）"));
+    small_label(tr("Index signature", "索引签名"));
+    ImGui::SameLine(0.0f, 6.0f);
+    ImGui::SetNextItemWidth(330);
     ImGui::InputTextWithHint("##release-install-sig",
                              tr("<index>.sig (empty = auto when present + Pack pub)", "<index>.sig（留空 = 存在且已设 Pack 公钥时自动验证）"),
                              &state.release_install_sig);
@@ -6093,12 +7001,14 @@ void draw_release_install_section(AppState& state) {
                           tr("Optional detached Ed25519 index signature passed as `--index-sig` only when non-empty (requires the Pack public key `--pub`; the CLI verifies it over the exact INDEX bytes before parsing or writing). Empty = use an existing sibling <index>.sig automatically only when the Pack public key is set; otherwise no --index-sig is passed (index signature not verified). To skip an unwanted auto-verification, remove/rename the sibling .sig or clear the Pack public key. A signed index build prefills this field with the reported signature path; edit or clear it freely. Relative paths resolve from the current directory.",
                              "可选的分离式 Ed25519 索引签名；仅非空时作为 `--index-sig` 传入（需要 Pack 公钥 `--pub`；CLI 在解析/写入前按 INDEX 原始字节验证）。留空 = 仅当已设置 Pack 公钥且存在同目录 <index>.sig 时自动验证；否则不传 --index-sig（不验证索引签名）。如需跳过自动验证，可删除/重命名同目录 .sig 或清空 Pack 公钥。签名生成索引成功后会用报告中的签名路径自动填入此字段；可自由修改/清空。相对路径按当前目录解析。"));
     }
-    ImGui::SameLine();
-    if (ImGui::Button("...##release-install-sig-pick")) pick_file_target(state, DialogTarget::ReleaseIndexSig, state.release_install_sig);
+    ImGui::SameLine(0.0f, 4.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 5));
+    if (ImGui::Button("…##release-install-sig-pick", ImVec2(browse_w, bh))) pick_file_target(state, DialogTarget::ReleaseIndexSig, state.release_install_sig);
+    ImGui::PopStyleVar();
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("%s", tr("Choose the detached index signature file (--index-sig)", "选择分离式索引签名文件（--index-sig）"));
     }
-    ImGui::SameLine();
+    ImGui::SameLine(0.0f, 8.0f);
     std::string sig_hint;
     ImVec4 sig_hint_color = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
     if (!sig_field.empty()) {
@@ -6118,9 +7028,13 @@ void draw_release_install_section(AppState& state) {
     } else {
         sig_hint = tr("(empty = none; no --index-sig)", "（留空 = 不验证；不传 --index-sig）");
     }
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 3.5f);
+    ui::push_font(ui::small_font());
     ImGui::PushStyleColor(ImGuiCol_Text, sig_hint_color);
     ImGui::TextUnformatted(sig_hint.c_str());
     ImGui::PopStyleColor();
+    ui::pop_font(ui::small_font());
+    ui::push_font(ui::mono_font());
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
     if (mod_id.empty()) {
         ImGui::TextWrapped("%s: %s  |  %s", tr("index", "索引"), index_path.c_str(),
@@ -6139,19 +7053,18 @@ void draw_release_install_section(AppState& state) {
         }
     }
     ImGui::PopStyleColor();
+    ui::pop_font(ui::mono_font());
     if (state.release_install_ran) {
         ImGui::TextColored(state.release_install_ok ? diag_ok_color(state) : diag_error_color(state), "%s", state.release_install_log.c_str());
         if (!state.release_install_output.empty()) {
-            ImGui::BeginChild("release-install-output", ImVec2(0, 96), true);
-            ImGui::TextUnformatted(state.release_install_output.c_str());
-            ImGui::EndChild();
+            ascii_code_box("release-install-output", state.release_install_output, 96.0f);
         }
     }
 }
 
 // ---- Author CI: preview (--dry-run) / write workflow / copy YAML ----
 void draw_release_ci_section(AppState& state) {
-    const bool open = release_section_header("release-ci", tr("Author CI (rmtool ci init)", "作者 CI（rmtool ci init）"));
+    const bool open = release_section_header("release-ci", tr("Author CI", "作者 CI"), "rmtool ci init");
     const char* labels[3] = {tr("Preview workflow", "预览工作流"), tr("Write workflow", "写入工作流"), tr("Copy YAML", "复制 YAML")};
     const char* tips[3] = {
         tr("Run `rmtool ci init <repo> --relink-ref <ref> --dry-run --json` and show the generated GitHub Actions YAML without writing anything",
@@ -6181,19 +7094,25 @@ void draw_release_ci_section(AppState& state) {
         ImGui::SetTooltip("%s", tr("Mod repository path passed to `rmtool ci init`: a git repository root (or a mod directory inside one) containing mod.ini; relative paths resolve from the current directory. Empty is rejected before running.",
                                    "传给 `rmtool ci init` 的模组仓库路径：含 mod.ini 的 git 仓库根（或其子目录模组）；相对路径相对当前目录。为空时在运行前拒绝。"));
     }
-    ImGui::SameLine();
-    if (ImGui::Button("...##release-ci-repo-pick")) pick_folder(state, DialogTarget::CiRepo);
+    ImGui::SameLine(0.0f, 4.0f);
+    const float bh = ImGui::GetFrameHeight();
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 5));
+    if (ImGui::Button("…##release-ci-repo-pick", ImVec2(28.0f, bh))) pick_folder(state, DialogTarget::CiRepo);
+    ImGui::PopStyleVar();
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Choose the mod repository folder", "选择模组仓库目录"));
-    ImGui::SameLine();
-    ImGui::TextUnformatted(tr("Relink ref", "Relink ref"));
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(130);
+    ImGui::SameLine(0.0f, 10.0f);
+    ui::push_font(ui::small_font());
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (bh - ui::font_size(ui::small_font())) * 0.5f);
+    ImGui::TextDisabled("%s", tr("Relink ref", "Relink ref"));
+    ui::pop_font(ui::small_font());
+    ImGui::SameLine(0.0f, 6.0f);
+    ImGui::SetNextItemWidth(120);
     ImGui::InputTextWithHint("##release-ci-ref", "master", &state.release_ci_ref);
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("%s", tr("Branch, tag or commit of the public MHGUXX-Relink SDK cloned by the workflow (--relink-ref; default master when empty)",
                                    "工作流克隆公开 MHGUXX-Relink SDK 的分支/标签/提交（--relink-ref；留空时 CLI 默认 master）"));
     }
-    ImGui::SameLine();
+    ImGui::SameLine(0.0f, 10.0f);
     ImGui::Checkbox(tr("Force overwrite (--force)", "强制覆盖（--force）"), &state.release_ci_force);
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("%s", tr("Pass --force when writing so an existing .github/workflows/rm-mod.yml is overwritten (not passed to Preview)",
@@ -6204,33 +7123,38 @@ void draw_release_ci_section(AppState& state) {
         ImGui::TextColored(ok ? diag_ok_color(state) : diag_error_color(state), "%s", state.release_ci_log.c_str());
     }
     if (!state.release_ci_workflow.empty()) {
-        ImGui::BeginChild("release-ci-yaml", ImVec2(0, 120), true);
-        ImGui::TextUnformatted(state.release_ci_workflow.c_str());
-        ImGui::EndChild();
+        ascii_code_box("release-ci-yaml", state.release_ci_workflow, 120.0f);
     }
 }
 
 void draw_release_tab(AppState& state) {
     const bool has_mod = state.selected >= 0 && state.selected < static_cast<int>(state.mods.size());
     std::string mod;
+    ImGuiStyle& style = ImGui::GetStyle();
     if (!has_mod) {
-        ImGui::TextWrapped("%s", tr("Select a mod in the left panel to review its release readiness. The distribution and CI sections below still work (Install needs a mod id).",
-                                    "请先在左侧选择一个模组，再运行发布检查。下方分发与 CI 分区仍可使用（安装需要模组 ID）。"));
+        ui::empty_state(tr("No mod selected", "未选择模组"),
+                        tr("Pick a mod in the left panel to review its release readiness. The distribution and CI sections below still work (Install needs a mod id).",
+                           "请先在左侧选择一个模组，再运行发布检查。下方分发与 CI 分区仍可使用（安装需要模组 ID）。"));
     } else {
         mod = state.mods[state.selected];
         // load_manifest()/save reset release_mod; opening or switching to this tab
         // for a mod runs the read-only review once (same lazy pattern as Diagnostics).
         if (state.release_mod != mod) run_release_review(state);
 
-        if (ImGui::Button(tr("Run release review", "运行发布检查"))) run_release_review(state);
+        const float row_x = ImGui::GetCursorScreenPos().x;
+        const float row_y = ImGui::GetCursorScreenPos().y;
+        const float row_h = ImGui::GetFrameHeight();
+        const char* run_label = tr("Run release review", "运行发布检查");
+        if (ui::primary_button(run_label, ImVec2(ui::button_width(run_label), row_h))) run_release_review(state);
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("%s", tr("Run `rmtool release <mod> --report-only --json` for this mod (read-only; no archive or files are written)",
                                        "对当前模组运行 `rmtool release <mod> --report-only --json`（只读；不生成归档或写入文件）"));
         }
-        ImGui::SameLine();
+        ImGui::SameLine(0.0f, 8.0f);
         const bool has_report = state.release_result.is_object();
+        const char* copy_label = tr("Copy summary", "复制摘要");
         ImGui::BeginDisabled(!has_report);
-        if (ImGui::Button(tr("Copy summary", "复制摘要"))) {
+        if (ui::secondary_button(copy_label, ImVec2(ui::button_width(copy_label), row_h))) {
             const std::string summary = release_summary(state);
             ImGui::SetClipboardText(summary.c_str());
             append_log(state, "[release] summary copied (" + std::to_string(summary.size()) + " chars)");
@@ -6238,254 +7162,255 @@ void draw_release_tab(AppState& state) {
         }
         ImGui::EndDisabled();
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-            ImGui::SetTooltip("%s", tr("Copy the review result as plain text", "把检查结果复制为纯文本"));
+            ImGui::SetTooltip("%s", tr("Copy the review result as plain text (English tokens)", "把检查结果复制为纯文本（英文固定字段）"));
         }
-        ImGui::SameLine();
-        ImGui::TextDisabled("%s", tr("report-only; packing stays in the Pack tab", "仅报告；打包仍在“打包”页"));
-        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-        ImGui::TextWrapped("%s: %s", tr("selected mod", "当前模组"), mod.c_str());
-        ImGui::PopStyleColor();
+        ui::toolbar_hint(tr("report-only · packing stays in the Pack tab", "仅只读评审 · 打包请到「打包」页"));
+        ImGui::SetCursorScreenPos(ImVec2(row_x, row_y + row_h + style.ItemSpacing.y));
     }
-    ImGui::Separator();
-    // Upper region: existing read-only release review (scrolls).  Lower region:
+    // Upper region: read-only release review (scrolls).  Lower region:
     // distribution/CI sections (scrolls when command output or YAML is shown).
-    // Both fit at 1360x860; the split keeps the action buttons on screen.  The
-    // lower region is a little taller than before so the signing options row
-    // (Signing key / Signature output) and the Index signature row stay visible
-    // together with all three default-open sections at 1360x860; it scrolls when
-    // results/YAML are shown.
-    const ImGuiStyle& style = ImGui::GetStyle();
+    // The lower region keeps the signing option rows and the three default-open
+    // sections on screen at 1360x860 while the review scrolls independently.
     const float avail_y = ImGui::GetContentRegionAvail().y;
-    const float dist_h = std::min(340.0f, std::max(190.0f, avail_y * 0.455f));
-    const float review_h = std::max(80.0f, avail_y - dist_h - 24.0f);
+    const float dist_h = std::min(310.0f, std::max(252.0f, avail_y * 0.51f));
+    const float review_h = std::max(80.0f, avail_y - dist_h - 14.0f);
     if (has_mod) {
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
         ImGui::BeginChild("release-scroll", ImVec2(0, review_h), false);
-    }
-
-    if (!state.release_ran) {
-        ImGui::TextDisabled("%s", tr("Not run yet.", "尚未运行。"));
-    } else if (!state.release_result.is_object()) {
-        ImGui::TextColored(diag_error_color(state), "%s",
-                           state.release_available
-                               ? tr("release review failed; see log.", "发布检查运行失败，见日志。")
-                               : tr("release command unavailable (rmtool release is not wired in this CLI yet); see log.",
-                                    "release 命令不可用（本 CLI 尚未接入 rmtool release）；见日志。"));
-        if (!state.release_error.empty()) ImGui::TextWrapped("%s", cli_error_summary(state.release_error).c_str());
-    } else {
-        const json& report = state.release_result;
-        const json& report_mod = json_field(report, "mod");
-        const json& checks = json_field(report, "checks");
-        const bool ok = json_bool(report, "ok", false);
-        const std::string mode = json_string(report, "mode", "report");
-        const std::string risk = json_string(report_mod, "risk", json_string(json_field(checks, "audit"), "risk"));
-        const size_t aggregate_errors = json_array_size(report, "errors");
-        const size_t aggregate_warnings = json_array_size(report, "warnings");
-
-        // Overall readiness + identity/risk.
-        ImGui::TextColored(ok ? diag_ok_color(state) : diag_error_color(state), "%s", ok ? tr("Release ready", "发布就绪") : tr("Release not ready", "发布未就绪"));
-        ImGui::SameLine();
-        ImGui::TextDisabled("ok=%s | mode=%s | rc=%d | %s=%zu %s=%zu", ok ? "true" : "false", mode.c_str(), state.release_exit_code,
-                            tr("errors", "错误"), aggregate_errors, tr("warnings", "警告"), aggregate_warnings);
-        ImGui::TextWrapped("%s: %s | %s %s | api %s | game %s", tr("mod", "模组"), release_mod_label(report_mod, fs::u8path(mod).filename().u8string()).c_str(),
-                           tr("version", "版本"), json_string(report_mod, "version", "?").c_str(), json_string(report_mod, "api", "?").c_str(),
-                           json_string(report_mod, "game", "?").c_str());
-        ImGui::TextColored(release_risk_color(state, risk), "%s: %s", tr("risk", "风险"), risk.empty() ? "?" : risk.c_str());
-        ImGui::SameLine();
-        // The selected-mod line above already shows the path; keep the archive
-        // state on the risk line instead of spending a row on it.
-        const json& archive = json_field(report, "archive");
-        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-        if (archive.is_object()) {
-            std::string line = std::string("| ") + tr("archive", "归档") + ": " + json_string(archive, "path");
-            if (archive.contains("size") && archive["size"].is_number_integer()) line += " (" + std::to_string(archive["size"].get<long long>()) + " bytes)";
-            const std::string sha = json_string(archive, "sha256");
-            if (!sha.empty()) line += " | sha256 " + sha;
-            line += " | signed=" + std::string(json_bool(archive, "signed", false) ? "true" : "false") +
-                    " verified=" + std::string(json_bool(archive, "verified", false) ? "true" : "false");
-            ImGui::TextWrapped("%s", line.c_str());
+        if (!state.release_ran) {
+            small_hint(tr("Not run yet.", "尚未运行。"));
+        } else if (!state.release_result.is_object()) {
+            ImGui::TextColored(diag_error_color(state), "%s",
+                               state.release_available
+                                   ? tr("release review failed; see log.", "发布检查运行失败，见日志。")
+                                   : tr("release command unavailable (rmtool release is not wired in this CLI yet); see log.",
+                                        "release 命令不可用（本 CLI 尚未接入 rmtool release）；见日志。"));
+            if (!state.release_error.empty()) ImGui::TextWrapped("%s", cli_error_summary(state.release_error).c_str());
         } else {
-            ImGui::TextWrapped("| %s: %s", tr("archive", "归档"), tr("none (report-only; use Pack to build .rmod)", "无（仅报告；打包请用“打包”页）"));
-        }
-        ImGui::PopStyleColor();
-        if (aggregate_errors) {
-            ImGui::TextColored(diag_error_color(state), "%s (%zu)", tr("Errors", "错误"), aggregate_errors);
-            draw_release_messages(state, "error", "错误", json_field(report, "errors"), true);
-        }
-        if (aggregate_warnings) {
-            ImGui::TextColored(diag_warn_color(state), "%s (%zu)", tr("Warnings", "警告"), aggregate_warnings);
-            draw_release_messages(state, "warning", "警告", json_field(report, "warnings"), false);
-        }
+            const json& report = state.release_result;
+            const json& report_mod = json_field(report, "mod");
+            const json& checks = json_field(report, "checks");
+            const bool ok = json_bool(report, "ok", false);
+            const std::string mode = json_string(report, "mode", "report");
+            const std::string risk = json_string(report_mod, "risk", json_string(json_field(checks, "audit"), "risk"));
+            const size_t aggregate_errors = json_array_size(report, "errors");
+            const size_t aggregate_warnings = json_array_size(report, "warnings");
 
-        // ---- Check ---------------------------------------------------------
-        {
-            const json& check = json_field(checks, "check");
-            if (!check.is_object()) {
-                release_section_line(state, tr("Check (rmtool check)", "检查（rmtool check）"), tr("missing from report", "报告中缺少该分区"),
-                                     diag_warn_color(state), "");
-            } else {
-                const bool section_ok = json_bool(check, "ok", false);
-                char details[128];
-                std::snprintf(details, sizeof details, "%s: %zu | %s: %zu", tr("errors", "错误"), json_array_size(check, "errors"), tr("warnings", "警告"),
-                              json_array_size(check, "warnings"));
-                release_section_line(state, tr("Check (rmtool check)", "检查（rmtool check）"), section_ok ? tr("OK", "通过") : tr("errors found", "发现错误"),
-                                     section_ok ? diag_ok_color(state) : diag_error_color(state), details);
-                draw_release_messages(state, "error", "错误", json_field(check, "errors"), true);
-                draw_release_messages(state, "warning", "警告", json_field(check, "warnings"), false);
-            }
-        }
-
-        // ---- Audit ---------------------------------------------------------
-        {
-            const json& audit = json_field(checks, "audit");
-            if (!audit.is_object()) {
-                release_section_line(state, tr("Audit (rmtool audit)", "审计（rmtool audit）"), tr("missing from report", "报告中缺少该分区"),
-                                     diag_warn_color(state), "");
-            } else {
-                const std::string audit_risk = json_string(audit, "risk", risk);
-                const json& hits = json_field(audit, "hits");
-                char details[128];
-                std::snprintf(details, sizeof details, "%s: %zu | %s: %zu | %s: %zu", tr("hits", "命中"), audit_hit_count(hits), tr("errors", "错误"),
-                              json_array_size(audit, "errors"), tr("warnings", "警告"), json_array_size(audit, "warnings"));
-                const std::string audit_status = std::string(tr("risk", "风险")) + ": " + (audit_risk.empty() ? "?" : audit_risk);
-                release_section_line(state, tr("Audit (rmtool audit)", "审计（rmtool audit）"), audit_status, release_risk_color(state, audit_risk), details);
-                draw_release_messages(state, "error", "错误", json_field(audit, "errors"), true);
-                draw_release_messages(state, "warning", "警告", json_field(audit, "warnings"), false);
-                draw_release_hits(state, hits);
-            }
-        }
-
-        // ---- Inspect -------------------------------------------------------
-        {
-            const json& inspect = json_field(checks, "inspect");
-            if (!inspect.is_object()) {
-                release_section_line(state, tr("Inspect (rmtool inspect)", "体检（rmtool inspect）"), tr("missing from report", "报告中缺少该分区"),
-                                     diag_warn_color(state), "");
-            } else {
-                const bool section_ok = json_bool(inspect, "ok", false);
-                char details[128];
-                std::snprintf(details, sizeof details, "%s: %zu | %s: %zu", tr("errors", "错误"), json_array_size(inspect, "errors"), tr("warnings", "警告"),
-                              json_array_size(inspect, "warnings"));
-                release_section_line(state, tr("Inspect (rmtool inspect)", "体检（rmtool inspect）"),
-                                     section_ok ? tr("OK", "通过") : tr("errors found", "发现错误"),
-                                     section_ok ? diag_ok_color(state) : diag_error_color(state), details);
-                draw_release_messages(state, "error", "错误", json_field(inspect, "errors"), true);
-                draw_release_messages(state, "warning", "警告", json_field(inspect, "warnings"), false);
-            }
-        }
-
-        // ---- Locale --------------------------------------------------------
-        {
-            const json& locale = json_field(checks, "locale");
-            if (!locale.is_object()) {
-                release_section_line(state, tr("Locale (rmtool locale report)", "本地化（rmtool locale report）"),
-                                     tr("missing from report", "报告中缺少该分区"), diag_warn_color(state), "");
-            } else if (!json_bool(locale, "applicable", false)) {
-                release_section_line(state, tr("Locale (rmtool locale report)", "本地化（rmtool locale report）"),
-                                     tr("not applicable (no locales/ directory)", "不适用（无 locales/ 目录）"),
-                                     ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), "");
-            } else {
-                const bool section_ok = json_bool(locale, "ok", false);
-                const std::string langs = join_string_array(json_field(locale, "languages"), ", ");
-                char details[256];
-                std::snprintf(details, sizeof details, "%s: %s | %s: %zu | %s: %zu | %s: %zu | %s: %zu", tr("languages", "语言"),
-                              langs.empty() ? tr("(none)", "（无）") : langs.c_str(), tr("missing", "缺失"), json_array_size(locale, "missing"),
-                              tr("empty", "空值"), json_array_size(locale, "empty"), tr("errors", "错误"), json_array_size(locale, "errors"),
-                              tr("warnings", "警告"), json_array_size(locale, "warnings"));
-                release_section_line(state, tr("Locale (rmtool locale report)", "本地化（rmtool locale report）"),
-                                     section_ok ? tr("OK", "通过") : tr("issues found", "发现问题"),
-                                     section_ok ? diag_ok_color(state) : diag_error_color(state), details);
-                draw_release_messages(state, "error", "错误", json_field(locale, "errors"), true);
-                draw_release_messages(state, "warning", "警告", json_field(locale, "warnings"), false);
-                draw_release_string_list(state, "missing", "缺失", json_field(locale, "missing"), diag_warn_color(state));
-                draw_release_string_list(state, "empty", "空值", json_field(locale, "empty"), diag_warn_color(state));
-            }
-        }
-
-        // ---- Deps ----------------------------------------------------------
-        {
-            const json& deps = json_field(checks, "deps");
-            if (!deps.is_object()) {
-                release_section_line(state, tr("Dependencies (rmtool deps)", "依赖（rmtool deps）"),
-                                     tr("missing from report", "报告中缺少该分区"), diag_warn_color(state), "");
-            } else {
-                const bool section_ok = json_bool(deps, "ok", false);
-                const json& issues = json_field(deps, "issues");
-                const std::string order_text = join_string_array(json_field(deps, "order"), " -> ");
-                char details[128];
-                std::snprintf(details, sizeof details, "%s: %zu | %s: %zu | %s: %zu", tr("issues", "问题"), json_array_size(deps, "issues"),
-                              tr("errors", "错误"), json_array_size(deps, "errors"), tr("warnings", "警告"), json_array_size(deps, "warnings"));
-                release_section_line(state, tr("Dependencies (rmtool deps)", "依赖（rmtool deps）"),
-                                     section_ok ? tr("OK", "通过") : tr("issues found", "发现问题"),
-                                     section_ok ? diag_ok_color(state) : diag_error_color(state), details);
-                ImGui::TextWrapped("%s: %s", tr("load order", "加载顺序"), order_text.empty() ? tr("(none)", "（无）") : order_text.c_str());
-                if (issues.is_array() && !issues.empty()) {
-                    for (const auto& issue : issues) {
-                        if (issue.is_object()) {
-                            draw_release_issue(state, issue);
-                        } else if (issue.is_string()) {
-                            ImGui::PushStyleColor(ImGuiCol_Text, diag_error_color(state));
-                            ImGui::TextWrapped("  %s", issue.get<std::string>().c_str());
-                            ImGui::PopStyleColor();
-                        }
+            // ---- Summary card: readiness / risk / archive / identity --------
+            ui::card_begin("release-summary");
+            {
+                const float row_x = ImGui::GetCursorScreenPos().x;
+                const float row_y = ImGui::GetCursorScreenPos().y;
+                const float row_w = ImGui::GetContentRegionAvail().x;
+                const float pill_h = ui::font_size(ui::small_font()) + 6.0f;
+                ui::pill(ok ? tr("Release ready", "发布就绪") : tr("Release not ready", "发布未就绪"), ok ? ui::g_pal.ok : ui::g_pal.err, true,
+                         ok ? tr("Release review passed (ok=true)", "发布检查通过（ok=true）") : tr("Release review found blocking errors (ok=false)", "发布检查发现阻塞性错误（ok=false）"));
+                ImGui::SameLine(0.0f, 6.0f);
+                ui::pill((std::string(tr("risk", "风险")) + ": " + risk_name(risk)).c_str(), release_risk_color(state, risk), true, ("risk=" + risk).c_str());
+                const json& archive = json_field(report, "archive");
+                ImGui::SameLine(0.0f, 6.0f);
+                ui::pill(archive.is_object() ? tr("archive built", "已生成归档") : tr("report only", "仅报告"),
+                         archive.is_object() ? ui::g_pal.info : ui::g_pal.muted, archive.is_object());
+                if (aggregate_errors) {
+                    ImGui::SameLine(0.0f, 6.0f);
+                    ui::pill((std::to_string(aggregate_errors) + " " + tr("errors", "错误")).c_str(), ui::g_pal.err, true);
+                }
+                if (aggregate_warnings) {
+                    ImGui::SameLine(0.0f, 6.0f);
+                    ui::pill((std::to_string(aggregate_warnings) + " " + tr("warnings", "警告")).c_str(), ui::g_pal.warn, true);
+                }
+                {
+                    char meta[96];
+                    std::snprintf(meta, sizeof meta, "ok=%s  mode=%s  rc=%d", ok ? "true" : "false", mode.c_str(), state.release_exit_code);
+                    ImFont* mf = ui::mono_font();
+                    const float mw = ui::text_width(meta, mf);
+                    if (row_w > 640.0f) {
+                        ImDrawList* dl = ImGui::GetWindowDrawList();
+                        dl->AddText(mf, ui::font_size(mf), ImVec2(row_x + row_w - mw, row_y + (pill_h - ui::font_size(mf)) * 0.5f),
+                                    ImGui::GetColorU32(ui::g_pal.muted), meta);
                     }
-                } else {
-                    draw_release_messages(state, "error", "错误", json_field(deps, "errors"), true);
-                    draw_release_messages(state, "warning", "警告", json_field(deps, "warnings"), false);
+                }
+                ImGui::TextWrapped("%s", release_mod_label(report_mod, fs::u8path(mod).filename().u8string()).c_str());
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", mod.c_str());
+                ImGui::SameLine(0.0f, 10.0f);
+                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.0f);
+                ui::push_font(ui::small_font());
+                ImGui::TextDisabled("%s %s  ·  api %s  ·  game %s", tr("version", "版本"), json_string(report_mod, "version", "?").c_str(),
+                                    json_string(report_mod, "api", "?").c_str(), json_string(report_mod, "game", "?").c_str());
+                ui::pop_font(ui::small_font());
+                ui::push_font(ui::small_font());
+                if (archive.is_object()) {
+                    std::string line = std::string(tr("Archive", "归档")) + ": " + json_string(archive, "path");
+                    if (archive.contains("size") && archive["size"].is_number_integer()) line += " (" + std::to_string(archive["size"].get<long long>()) + " bytes)";
+                    const std::string sha = json_string(archive, "sha256");
+                    if (!sha.empty()) line += "  ·  sha256 " + sha;
+                    line += std::string("  ·  signed=") + (json_bool(archive, "signed", false) ? "true" : "false") +
+                            " verified=" + (json_bool(archive, "verified", false) ? "true" : "false");
+                    ImGui::TextDisabled("%s", line.c_str());
+                }
+                ui::pop_font(ui::small_font());
+                if (aggregate_errors) {
+                    ImGui::PushStyleColor(ImGuiCol_Text, diag_error_color(state));
+                    ImGui::TextUnformatted((std::string(tr("Errors", "错误")) + " (" + std::to_string(aggregate_errors) + ")").c_str());
+                    ImGui::PopStyleColor();
+                    draw_release_messages(state, "error", "错误", json_field(report, "errors"), true);
+                }
+                if (aggregate_warnings) {
+                    ImGui::PushStyleColor(ImGuiCol_Text, diag_warn_color(state));
+                    ImGui::TextUnformatted((std::string(tr("Warnings", "警告")) + " (" + std::to_string(aggregate_warnings) + ")").c_str());
+                    ImGui::PopStyleColor();
+                    draw_release_messages(state, "warning", "警告", json_field(report, "warnings"), false);
                 }
             }
-        }
+            ui::card_end();
+            ImGui::Dummy(ImVec2(0.0f, 2.0f));
 
-        // ---- Manual in-game checklist --------------------------------------
-        ImGui::TextColored(diag_info_color(state), "%s", tr("Manual in-game checklist", "游戏内手动核对清单"));
-        {
-            const json& checklist = json_field(report, "manual_checklist");
-            size_t shown = 0;
-            ImGui::Indent(8.0f);
-            for (const auto& item : checklist) {
-                if (!item.is_string()) continue;
-                ++shown;
-                ImGui::TextWrapped("[ ] %s", item.get<std::string>().c_str());
+            // ---- Five check sections in one compact card ---------------------
+            ui::card_begin("release-checks");
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8, 3));
+            {
+                const json& check = json_field(checks, "check");
+                if (!check.is_object()) {
+                    release_section_line(state, tr("Check", "检查"), tr("missing from report", "报告中缺少该分区"), diag_warn_color(state), "");
+                } else {
+                    const bool section_ok = json_bool(check, "ok", false);
+                    char details[128];
+                    std::snprintf(details, sizeof details, "%s: %zu | %s: %zu", tr("errors", "错误"), json_array_size(check, "errors"), tr("warnings", "警告"),
+                                  json_array_size(check, "warnings"));
+                    release_section_line(state, tr("Check", "检查"), section_ok ? tr("OK", "通过") : tr("errors found", "发现错误"),
+                                         section_ok ? diag_ok_color(state) : diag_error_color(state), details);
+                    draw_release_messages(state, "error", "错误", json_field(check, "errors"), true);
+                    draw_release_messages(state, "warning", "警告", json_field(check, "warnings"), false);
+                }
             }
-            if (!shown) ImGui::TextDisabled("%s", tr("(no checklist items in report)", "（报告中无手动核对项）"));
-            ImGui::Unindent(8.0f);
-        }
-    }
+            {
+                const json& audit = json_field(checks, "audit");
+                if (!audit.is_object()) {
+                    release_section_line(state, tr("Audit", "审计"), tr("missing from report", "报告中缺少该分区"), diag_warn_color(state), "");
+                } else {
+                    const std::string audit_risk = json_string(audit, "risk", risk);
+                    const json& hits = json_field(audit, "hits");
+                    char details[128];
+                    std::snprintf(details, sizeof details, "%s: %zu | %s: %zu | %s: %zu", tr("hits", "命中"), audit_hit_count(hits), tr("errors", "错误"),
+                                  json_array_size(audit, "errors"), tr("warnings", "警告"), json_array_size(audit, "warnings"));
+                    const std::string audit_status = std::string(tr("risk", "风险")) + ": " + risk_name(audit_risk);
+                    release_section_line(state, tr("Audit", "审计"), audit_status, release_risk_color(state, audit_risk), details);
+                    draw_release_messages(state, "error", "错误", json_field(audit, "errors"), true);
+                    draw_release_messages(state, "warning", "警告", json_field(audit, "warnings"), false);
+                    draw_release_hits(state, hits);
+                }
+            }
+            {
+                const json& inspect = json_field(checks, "inspect");
+                if (!inspect.is_object()) {
+                    release_section_line(state, tr("Inspect", "体检"), tr("missing from report", "报告中缺少该分区"), diag_warn_color(state), "");
+                } else {
+                    const bool section_ok = json_bool(inspect, "ok", false);
+                    char details[128];
+                    std::snprintf(details, sizeof details, "%s: %zu | %s: %zu", tr("errors", "错误"), json_array_size(inspect, "errors"), tr("warnings", "警告"),
+                                  json_array_size(inspect, "warnings"));
+                    release_section_line(state, tr("Inspect", "体检"), section_ok ? tr("OK", "通过") : tr("errors found", "发现错误"),
+                                         section_ok ? diag_ok_color(state) : diag_error_color(state), details);
+                    draw_release_messages(state, "error", "错误", json_field(inspect, "errors"), true);
+                    draw_release_messages(state, "warning", "警告", json_field(inspect, "warnings"), false);
+                }
+            }
+            {
+                const json& locale = json_field(checks, "locale");
+                if (!locale.is_object()) {
+                    release_section_line(state, tr("Locale", "本地化"), tr("missing from report", "报告中缺少该分区"), diag_warn_color(state), "");
+                } else if (!json_bool(locale, "applicable", false)) {
+                    release_section_line(state, tr("Locale", "本地化"), tr("not applicable (no locales/ directory)", "不适用（无 locales/ 目录）"),
+                                         ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), "");
+                } else {
+                    const bool section_ok = json_bool(locale, "ok", false);
+                    const std::string langs = join_string_array(json_field(locale, "languages"), ", ");
+                    char details[256];
+                    std::snprintf(details, sizeof details, "%s: %s | %s: %zu | %s: %zu | %s: %zu | %s: %zu", tr("languages", "语言"),
+                                  langs.empty() ? tr("(none)", "（无）") : langs.c_str(), tr("missing", "缺失"), json_array_size(locale, "missing"),
+                                  tr("empty", "空值"), json_array_size(locale, "empty"), tr("errors", "错误"), json_array_size(locale, "errors"),
+                                  tr("warnings", "警告"), json_array_size(locale, "warnings"));
+                    release_section_line(state, tr("Locale", "本地化"), section_ok ? tr("OK", "通过") : tr("issues found", "发现问题"),
+                                         section_ok ? diag_ok_color(state) : diag_error_color(state), details);
+                    draw_release_messages(state, "error", "错误", json_field(locale, "errors"), true);
+                    draw_release_messages(state, "warning", "警告", json_field(locale, "warnings"), false);
+                    draw_release_string_list(state, "missing", "缺失", json_field(locale, "missing"), diag_warn_color(state));
+                    draw_release_string_list(state, "empty", "空值", json_field(locale, "empty"), diag_warn_color(state));
+                }
+            }
+            {
+                const json& deps = json_field(checks, "deps");
+                if (!deps.is_object()) {
+                    release_section_line(state, tr("Dependencies", "依赖"), tr("missing from report", "报告中缺少该分区"), diag_warn_color(state), "");
+                } else {
+                    const bool section_ok = json_bool(deps, "ok", false);
+                    const json& issues = json_field(deps, "issues");
+                    const std::string order_text = join_string_array(json_field(deps, "order"), " -> ");
+                    char details[128];
+                    std::snprintf(details, sizeof details, "%s: %zu | %s: %zu | %s: %zu", tr("issues", "问题"), json_array_size(deps, "issues"),
+                                  tr("errors", "错误"), json_array_size(deps, "errors"), tr("warnings", "警告"), json_array_size(deps, "warnings"));
+                    release_section_line(state, tr("Dependencies", "依赖"), section_ok ? tr("OK", "通过") : tr("issues found", "发现问题"),
+                                         section_ok ? diag_ok_color(state) : diag_error_color(state), details);
+                    ImGui::TextWrapped("%s: %s", tr("load order", "加载顺序"), order_text.empty() ? tr("(none)", "（无）") : order_text.c_str());
+                    if (issues.is_array() && !issues.empty()) {
+                        for (const auto& issue : issues) {
+                            if (issue.is_object()) {
+                                draw_release_issue(state, issue);
+                            } else if (issue.is_string()) {
+                                ImGui::PushStyleColor(ImGuiCol_Text, diag_error_color(state));
+                                ImGui::TextWrapped("  %s", issue.get<std::string>().c_str());
+                                ImGui::PopStyleColor();
+                            }
+                        }
+                    } else {
+                        draw_release_messages(state, "error", "错误", json_field(deps, "errors"), true);
+                        draw_release_messages(state, "warning", "警告", json_field(deps, "warnings"), false);
+                    }
+                }
+            }
+            ImGui::PopStyleVar();
+            ui::card_end();
+            ImGui::Dummy(ImVec2(0.0f, 2.0f));
 
-    if (has_mod) {
+            // ---- Manual in-game checklist card ------------------------------
+            ui::card_begin("release-checklist");
+            ui::push_font(ui::bold_font());
+            ImGui::TextUnformatted(tr("Manual in-game checklist", "游戏内手动核对清单"));
+            ui::pop_font(ui::bold_font());
+            {
+                const json& checklist = json_field(report, "manual_checklist");
+                size_t shown = 0;
+                ui::push_font(ui::small_font());
+                for (const auto& item : checklist) {
+                    if (!item.is_string()) continue;
+                    ++shown;
+                    ImGui::TextWrapped("[ ] %s", item.get<std::string>().c_str());
+                }
+                if (!shown) ImGui::TextDisabled("%s", tr("(no checklist items in report)", "（报告中无手动核对项）"));
+                ui::pop_font(ui::small_font());
+            }
+            ui::card_end();
+        }
         ImGui::EndChild();
+        ImGui::PopStyleVar();
+        ImGui::Dummy(ImVec2(0.0f, 1.0f));
         ImGui::Separator();
     }
     // Tighten vertical spacing inside the distribution/CI sections so the
-    // signing option rows (and a wrapped --pub / --sign-key info line) still
-    // fit with all three default-open sections at 1360x860.
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(style.ItemSpacing.x, 2.0f));
+    // signing option rows still fit with all three default-open sections.
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(style.ItemSpacing.x, 3.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10, 4));
     ImGui::BeginChild("release-dist", ImVec2(0, 0), false);
     draw_release_index_section(state);
     draw_release_install_section(state);
     draw_release_ci_section(state);
     ImGui::EndChild();
-    ImGui::PopStyleVar();
+    ImGui::PopStyleVar(3);
 }
 
 void apply_theme(AppState& state) {
-    ImGuiStyle& style = ImGui::GetStyle();
-    if (state.light_theme) {
-        ImGui::StyleColorsLight();
-        style.Colors[ImGuiCol_Header] = ImVec4(0.76f, 0.85f, 0.94f, 1.0f);
-        style.Colors[ImGuiCol_Button] = ImVec4(0.82f, 0.88f, 0.94f, 1.0f);
-        style.Colors[ImGuiCol_ButtonHovered] = ImVec4(0.70f, 0.80f, 0.92f, 1.0f);
-        style.Colors[ImGuiCol_TabSelected] = ImVec4(0.72f, 0.83f, 0.94f, 1.0f);
-    } else {
-        ImGui::StyleColorsDark();
-        style.Colors[ImGuiCol_WindowBg] = ImVec4(0.075f, 0.085f, 0.105f, 1.0f);
-        style.Colors[ImGuiCol_ChildBg] = ImVec4(0.095f, 0.105f, 0.128f, 1.0f);
-        style.Colors[ImGuiCol_Header] = ImVec4(0.18f, 0.31f, 0.42f, 0.85f);
-        style.Colors[ImGuiCol_Button] = ImVec4(0.16f, 0.27f, 0.36f, 0.90f);
-        style.Colors[ImGuiCol_ButtonHovered] = ImVec4(0.22f, 0.38f, 0.50f, 1.0f);
-        style.Colors[ImGuiCol_TabSelected] = ImVec4(0.20f, 0.34f, 0.46f, 1.0f);
-    }
-    style.WindowRounding = 4.0f;
-    style.FrameRounding = 3.0f;
+    ui::apply_theme(state.light_theme);
 }
 
 void draw_creation_pages(AppState& state) {
@@ -6519,129 +7444,628 @@ void draw_creation_pages(AppState& state) {
     }
 }
 
-void draw_ui(AppState& state) {
-    ImGuiIO& io = ImGui::GetIO();
-    if (ImGui::IsKeyPressed(ImGuiKey_F5, false)) {
-        scan_mods(state);
-        if (!state.bridge.relink.empty()) run_catalog(state, true);
-    }
-    if (io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_S, false) && state.selected >= 0) {
-        if (state.active_tab == TabFiles && !state.selected_file.empty() && state.file_editable) save_file(state);
-        else if (state.active_tab == TabManifest) save_manifest(state);
-    }
-    if (io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_T, false)) {
-        state.light_theme = !state.light_theme;
-        apply_theme(state);
-    }
-    if (io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Enter, false) && state.selected >= 0) run_check(state);
-    if (io.KeyCtrl && io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Enter, false) && state.selected >= 0) run_inspect(state);
-    if (io.KeyCtrl && io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_A, false) && state.selected >= 0) run_audit(state);
-    const ImGuiViewport* viewport = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(viewport->WorkPos);
-    ImGui::SetNextWindowSize(viewport->WorkSize);
-    ImGui::Begin("##rmworkbench-root", nullptr,
-                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
+// --------------------------------------------------------------------------- shell: topbar / sidebar / tabs / log
 
-    ImGui::BeginChild("topbar", ImVec2(0, 96), true);
-    ImGui::TextUnformatted(g_cjk ? "RM Workbench - RM API 模组工作台" : "RM Workbench - MHGUXX-Relink Runtime Mods (RM API)");
-    ImGui::SameLine();
-    ImGui::TextDisabled("| %s", state.status.c_str());
-    ImGui::SetNextItemWidth(300);
-    ImGui::InputTextWithHint("##relink-path", "MHGUXX-Relink checkout", &state.bridge.relink);
-    ImGui::SameLine();
-    if (ImGui::Button("...##pick-relink")) pick_folder(state, DialogTarget::Relink);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Choose MHGUXX-Relink folder", "选择 MHGUXX-Relink 目录"));
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(260);
-    ImGui::InputTextWithHint("##workspace-path", tr("workspace / runtime_mods / mod folder", "工作区 / runtime_mods / 模组目录"), &state.workspace);
-    ImGui::SameLine();
-    if (ImGui::Button("...##pick-workspace")) pick_folder(state, DialogTarget::Workspace);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Choose workspace folder", "选择工作区目录"));
-    ImGui::SameLine();
-    if (ImGui::Button(tr("Reload", "重新加载"))) {
+struct TopbarPill {
+    std::string text;
+    ImVec4 color;
+    bool dot = true;
+    std::string tooltip;
+};
+
+// Compact modern top bar: brand + status pills + theme toggle on row 1;
+// click-to-edit, tail-elided workspace/Relink paths (full path in tooltip),
+// folder pickers and primary Reload / secondary Refresh catalog on row 2.
+void draw_topbar(AppState& state) {
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14, 8));
+    ImGui::BeginChild("topbar", ImVec2(0, 84), ImGuiChildFlags_Borders);
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    const float width = ImGui::GetContentRegionAvail().x;
+    const float content_right = origin.x + width;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float row1_h = 30.0f;
+    const float gap = 5.0f;
+    const float row2_y = origin.y + row1_h + gap;
+    const float row2_h = ImGui::GetFrameHeight();
+
+    // ---- Row 1: brand mark + title + subtitle ------------------------------
+    {
+        const float mark = 28.0f;
+        const float my = origin.y + (row1_h - mark) * 0.5f;
+        dl->AddRectFilled(ImVec2(origin.x, my), ImVec2(origin.x + mark, my + mark), ImGui::GetColorU32(ui::g_pal.accent), 9.0f);
+        ImFont* bf = ui::bold_font();
+        const float bfs = ui::font_size(bf);
+        const char* mark_text = "RM";
+        ImFont* mf = ui::tab_font();
+        const float mfs = ui::font_size(mf);
+        const float mw = ui::text_width(mark_text, mf);
+        dl->AddText(mf, mfs, ImVec2(origin.x + (mark - mw) * 0.5f, my + (mark - mfs) * 0.5f), ImGui::GetColorU32(ui::g_pal.on_accent), mark_text);
+        float bx = origin.x + mark + 10.0f;
+        const char* title = "RM Workbench";
+        dl->AddText(bf, bfs, ImVec2(bx, origin.y + (row1_h - bfs) * 0.5f), ImGui::GetColorU32(ui::g_pal.text), title);
+        bx += ui::text_width(title, bf) + 10.0f;
+        ImFont* sf = ui::small_font();
+        const float sfs = ui::font_size(sf);
+        dl->AddText(sf, sfs, ImVec2(bx, origin.y + (row1_h - sfs) * 0.5f), ImGui::GetColorU32(ui::g_pal.muted),
+                    g_cjk ? "RM API 模组工作台" : "Runtime Mods authoring workbench");
+    }
+
+    // ---- Row 1 right: status pills + theme toggle --------------------------
+    std::vector<TopbarPill> pills;
+    pills.push_back({status_label(state.status), status_color(state.status), true, "status: " + state.status});
+    pills.push_back({tr("Mods: ", "模组 ") + std::to_string(state.mods.size()), ui::g_pal.info, true, "workspace: " + state.workspace});
+    if (state.catalog_loaded) {
+        pills.push_back({tr("API catalog", "API 目录"), ui::g_pal.ok, true, "catalog loaded from " + state.bridge.relink});
+    } else if (!state.bridge.relink.empty()) {
+        pills.push_back({tr("API catalog", "API 目录"), ui::g_pal.muted, true, "catalog not loaded yet · relink: " + state.bridge.relink});
+    }
+    if (state.release_ran) {
+        const bool ready = state.release_result.is_object() && state.release_result.value("ok", false);
+        pills.push_back({ready ? tr("Release ready", "发布就绪") : tr("Release not ready", "发布未就绪"), ready ? ui::g_pal.ok : ui::g_pal.err, true,
+                         ready ? "release: ok=true (report-only review)" : "release: ok=false / review failed"});
+    }
+    const char* theme_text = tr("Theme", "主题");
+    const float theme_w = 26.0f + ui::text_width(theme_text, ui::small_font()) + 12.0f;
+    const float theme_h = 24.0f;
+    const float theme_x = content_right - theme_w;
+    const float theme_y = origin.y + (row1_h - theme_h) * 0.5f;
+    float pills_w = 0.0f;
+    for (size_t i = 0; i < pills.size(); ++i) {
+        pills_w += ui::pill_size(pills[i].text.c_str(), pills[i].dot).x;
+        if (i) pills_w += 6.0f;
+    }
+    float px = theme_x - 10.0f - pills_w;
+    const float pill_y = origin.y + (row1_h - (ui::font_size(ui::small_font()) + 6.0f)) * 0.5f;
+    ImGui::PushID("topbar-pills");
+    for (const TopbarPill& p : pills) {
+        const ImVec2 sz = ui::pill_size(p.text.c_str(), p.dot);
+        ui::pill_paint(ImVec2(px, pill_y), p.text.c_str(), p.color, p.dot);
+        ImGui::SetCursorScreenPos(ImVec2(px, pill_y));
+        ImGui::InvisibleButton("##pill", sz);
+        if (ImGui::IsItemHovered() && !p.tooltip.empty()) ImGui::SetTooltip("%s", p.tooltip.c_str());
+        px += sz.x + 6.0f;
+    }
+    ImGui::PopID();
+    {
+        ImGui::SetCursorScreenPos(ImVec2(theme_x, theme_y));
+        ImGui::InvisibleButton("##theme-toggle", ImVec2(theme_w, theme_h));
+        const bool hovered = ImGui::IsItemHovered();
+        const bool clicked = ImGui::IsItemClicked();
+        dl->AddRectFilled(ImVec2(theme_x, theme_y), ImVec2(theme_x + theme_w, theme_y + theme_h),
+                          ImGui::GetColorU32(hovered ? ui::g_pal.raised_hover : ui::g_pal.raised), 7.0f);
+        dl->AddRect(ImVec2(theme_x, theme_y), ImVec2(theme_x + theme_w, theme_y + theme_h), ImGui::GetColorU32(ui::g_pal.border_strong), 7.0f);
+        const ImVec2 c(theme_x + 16.0f, theme_y + theme_h * 0.5f);
+        dl->AddCircle(c, 5.0f, ImGui::GetColorU32(ui::g_pal.accent), 18, 1.5f);
+        dl->AddCircleFilled(c, 2.2f, ImGui::GetColorU32(ui::g_pal.accent));
+        ImFont* sf = ui::small_font();
+        const float sfs = ui::font_size(sf);
+        dl->AddText(sf, sfs, ImVec2(theme_x + 28.0f, theme_y + (theme_h - sfs) * 0.5f), ImGui::GetColorU32(ui::g_pal.text), theme_text);
+        if (hovered) {
+            ImGui::SetTooltip("%s", state.light_theme ? tr("Switch to dark theme (Ctrl+T)", "切换到深色主题（Ctrl+T）")
+                                                      : tr("Switch to light theme (Ctrl+T)", "切换到浅色主题（Ctrl+T）"));
+        }
+        if (clicked) {
+            state.light_theme = !state.light_theme;
+            state.theme_pending = true;
+        }
+    }
+
+    // ---- Row 2: workspace / Relink path fields + actions -------------------
+    auto draw_label = [&](float x, const char* text) {
+        ImFont* sf = ui::small_font();
+        const float fs = ui::font_size(sf);
+        dl->AddText(sf, fs, ImVec2(x, row2_y + (row2_h - fs) * 0.5f), ImGui::GetColorU32(ui::g_pal.muted), text);
+    };
+    auto path_field = [&](const char* id, int target, std::string& value, float fx, float fy, float fw, const char* tip) {
+        const ImVec2 fpos(fx, fy);
+        if (state.path_edit == target) {
+            ImGui::SetCursorScreenPos(fpos);
+            ImGui::SetNextItemWidth(fw);
+            if (state.path_focus) {
+                ImGui::SetKeyboardFocusHere();
+                state.path_focus = false;
+            }
+            const bool enter = ImGui::InputText(id, &value, ImGuiInputTextFlags_EnterReturnsTrue);
+            if (enter || ImGui::IsItemDeactivated()) state.path_edit = 0;
+            return;
+        }
+        dl->AddRectFilled(fpos, ImVec2(fpos.x + fw, fpos.y + row2_h), ImGui::GetColorU32(ui::g_pal.input_bg), 6.0f);
+        dl->AddRect(fpos, ImVec2(fpos.x + fw, fpos.y + row2_h), ImGui::GetColorU32(ui::g_pal.border), 6.0f);
+        ImFont* mf = ui::mono_font();
+        const float mfs = ui::font_size(mf);
+        const std::string shown = value.empty() ? std::string(tr("(not set)", "（未设置）")) : ui::elide_head(value, fw - 24.0f, mf);
+        dl->AddText(mf, mfs, ImVec2(fpos.x + 10.0f, fpos.y + (row2_h - mfs) * 0.5f),
+                    ImGui::GetColorU32(value.empty() ? ui::g_pal.muted : ui::g_pal.text), shown.c_str());
+        // subtle pencil affordance at the right edge
+        {
+            const float ex = fpos.x + fw - 15.0f;
+            const float ey = fpos.y + row2_h * 0.5f;
+            const ImU32 pc = ImGui::GetColorU32(ui::g_pal.muted);
+            dl->AddLine(ImVec2(ex - 3.0f, ey + 3.0f), ImVec2(ex + 3.0f, ey - 3.0f), pc, 1.4f);
+            dl->AddLine(ImVec2(ex - 3.0f, ey + 3.0f), ImVec2(ex - 4.5f, ey + 4.5f), pc, 1.4f);
+        }
+        ImGui::SetCursorScreenPos(fpos);
+        ImGui::InvisibleButton(id, ImVec2(fw, row2_h));
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            ImGui::SetTooltip("%s\n%s", value.empty() ? tr("(not set)", "（未设置）") : value.c_str(), tip);
+        }
+        if (ImGui::IsItemClicked()) {
+            state.path_edit = target;
+            state.path_focus = true;
+        }
+    };
+    auto browse_button = [&](const char* id, float bx, DialogTarget target, const char* tip) {
+        ImGui::SetCursorScreenPos(ImVec2(bx, row2_y));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 5));
+        const bool clicked = ImGui::Button(id, ImVec2(30.0f, row2_h));
+        ImGui::PopStyleVar();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tip);
+        if (clicked) {
+            state.path_edit = 0;
+            pick_folder(state, target);
+        }
+    };
+    const char* ws_label = tr("Workspace", "工作区");
+    const char* relink_label = tr("Relink", "Relink");
+    const float ws_label_w = ui::text_width(ws_label, ui::small_font());
+    const float relink_label_w = ui::text_width(relink_label, ui::small_font());
+    const char* reload_label = tr("Reload", "重新加载");
+    const char* catalog_label = tr("Refresh catalog", "刷新目录");
+    const float reload_w = ui::button_width(reload_label);
+    const float catalog_w = ui::button_width(catalog_label);
+    const float actions_w = reload_w + 8.0f + catalog_w;
+    const float field_gap = 14.0f;
+    const float label_gap = 7.0f;
+    const float browse_w = 30.0f;
+    const float fields_right = content_right - actions_w - 14.0f;
+    float relink_w = std::min(330.0f, std::max(170.0f, (fields_right - origin.x) * 0.30f));
+    float ws_w = fields_right - origin.x - (ws_label_w + label_gap + browse_w + field_gap) - (relink_label_w + label_gap + relink_w + browse_w);
+    if (ws_w < 150.0f) {
+        relink_w = std::max(140.0f, relink_w - (150.0f - ws_w));
+        ws_w = fields_right - origin.x - (ws_label_w + label_gap + browse_w + field_gap) - (relink_label_w + label_gap + relink_w + browse_w);
+    }
+    ws_w = std::max(100.0f, ws_w);
+    float x = origin.x;
+    draw_label(x, ws_label);
+    x += ws_label_w + label_gap;
+    path_field("##workspace-path-edit", 1, state.workspace, x, row2_y, ws_w,
+               tr("Click to edit; Enter/Esc finishes. Use … to pick a folder.", "点击编辑，回车/Esc 结束；右侧 … 选择目录。"));
+    x += ws_w + 4.0f;
+    browse_button("…##pick-workspace", x, DialogTarget::Workspace, tr("Choose workspace folder", "选择工作区目录"));
+    x += browse_w + field_gap;
+    draw_label(x, relink_label);
+    x += relink_label_w + label_gap;
+    path_field("##relink-path-edit", 2, state.bridge.relink, x, row2_y, relink_w,
+               tr("Click to edit; Enter/Esc finishes. Use … to pick a folder.", "点击编辑，回车/Esc 结束；右侧 … 选择目录。"));
+    x += relink_w + 4.0f;
+    browse_button("…##pick-relink", x, DialogTarget::Relink, tr("Choose MHGUXX-Relink folder", "选择 MHGUXX-Relink 目录"));
+    // Actions, right aligned.
+    float ax = content_right - actions_w;
+    ImGui::SetCursorScreenPos(ImVec2(ax, row2_y));
+    if (ui::primary_button(reload_label, ImVec2(reload_w, row2_h))) {
         scan_mods(state);
         if (!state.bridge.relink.empty()) run_catalog(state, true);
     }
-    ImGui::SameLine();
-    if (ImGui::Button(tr("Catalog", "刷新目录"))) {
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Rescan the workspace and reload the catalog (F5)", "重新扫描工作区并刷新目录（F5）"));
+    ax += reload_w + 8.0f;
+    ImGui::SetCursorScreenPos(ImVec2(ax, row2_y));
+    if (ui::secondary_button(catalog_label, ImVec2(catalog_w, row2_h))) {
         if (ensure_catalog(state)) append_log(state, "[catalog] refreshed");
     }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Load the RM API catalog from the Relink checkout (rmtool catalog --json)", "从 Relink 检出加载 RM API 目录（rmtool catalog --json）"));
-    ImGui::SameLine();
-    if (ImGui::Button(tr("Theme", "主题"))) {
-        state.light_theme = !state.light_theme;
-        apply_theme(state);
-    }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Toggle dark/light theme (Ctrl+T)", "切换深色/浅色主题（Ctrl+T）"));
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Load/refresh the RM API catalog from the Relink checkout (`rmtool catalog --json`)", "从 Relink 检出加载/刷新 RM API 目录（`rmtool catalog --json`）"));
     ImGui::EndChild();
+    ImGui::PopStyleVar();
+}
 
-    const ImVec2 avail = ImGui::GetContentRegionAvail();
-    const float bottom_h = 124.0f;
-    const float mid_h = std::max(160.0f, avail.y - bottom_h - 10.0f);
-
-    ImGui::BeginChild("mods", ImVec2(310, mid_h), true);
-    ImGui::SeparatorText(tr("Mods", "模组"));
-    if (state.mods.empty()) {
-        ImGui::TextWrapped("%s", tr("No mod.ini found. Enter a mod folder, runtime_mods folder or examples directory above and press Reload.", "未找到 mod.ini。请在上方填写模组目录、runtime_mods 或 examples 目录后点击“重新加载”。"));
-    }
+// Two-line mod rows (id + name/kind) with kind dot + kind badge, hover/selected
+// styling, search filter and a sticky header.  Selection still uses the
+// original mod index, so --select and every existing action are unchanged.
+void draw_mods_sidebar(AppState& state, float height) {
+    ImGuiStyle& style = ImGui::GetStyle();
+    ImGui::BeginChild("mods", ImVec2(300, height), ImGuiChildFlags_Borders);
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    const float width = ImGui::GetContentRegionAvail().x;
+    const std::string filter = lower(state.mod_filter);
+    std::vector<int> matches;
+    matches.reserve(state.mods.size());
     for (int i = 0; i < static_cast<int>(state.mods.size()); ++i) {
-        const std::string label = mod_display_name(state.mods[i]);
-        ImGui::PushID(i);
-        if (ImGui::Selectable(label.c_str(), state.selected == i)) {
-            state.selected = i;
+        if (filter.empty()) {
+            matches.push_back(i);
+            continue;
+        }
+        const ModRowInfo info = mod_row_info(state.mods[i]);
+        const std::string hay = lower(info.id + " " + info.kind + " " + info.name + " " + state.mods[i]);
+        if (hay.find(filter) != std::string::npos) matches.push_back(i);
+    }
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    // Sticky header: title + count pill (+ "matches / total" while filtering).
+    const char* mods_title = tr("Mods", "模组");
+    ImFont* bf = ui::bold_font();
+    const float bfs = ui::font_size(bf);
+    dl->AddText(bf, bfs, ImVec2(origin.x, origin.y + 1.0f), ImGui::GetColorU32(ui::g_pal.text), mods_title);
+    float hx = origin.x + ui::text_width(mods_title, bf) + 8.0f;
+    {
+        const std::string count = std::to_string(state.mods.size());
+        const ImVec2 cs = ui::pill_size(count.c_str(), false);
+        ui::pill_paint(ImVec2(hx, origin.y + (bfs - cs.y) * 0.5f), count.c_str(), ui::g_pal.accent, false);
+    }
+    if (!filter.empty()) {
+        const std::string match_text = std::to_string(matches.size()) + " / " + std::to_string(state.mods.size());
+        ImFont* sf = ui::small_font();
+        const float sw = ui::text_width(match_text.c_str(), sf);
+        dl->AddText(sf, ui::font_size(sf), ImVec2(origin.x + width - sw, origin.y + (bfs - ui::font_size(sf)) * 0.5f), ImGui::GetColorU32(ui::g_pal.muted), match_text.c_str());
+    }
+    ImGui::Dummy(ImVec2(width, bfs + 2.0f));
+
+    // Search box with magnifier icon + clear button.
+    {
+        const ImVec2 spos = ImGui::GetCursorScreenPos();
+        const float clear_w = 30.0f;
+        const float field_w = std::max(90.0f, width - clear_w - 6.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(32, 6));
+        ImGui::SetNextItemWidth(field_w);
+        ImGui::InputTextWithHint("##mod-filter", tr("Search ID / name / kind…", "搜索 ID / 名称 / 类型…"), &state.mod_filter);
+        ImGui::PopStyleVar();
+        const ImVec2 rmin = ImGui::GetItemRectMin();
+        const ImVec2 rmax = ImGui::GetItemRectMax();
+        {
+            const ImVec2 c(rmin.x + 14.0f, (rmin.y + rmax.y) * 0.5f - 1.0f);
+            const ImU32 mc = ImGui::GetColorU32(ui::g_pal.muted);
+            dl->AddCircle(c, 4.2f, mc, 12, 1.5f);
+            dl->AddLine(ImVec2(c.x + 3.0f, c.y + 3.0f), ImVec2(c.x + 6.5f, c.y + 6.5f), mc, 1.5f);
+        }
+        ImGui::SetCursorScreenPos(ImVec2(spos.x + field_w + 6.0f, spos.y));
+        const float bh = rmax.y - rmin.y;
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ui::g_pal.raised_hover);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ui::g_pal.raised_active);
+        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0, 0, 0, 0));
+        ImGui::PushStyleColor(ImGuiCol_Text, filter.empty() ? ui::g_pal.border_strong : ui::g_pal.muted);
+        ImGui::BeginDisabled(filter.empty());
+        const bool clear = ImGui::Button("×##clear-mod-filter", ImVec2(clear_w, bh));
+        ImGui::EndDisabled();
+        ImGui::PopStyleColor(5);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", tr("Clear the search filter", "清空搜索筛选"));
+        if (clear) state.mod_filter.clear();
+        ImGui::SetCursorScreenPos(ImVec2(spos.x, rmax.y + style.ItemSpacing.y));
+    }
+
+    if (state.sidebar_last_filter != state.mod_filter || state.sidebar_last_selected != state.selected) {
+        state.scroll_mods = true;
+        state.sidebar_last_filter = state.mod_filter;
+        state.sidebar_last_selected = state.selected;
+    }
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(5, 2));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8, 3));
+    ImGui::BeginChild("mods-list", ImVec2(0, 0), ImGuiChildFlags_None);
+    ImGui::PopStyleVar();
+    ImGui::PopStyleVar();
+    if (state.mods.empty()) {
+        ui::empty_state(tr("No mods found", "未找到模组"),
+                        tr("Set the Workspace path above to a runtime_mods folder, a mod directory or an examples directory, then press Reload.",
+                           "请在上方「工作区」填写 runtime_mods、单个模组目录或 examples 目录，然后点击「重新加载」。"));
+    } else if (matches.empty()) {
+        ui::empty_state(tr("No matching mods", "没有匹配的模组"), tr("Try a different search term, or clear the filter with ×.", "请调整搜索关键词，或点击 × 清空筛选。"));
+    }
+    const float row_h = 46.0f;
+    for (const int m : matches) {
+        const ModRowInfo info = mod_row_info(state.mods[m]);
+        ImGui::PushID(m);
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const float w = std::max(80.0f, ImGui::GetContentRegionAvail().x - 1.0f);
+        ImGui::InvisibleButton("##mod-row", ImVec2(w, row_h));
+        const bool hovered = ImGui::IsItemHovered();
+        const bool clicked = ImGui::IsItemClicked();
+        if (clicked) {
+            state.selected = m;
             load_manifest(state);
+            state.scroll_mods = true;
+        }
+        const bool selected = state.selected == m;
+        if (selected) {
+            dl->AddRectFilled(p, ImVec2(p.x + w, p.y + row_h), ImGui::GetColorU32(ui::g_pal.row_selected), 8.0f);
+            dl->AddRect(p, ImVec2(p.x + w, p.y + row_h), ImGui::GetColorU32(ui::alpha(ui::g_pal.accent, 0.45f)), 8.0f);
+            dl->AddRectFilled(ImVec2(p.x + 1.0f, p.y + 9.0f), ImVec2(p.x + 4.0f, p.y + row_h - 9.0f), ImGui::GetColorU32(ui::g_pal.accent), 1.5f);
+        } else if (hovered) {
+            dl->AddRectFilled(p, ImVec2(p.x + w, p.y + row_h), ImGui::GetColorU32(ui::g_pal.row_hover), 8.0f);
+        }
+        const ImVec4 kc = ui::kind_color(info.kind);
+        const ImVec4 title_col = selected ? ui::g_pal.text : ui::alpha(ui::g_pal.text, 0.92f);
+        dl->AddCircleFilled(ImVec2(p.x + 16.0f, p.y + 15.0f), 3.2f, ImGui::GetColorU32(kc));
+        const std::string kind = info.kind.empty() ? std::string("mod") : info.kind;
+        const ImVec2 ksz = ui::mini_badge_size(kind.c_str());
+        const float tag_x = p.x + w - 8.0f - ksz.x;
+        ui::mini_badge_paint(ImVec2(tag_x, p.y + 7.0f), kind.c_str(), selected ? ui::g_pal.accent : kc, selected && ui::g_dark);
+        const float title_max = std::max(40.0f, tag_x - 8.0f - (p.x + 28.0f));
+        const std::string title = ui::elide_tail(info.id, title_max, ui::body_font());
+        dl->AddText(ui::body_font(), ui::font_size(ui::body_font()), ImVec2(p.x + 28.0f, p.y + 6.0f), ImGui::GetColorU32(title_col), title.c_str());
+        const std::string meta_src = (!info.name.empty() && info.name != info.id) ? info.name : fs::u8path(state.mods[m]).filename().u8string();
+        ImFont* sf = ui::small_font();
+        const float sfs = ui::font_size(sf);
+        const std::string meta = ui::elide_tail(meta_src, std::max(30.0f, w - 38.0f), sf);
+        dl->AddText(sf, sfs, ImVec2(p.x + 28.0f, p.y + 27.0f),
+                    ImGui::GetColorU32(selected ? ui::alpha(ui::g_pal.text, 0.82f) : ui::g_pal.muted), meta.c_str());
+        if (hovered) {
+            std::string tip = state.mods[m];
+            tip += "\n" + info.id;
+            if (!info.kind.empty()) tip += " [" + info.kind + "]";
+            if (!info.name.empty() && info.name != info.id) tip += " - " + info.name;
+            ImGui::SetTooltip("%s", tip.c_str());
+        }
+        if (selected && state.scroll_mods) {
+            if (!ImGui::IsRectVisible(p, ImVec2(p.x + w, p.y + row_h))) ImGui::SetScrollHereY(0.45f);
+            state.scroll_mods = false;
         }
         ImGui::PopID();
     }
     ImGui::EndChild();
-    ImGui::SameLine();
+    ImGui::EndChild();
+}
 
-    ImGui::BeginChild("detail", ImVec2(0, mid_h), true);
-    if (ImGui::BeginTabBar("detail-tabs")) {
-        auto tab_flags = [&](int index) -> ImGuiTabItemFlags {
-            return state.pending_tab == index ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
-        };
-        // Tab order here is the visual order and matches enum TabId / `--tab N`.
-        if (ImGui::BeginTabItem(tr("Manifest", "清单"), nullptr, tab_flags(TabManifest))) {
-            state.active_tab = TabManifest;
+// Collapsible log card: chevron toggle, title + line-count badge, context
+// caption (tooltip shows full rmtool/relink paths), danger-tinted Clear, and a
+// monospace recessed log box; empty state when nothing was logged yet.
+void draw_log_panel(AppState& state, float height) {
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12, 7));
+    ImGui::BeginChild("log", ImVec2(0, height), ImGuiChildFlags_Borders);
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
+    const float width = ImGui::GetContentRegionAvail().x;
+    const float content_right = origin.x + width;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float row_h = ImGui::GetFrameHeight();
+    // Toggle chevron.
+    {
+        ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y));
+        ImGui::InvisibleButton("##log-toggle", ImVec2(24.0f, row_h));
+        const bool hovered = ImGui::IsItemHovered();
+        if (hovered) dl->AddRectFilled(origin, ImVec2(origin.x + 24.0f, origin.y + row_h), ImGui::GetColorU32(ui::g_pal.raised_hover), 6.0f);
+        const ImVec2 c(origin.x + 12.0f, origin.y + row_h * 0.5f);
+        const ImU32 acc = ImGui::GetColorU32(hovered ? ui::g_pal.text : ui::g_pal.muted);
+        if (state.log_collapsed) {
+            dl->AddTriangleFilled(ImVec2(c.x - 2.5f, c.y - 4.5f), ImVec2(c.x + 3.5f, c.y), ImVec2(c.x - 2.5f, c.y + 4.5f), acc);
+        } else {
+            dl->AddTriangleFilled(ImVec2(c.x - 4.5f, c.y - 2.5f), ImVec2(c.x + 4.5f, c.y - 2.5f), ImVec2(c.x, c.y + 3.5f), acc);
+        }
+        if (ImGui::IsItemClicked()) state.log_collapsed = !state.log_collapsed;
+        if (hovered) ImGui::SetTooltip("%s", state.log_collapsed ? tr("Expand log (Ctrl+L not bound)", "展开日志") : tr("Collapse log", "折叠日志"));
+    }
+    // Title + line count badge.
+    const char* log_title = tr("Log", "日志");
+    float after_badge_x = origin.x + 30.0f;
+    {
+        ImFont* bf = ui::bold_font();
+        const float bfs = ui::font_size(bf);
+        const float tx = origin.x + 30.0f;
+        dl->AddText(bf, bfs, ImVec2(tx, origin.y + (row_h - bfs) * 0.5f), ImGui::GetColorU32(ui::g_pal.text), log_title);
+        const float lx = tx + ui::text_width(log_title, bf) + 8.0f;
+        int lines = state.log.empty() ? 0 : 1;
+        for (char c : state.log) if (c == '\n') ++lines;
+        const std::string count = std::to_string(lines) + (lines == 1 ? tr(" line", " 行") : tr(" lines", " 行"));
+        const ImVec2 bsz = ui::mini_badge_size(count.c_str());
+        ui::mini_badge_paint(ImVec2(lx, origin.y + (row_h - bsz.y) * 0.5f), count.c_str(), ui::g_pal.info, false);
+        after_badge_x = lx + bsz.x;
+    }
+    // Clear (danger style; destructive-looking but only clears the log view).
+    const char* clear_label = tr("Clear", "清空");
+    const float clear_w = ui::button_width(clear_label);
+    const float clear_x = content_right - clear_w;
+    ImGui::SetCursorScreenPos(ImVec2(clear_x, origin.y));
+    ImGui::BeginDisabled(state.log.empty());
+    if (ui::danger_button(clear_label, ImVec2(clear_w, row_h))) state.log.clear();
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("%s", state.log.empty() ? tr("Nothing to clear", "没有可清空的日志")
+                                                  : tr("Clear the log area (command results shown in the tabs are kept)", "清空日志区（各页已显示的命令结果不受影响）"));
+    }
+    // Context caption: rmtool + relink paths (elided; tooltip shows the full strings).
+    {
+        const std::string ctx = "rmtool: " + state.bridge.rmtool_root + "  ·  relink: " + state.bridge.relink;
+        const float ctx_x = after_badge_x + 14.0f;
+        const float max_w = clear_x - 12.0f - ctx_x;
+        if (max_w > 80.0f) {
+            ImFont* mf = ui::mono_font();
+            const float fs = ui::font_size(mf);
+            const std::string shown = ui::elide_tail(ctx, max_w, mf);
+            dl->AddText(mf, fs, ImVec2(ctx_x, origin.y + (row_h - fs) * 0.5f), ImGui::GetColorU32(ui::g_pal.muted), shown.c_str());
+            ImGui::SetCursorScreenPos(ImVec2(ctx_x, origin.y + (row_h - fs) * 0.5f));
+            ImGui::InvisibleButton("##log-context", ImVec2(max_w, fs + 6.0f));
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", ctx.c_str());
+        }
+    }
+    if (!state.log_collapsed) {
+        const float box_h = std::max(30.0f, height - 14.0f - row_h - 5.0f);
+        ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + row_h + 5.0f));
+        if (state.log.empty()) {
+            ui::box_begin("log-scroll", box_h, true);
+            ImGui::TextDisabled("%s", tr("No log output yet — actions and command results appear here.", "暂无日志输出 — 命令与操作结果会显示在这里。"));
+            ui::box_end();
+        } else {
+            ui::box_begin("log-scroll", box_h, true);
+            ImGui::TextUnformatted(state.log.c_str());
+            if (state.scroll_log) {
+                ImGui::SetScrollHereY(1.0f);
+                state.scroll_log = false;
+            }
+            ui::box_end();
+        }
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+}
+
+// --------------------------------------------------------------------------- custom 14-tab strip
+
+struct TabBadge {
+    bool show = false;
+    std::string text;
+    ImVec4 color;
+};
+
+void compute_tab_badges(const AppState& state, TabBadge out[kTabCount]) {
+    // Check: total errors/warnings across per-target results -> count, else OK.
+    if (state.check_ran && state.check_result.is_object()) {
+        size_t errors = 0;
+        size_t warnings = 0;
+        if (state.check_result.contains("results") && state.check_result["results"].is_array()) {
+            for (const auto& entry : state.check_result["results"]) {
+                if (!entry.is_object()) continue;
+                errors += json_array_size(entry, "errors");
+                warnings += json_array_size(entry, "warnings");
+            }
+        }
+        out[TabCheck].show = true;
+        out[TabCheck].color = errors ? ui::g_pal.err : (warnings ? ui::g_pal.warn : ui::g_pal.ok);
+        out[TabCheck].text = (errors + warnings) ? std::to_string(errors + warnings) : "OK";
+    }
+    // Load plan: workspace problem count, else OK.
+    if (state.deps.loaded()) {
+        const size_t problems = state.deps.problem_count();
+        out[TabLoadPlan].show = true;
+        out[TabLoadPlan].color = problems ? ui::g_pal.warn : ui::g_pal.ok;
+        out[TabLoadPlan].text = problems ? std::to_string(problems) : "OK";
+    }
+    // Ports: loaded registry module count.
+    if (state.ports_loaded && state.ports_result.is_object() && state.ports_result.contains("modules") && state.ports_result["modules"].is_array()) {
+        out[TabPorts].show = true;
+        out[TabPorts].color = ui::g_pal.info;
+        out[TabPorts].text = std::to_string(state.ports_result["modules"].size());
+    }
+    // Diagnostics: count of failing sections (explain / locale / deps).
+    if (state.explain_ran || state.locale_ran || state.deps_ran) {
+        const bool explain_bad = state.explain_ran && (!state.explain_result.is_object() || !state.explain_result.value("ok", false));
+        const bool locale_bad = state.locale_ran && (!state.locale_report.is_object() || !state.locale_report.value("ok", false));
+        const bool deps_bad = state.deps_ran && (!state.deps_result.is_object() || !state.deps_result.value("ok", false));
+        const int bad = static_cast<int>(explain_bad) + static_cast<int>(locale_bad) + static_cast<int>(deps_bad);
+        out[TabDiagnostics].show = true;
+        out[TabDiagnostics].color = explain_bad ? ui::g_pal.err : (bad ? ui::g_pal.warn : ui::g_pal.ok);
+        out[TabDiagnostics].text = bad ? std::to_string(bad) : "OK";
+    }
+    // Release: readiness; failing report shows error+warning count (or "!").
+    if (state.release_ran) {
+        const bool report = state.release_result.is_object();
+        const bool ok = report && state.release_result.value("ok", false);
+        out[TabRelease].show = true;
+        if (ok) {
+            out[TabRelease].color = ui::g_pal.ok;
+            out[TabRelease].text = "OK";
+        } else {
+            const size_t errors = report ? json_array_size(state.release_result, "errors") : 0;
+            const size_t warnings = report ? json_array_size(state.release_result, "warnings") : 0;
+            out[TabRelease].color = errors ? ui::g_pal.err : (warnings ? ui::g_pal.warn : ui::g_pal.err);
+            out[TabRelease].text = (errors + warnings) ? std::to_string(errors + warnings) : "!";
+        }
+    }
+}
+
+// Custom pill tab strip: 14 tabs in visual order (== TabId == `--tab N`), with
+// badges, hover/selected styling and automatic wrapping on narrow windows.
+// Returns the clicked tab index, or -1.  Layout advances below the bar.
+int draw_tab_strip(AppState& state) {
+    const char* labels[kTabCount] = {
+        tr("Manifest", "清单"), tr("Check", "检查"), tr("Load plan", "加载计划"), tr("Audit", "审计"),
+        tr("Inspect", "体检"), tr("Files", "源码"), tr("Locales", "本地化"), tr("Builder", "构建"),
+        tr("Pack", "打包"), tr("API Catalog", "API 目录"), tr("Ports", "移植工具"), tr("Run", "运行"),
+        tr("Diagnostics", "诊断"), tr("Release", "发布")};
+    TabBadge badges[kTabCount];
+    compute_tab_badges(state, badges);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 start = ImGui::GetCursorScreenPos();
+    const float avail = ImGui::GetContentRegionAvail().x;
+    const float pad_x = 8.0f;
+    const float pad_y = 5.0f;
+    const float gap = 4.0f;
+    const float bar_pad = 4.0f;
+    const float badge_gap = 5.0f;
+    const float row_h = ui::font_size(ui::tab_font()) + pad_y * 2.0f;
+    struct Item {
+        float x;
+        float y;
+        float w;
+    };
+    Item items[kTabCount];
+    float x = bar_pad;
+    float y = bar_pad;
+    for (int i = 0; i < kTabCount; ++i) {
+        const float label_w = ui::tab_width(labels[i]);
+        const float badge_w = badges[i].show ? badge_gap + ui::mini_badge_size(badges[i].text.c_str()).x : 0.0f;
+        const float w = pad_x * 2.0f + label_w + badge_w;
+        if (x > bar_pad && x + w > avail - bar_pad) {
+            x = bar_pad;
+            y += row_h + gap;
+        }
+        items[i] = {start.x + x, start.y + y, w};
+        x += w + gap;
+        // Breathing room between logical groups: authoring | build/pack |
+        // catalogs/ports/run | diagnostics/release.
+        if (i == 5 || i == 8 || i == 11) x += 7.0f;
+    }
+    const float total_h = y + row_h + bar_pad;
+    dl->AddRectFilled(start, ImVec2(start.x + avail, start.y + total_h), ImGui::GetColorU32(ui::g_pal.bg), 10.0f);
+    dl->AddRect(start, ImVec2(start.x + avail, start.y + total_h), ImGui::GetColorU32(ui::g_pal.border), 10.0f);
+    int clicked = -1;
+    ImGui::PushID("detail-tab-strip");
+    for (int i = 0; i < kTabCount; ++i) {
+        const bool active = state.active_tab == i;
+        ImGui::SetCursorScreenPos(ImVec2(items[i].x, items[i].y));
+        ImGui::InvisibleButton("##tab", ImVec2(items[i].w, row_h));
+        const bool hovered = ImGui::IsItemHovered();
+        if (ImGui::IsItemClicked()) clicked = i;
+        if (active) {
+            dl->AddRectFilled(ImVec2(items[i].x, items[i].y), ImVec2(items[i].x + items[i].w, items[i].y + row_h),
+                              ImGui::GetColorU32(ui::g_pal.accent), 8.0f);
+        } else if (hovered) {
+            dl->AddRectFilled(ImVec2(items[i].x, items[i].y), ImVec2(items[i].x + items[i].w, items[i].y + row_h),
+                              ImGui::GetColorU32(ui::g_pal.raised_hover), 8.0f);
+        }
+        ImFont* tf = ui::tab_font();
+        const float fs = ui::font_size(tf);
+        const float tx = items[i].x + pad_x;
+        const float ty = items[i].y + (row_h - fs) * 0.5f;
+        dl->AddText(tf, fs, ImVec2(tx, ty), ImGui::GetColorU32(active ? ui::g_pal.on_accent : (hovered ? ui::g_pal.text : ui::g_pal.muted)), labels[i]);
+        if (badges[i].show) {
+            const ImVec2 bsz = ui::mini_badge_size(badges[i].text.c_str());
+            ui::mini_badge_paint(ImVec2(tx + ui::tab_width(labels[i]) + badge_gap, items[i].y + (row_h - bsz.y) * 0.5f), badges[i].text.c_str(),
+                                 badges[i].color, active);
+        }
+    }
+    ImGui::PopID();
+    ImGui::SetCursorScreenPos(start);
+    ImGui::Dummy(ImVec2(avail, total_h));
+    return clicked;
+}
+
+// Tab body dispatch (identical order and behavior to the old BeginTabItem
+// blocks; state.active_tab is now driven by the custom strip / --tab).
+void draw_detail_content(AppState& state) {
+    switch (state.active_tab) {
+        case TabManifest:
             draw_manifest_tab(state);
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem(tr("Check", "检查"), nullptr, tab_flags(TabCheck))) {
-            state.active_tab = TabCheck;
+            break;
+        case TabCheck:
             draw_check_tab(state);
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem(tr("Load plan", "加载计划"), nullptr, tab_flags(TabLoadPlan))) {
+            break;
+        case TabLoadPlan:
             state.open_deps = false;
-            state.active_tab = TabLoadPlan;
             state.deps.draw(state.bridge, state.mods, tr);
             if (!state.deps.log.empty()) {
                 append_log(state, state.deps.log);
                 state.deps.log.clear();
             }
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem(tr("Audit", "审计"), nullptr, tab_flags(TabAudit))) {
-            state.active_tab = TabAudit;
+            break;
+        case TabAudit:
             draw_audit_tab(state);
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem(tr("Inspect", "体检"), nullptr, tab_flags(TabInspect))) {
-            state.active_tab = TabInspect;
+            break;
+        case TabInspect:
             draw_inspect_tab(state);
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem(tr("Files", "源码"), nullptr, tab_flags(TabFiles))) {
-            state.active_tab = TabFiles;
+            break;
+        case TabFiles:
             draw_files_tab(state);
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem(tr("Locales", "本地化"), nullptr, tab_flags(TabLocales))) {
-            state.active_tab = TabLocales;
+            break;
+        case TabLocales:
             state.open_locale = false;
             if (state.selected < 0) {
-                ImGui::TextWrapped("%s", tr("Select a mod first.", "请先选择一个模组。"));
+                ui::empty_state(tr("Select a mod first", "请先选择模组"), tr("Pick a mod in the left panel to inspect and fill its locale files.", "请先在左侧选择一个模组，再检查与补齐语言文件。"));
             } else {
                 const bool dirty = state.file_modified && state.selected_file.rfind("locales/", 0) == 0;
                 if (state.locale.draw(state.bridge, state.mods[state.selected], dirty, tr)) {
@@ -6656,64 +8080,92 @@ void draw_ui(AppState& state) {
                     state.locale.log.clear();
                 }
             }
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem(tr("Builder", "构建"), nullptr, tab_flags(TabBuilder))) {
-            state.active_tab = TabBuilder;
+            break;
+        case TabBuilder:
             draw_creation_pages(state);
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem(tr("Pack", "打包"), nullptr, tab_flags(TabPack))) {
-            state.active_tab = TabPack;
+            break;
+        case TabPack:
             draw_pack_tab(state);
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem(tr("API Catalog", "API 目录"), nullptr, tab_flags(TabApiCatalog))) {
-            state.active_tab = TabApiCatalog;
+            break;
+        case TabApiCatalog:
             draw_catalog_items(state);
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem(tr("Ports", "移植工具"), nullptr, tab_flags(TabPorts))) {
-            state.active_tab = TabPorts;
+            break;
+        case TabPorts:
             draw_ports_tab(state);
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem(tr("Run", "运行"), nullptr, tab_flags(TabRun))) {
-            state.active_tab = TabRun;
+            break;
+        case TabRun:
             draw_run_tab(state);
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem(tr("Diagnostics", "诊断"), nullptr, tab_flags(TabDiagnostics))) {
-            state.active_tab = TabDiagnostics;
+            break;
+        case TabDiagnostics:
             draw_diagnostics_tab(state);
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem(tr("Release", "发布"), nullptr, tab_flags(TabRelease))) {
-            state.active_tab = TabRelease;
+            break;
+        case TabRelease:
             draw_release_tab(state);
-            ImGui::EndTabItem();
-        }
-        ImGui::EndTabBar();
+            break;
+        default:
+            state.active_tab = TabManifest;
+            draw_manifest_tab(state);
+            break;
+    }
+}
+
+// --------------------------------------------------------------------------- root shell
+
+void draw_ui(AppState& state) {
+    ImGuiIO& io = ImGui::GetIO();
+    if (state.pending_tab >= 0 && state.pending_tab < kTabCount) {
+        state.active_tab = state.pending_tab;
         state.pending_tab = -1;
     }
-    ImGui::EndChild();
+    if (state.active_tab < 0 || state.active_tab >= kTabCount) state.active_tab = TabManifest;
 
-    ImGui::BeginChild("log", ImVec2(0, bottom_h), true);
-    ImGui::TextUnformatted(tr("Log", "日志"));
-    ImGui::SameLine();
-    if (ImGui::SmallButton(tr("Clear", "清空"))) state.log.clear();
-    ImGui::SameLine();
-    ImGui::TextDisabled("rmtool: %s | relink: %s", state.bridge.rmtool_root.c_str(), state.bridge.relink.c_str());
-    ImGui::Separator();
-    ImGui::BeginChild("log-scroll", ImVec2(0, 0), false);
-    ImGui::TextUnformatted(state.log.c_str());
-    if (state.scroll_log) {
-        ImGui::SetScrollHereY(1.0f);
-        state.scroll_log = false;
+    if (state.path_edit == 0) {
+        if (ImGui::IsKeyPressed(ImGuiKey_F5, false)) {
+            scan_mods(state);
+            if (!state.bridge.relink.empty()) run_catalog(state, true);
+        }
+        if (io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_S, false) && state.selected >= 0) {
+            if (state.active_tab == TabFiles && !state.selected_file.empty() && state.file_editable) save_file(state);
+            else if (state.active_tab == TabManifest) save_manifest(state);
+        }
+        if (io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_T, false)) {
+            state.light_theme = !state.light_theme;
+            state.theme_pending = true;
+        }
+        if (io.KeyCtrl && !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Enter, false) && state.selected >= 0) run_check(state);
+        if (io.KeyCtrl && io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_Enter, false) && state.selected >= 0) run_inspect(state);
+        if (io.KeyCtrl && io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_A, false) && state.selected >= 0) run_audit(state);
+    } else if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        state.path_edit = 0;
+        state.path_focus = false;
     }
-    ImGui::EndChild();
-    ImGui::EndChild();
 
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(viewport->WorkPos);
+    ImGui::SetNextWindowSize(viewport->WorkSize);
+    ImGui::Begin("##rmworkbench-root", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                     ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+
+    draw_topbar(state);
+    if (state.theme_pending) {
+        apply_theme(state);
+        state.theme_pending = false;
+    }
+
+    const float gap = ImGui::GetStyle().ItemSpacing.y;
+    const float log_h = state.log_collapsed ? 42.0f : 136.0f;
+    const float avail_h = ImGui::GetContentRegionAvail().y;
+    const float mid_h = std::max(160.0f, avail_h - log_h - gap);
+
+    draw_mods_sidebar(state, mid_h);
+    ImGui::SameLine();
+    ImGui::BeginChild("detail", ImVec2(0.0f, mid_h), ImGuiChildFlags_Borders);
+    const int clicked = draw_tab_strip(state);
+    if (clicked >= 0 && clicked < kTabCount) state.active_tab = clicked;
+    draw_detail_content(state);
+    ImGui::EndChild();
+    draw_log_panel(state, log_h);
     ImGui::End();
 }
 
@@ -6950,21 +8402,8 @@ int main(int argc, char** argv) {
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     io.IniFilename = nullptr;  // never write imgui.ini into the workspace / temp dir
     apply_theme(state);
-    {
-        std::string font_path = state.cjk_font;
-        std::error_code ec;
-        if (!font_path.empty() && !fs::is_regular_file(fs::u8path(font_path), ec)) font_path.clear();
-        if (font_path.empty() && !no_cjk_font) font_path = pick_cjk_font();
-        if (!font_path.empty()) {
-            if (io.Fonts->AddFontFromFileTTF(font_path.c_str(), 17.0f, nullptr, io.Fonts->GetGlyphRangesChineseFull()) != nullptr) {
-                g_cjk = true;
-                append_log(state, "[ui] CJK font: " + font_path);
-            } else {
-                append_log(state, "[ui] failed to load CJK font, using default: " + font_path);
-            }
-        }
-        if (io.Fonts->Fonts.empty()) io.Fonts->AddFontDefault();
-    }
+    (void)io;
+    load_ui_fonts(state, no_cjk_font);
 
     if (!ImGui_ImplSDL3_InitForSDLRenderer(window, renderer)) {
         std::fprintf(stderr, "rmworkbench: ImGui SDL3 backend init failed\n");
@@ -7040,7 +8479,9 @@ int main(int argc, char** argv) {
         ImGui::NewFrame();
         draw_ui(state);
         ImGui::Render();
-        SDL_SetRenderDrawColor(renderer, 18, 20, 26, 255);
+        SDL_SetRenderDrawColor(renderer, static_cast<Uint8>(ui::g_pal.bg.x * 255.0f + 0.5f),
+                               static_cast<Uint8>(ui::g_pal.bg.y * 255.0f + 0.5f),
+                               static_cast<Uint8>(ui::g_pal.bg.z * 255.0f + 0.5f), 255);
         SDL_RenderClear(renderer);
         ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), renderer);
         if (!screenshot_path.empty() && frame == (frames > 0 ? frames - 1 : 0)) {

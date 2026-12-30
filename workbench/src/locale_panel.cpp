@@ -4,6 +4,7 @@
 #include <filesystem>
 
 #include "imgui.h"
+#include "ui_theme.h"
 
 namespace rmwb {
 namespace fs = std::filesystem;
@@ -129,7 +130,7 @@ bool LocalePanel::self_test(const BridgeOptions& bridge, const std::string& mod)
 
 void LocalePanel::draw_findings(Translator tr) const {
     if (findings.is_null()) return;
-    ImGui::SeparatorText(tr("Language report", "语言报告"));
+    ui::section(tr("Language report", "语言报告"), "rmtool locale report");
     ImGui::Text(tr("Reference: %s.ini   Keys: %d   Languages: %zu", "参考文件 %s.ini    键数 %d    已有语言 %zu"),
                 codes[reference], findings.value("key_count", 0), findings.at("files").size());
     if (ImGui::BeginTable("language-report", 7, ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_RowBg |
@@ -157,18 +158,24 @@ void LocalePanel::draw_findings(Translator tr) const {
         }
         ImGui::EndTable();
     }
-    for (const auto& e : findings.at("errors"))
+    for (const auto& e : findings.at("errors")) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ui::g_pal.err);
         ImGui::TextWrapped("%s  %s", tr("Error", "错误"), e.get_ref<const std::string&>().c_str());
-    for (const auto& e : findings.at("warnings"))
+        ImGui::PopStyleColor();
+    }
+    for (const auto& e : findings.at("warnings")) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ui::g_pal.warn);
         ImGui::TextWrapped("%s  %s", tr("Warning", "警告"), e.get_ref<const std::string&>().c_str());
+        ImGui::PopStyleColor();
+    }
     if (findings.value("ok", false))
-        ImGui::TextDisabled("%s", tr("No blocking issues found.", "未发现阻塞问题。"));
+        ui::pill(tr("No blocking issues found", "未发现阻塞问题"), ui::g_pal.ok, true);
 }
 
 void LocalePanel::draw_plan(Translator tr) const {
     if (plan.is_null()) return;
     const bool written = plan.at("write") == true;
-    ImGui::SeparatorText(written ? tr("Applied changes", "写入结果") : tr("Preview (read only)", "补齐预览（只读）"));
+    ui::section(written ? tr("Applied changes", "写入结果") : tr("Preview (read only)", "补齐预览（只读）"), written ? "rmtool locale fill --write" : "rmtool locale fill --dry-run");
     if (plan.at("changes").empty()) {
         ImGui::TextWrapped("%s", tr("Select a target and enable creation to add a new language.",
                                     "请选择目标语言并启用新建文件。"));
@@ -196,7 +203,7 @@ void LocalePanel::draw_plan(Translator tr) const {
 
 bool LocalePanel::draw(const BridgeOptions& bridge, const std::string& mod, bool unsaved_locale, Translator tr) {
     bool written = false;
-    ImGui::TextWrapped("%s", mod.c_str());
+    ui::path_caption(mod, tr("Selected mod: ", "当前模组: "));
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(tr("Reference", "参考语言"));
     ImGui::SameLine();
@@ -225,15 +232,24 @@ bool LocalePanel::draw(const BridgeOptions& bridge, const std::string& mod, bool
         findings = nullptr;
         error.clear();
     }
-    if (ImGui::Button(tr("Run report", "检查语言文件"))) report(bridge, mod);
-    ImGui::SameLine();
-    if (ImGui::Button(tr("Preview fill", "预览补齐"))) query(bridge, mod, Action::Preview);
-    ImGui::SameLine();
+    const float bh = ImGui::GetFrameHeight();
+    const char* run_label = tr("Run report", "检查语言文件");
+    const char* preview_label = tr("Preview fill", "预览补齐");
+    const char* apply_label = tr("Apply preview...", "写入预览内容...");
+    if (ui::primary_button(run_label, ImVec2(ui::button_width(run_label), bh))) report(bridge, mod);
+    ImGui::SameLine(0.0f, 8.0f);
+    if (ui::secondary_button(preview_label, ImVec2(ui::button_width(preview_label), bh))) query(bridge, mod, Action::Preview);
+    ImGui::SameLine(0.0f, 8.0f);
     const size_t count = change_count();
     const auto* title = tr("Confirm locale changes", "确认修改语言文件");
     ImGui::BeginDisabled(!count || unsaved_locale);
-    if (ImGui::Button(tr("Apply preview...", "写入预览内容..."))) ImGui::OpenPopup(title);
+    if (ui::primary_button(apply_label, ImVec2(ui::button_width(apply_label), bh))) ImGui::OpenPopup(title);
     ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("%s", (!count || unsaved_locale)
+                                  ? tr("Run Preview fill first and save/reload pending locale edits", "请先「预览补齐」并保存/重读未保存的语言文件修改")
+                                  : tr("Review the preview in the confirmation dialog, then write the locale files", "在确认弹窗中核对预览后再写入语言文件"));
+    }
     if (unsaved_locale)
         ImGui::TextWrapped("%s", tr("Save or reload the edited locale in Files before applying.",
                                     "请先在源码页保存或重读正在编辑的语言文件。"));
@@ -244,17 +260,26 @@ bool LocalePanel::draw(const BridgeOptions& bridge, const std::string& mod, bool
                               "将从 %s.ini 复制到 %s，共修改 %zu 个值。写入后仍需检查和翻译。"),
                            codes[reference], targets().empty() ? tr("existing languages", "已有语言") : targets().c_str(), count);
         ImGui::PopTextWrapPos();
-        if (ImGui::Button(tr("Cancel", "取消"))) ImGui::CloseCurrentPopup();
+        if (ui::secondary_button(tr("Cancel", "取消"))) ImGui::CloseCurrentPopup();
         ImGui::SameLine();
         ImGui::BeginDisabled(!count || unsaved_locale);
-        if (ImGui::Button(tr("Write files", "确认写入"))) {
+        if (ui::primary_button(tr("Write files", "确认写入"))) {
             written = apply(bridge, mod, tr);
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndDisabled();
         ImGui::EndPopup();
     }
-    if (!error.empty()) ImGui::TextWrapped("%s  %s", tr("Error", "错误"), error.c_str());
+    if (!error.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ui::g_pal.err);
+        ImGui::TextWrapped("%s  %s", tr("Error", "错误"), error.c_str());
+        ImGui::PopStyleColor();
+    }
+    if (findings.is_null() && plan.is_null() && error.empty()) {
+        ui::empty_state(tr("Not run yet", "尚未检查语言文件"),
+                        tr("Pick the reference/target languages and press Run report to inspect locales/*.ini, or Preview fill to see proposed additions without writing.",
+                           "选择参考/目标语言后点击「检查语言文件」检查 locales/*.ini，或点击「预览补齐」查看待补键（不写文件）。"));
+    }
     draw_plan(tr);
     draw_findings(tr);
     return written;

@@ -20,6 +20,9 @@ public:
     std::size_t ready_count() const;
     std::size_t edge_count() const;
     std::size_t problem_count() const;
+    // True after a report()/self_test() loaded workspace data (used for the
+    // Load plan tab badge only; does not change panel behavior).
+    bool loaded() const { return data.is_object(); }
     void draw(const BridgeOptions& bridge, const std::vector<std::string>& mods, Translator tr);
     std::string log;
 

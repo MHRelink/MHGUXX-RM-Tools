@@ -10,6 +10,7 @@
 
 #include "imgui.h"
 #include "imgui_stdlib.h"
+#include "ui_theme.h"
 
 namespace rmwb {
 namespace {
@@ -67,7 +68,15 @@ const char* label(const std::string& key, Translator tr) {
         {"self", "Self-reference", "引用自身"}, {"ignored", "Ignored", "已忽略"},
         {"invalid-source", "Invalid source", "声明方无效"},
         {"after", "After", "晚于"}, {"before", "Before", "早于"},
-        {"required", "Required", "必需"}, {"optional", "Optional", "可选"}
+        {"required", "Required", "必需"}, {"optional", "Optional", "可选"},
+        {"recommends", "Recommends", "推荐"}, {"suggests", "Suggests", "建议"},
+        {"soft_conflicts", "Soft conflict", "软冲突"}, {"soft-conflict", "Soft conflict", "软冲突"},
+        {"load-order-missing", "Order target missing", "顺序目标缺失"},
+        {"load-order-invalid", "Order target invalid", "顺序目标无效"},
+        {"load-order-self", "Self-order", "顺序自引用"},
+        {"load-order-cycle", "Order cycle", "顺序环"},
+        {"dependency-cycle", "Dependency cycle", "依赖环"},
+        {"version-mismatch", "Version mismatch", "版本不符"}
     };
     for (const auto& entry : labels)
         if (key == entry.key) return tr(entry.en, entry.zh);
@@ -85,9 +94,7 @@ bool matches(std::string_view query, std::initializer_list<std::string_view> val
 }
 
 ImVec4 signal_color(bool good) {
-    const bool dark = ImGui::GetStyleColorVec4(ImGuiCol_Text).x > 0.5f;
-    if (good) return dark ? ImVec4(0.39f, 0.86f, 0.65f, 1) : ImVec4(0.02f, 0.39f, 0.27f, 1);
-    return dark ? ImVec4(1, 0.62f, 0.50f, 1) : ImVec4(0.70f, 0.17f, 0.09f, 1);
+    return good ? ui::g_pal.ok : ui::g_pal.err;
 }
 
 void cell(const char* value, const char* tooltip = nullptr) {
@@ -101,7 +108,9 @@ void cell(const char* value, const char* tooltip = nullptr) {
 void status_cell(const std::string& status, Translator tr) {
     const bool good = status == "ready" || status == "ok" || status == "clear";
     const bool muted = status == "disabled" || status == "ignored" || status == "absent";
-    ImGui::PushStyleColor(ImGuiCol_Text, muted ? ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled) : signal_color(good));
+    // Advisory / soft-order statuses are warnings (never hard failures).
+    const bool advisory = status == "soft-conflict" || status == "version-mismatch" || status.rfind("load-order-", 0) == 0;
+    ImGui::PushStyleColor(ImGuiCol_Text, muted ? ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled) : (advisory ? ui::g_pal.warn : signal_color(good)));
     cell(label(status, tr));
     ImGui::PopStyleColor();
 }
@@ -174,12 +183,13 @@ std::size_t DepsPanel::problem_count() const {
 }
 
 void DepsPanel::draw_mods(float height, Translator tr) const {
-    ImGui::SeparatorText(tr("Predicted load order", "预计加载顺序"));
-    if (!ImGui::BeginTable("deps-mods", 4, table_flags, ImVec2(0, height))) return;
+    ui::section(tr("Predicted load order", "预计加载顺序"), "load-plan --json");
+    if (!ImGui::BeginTable("deps-mods", 5, table_flags, ImVec2(0, height))) return;
     ImGui::TableSetupScrollFreeze(0, 1);
     ImGui::TableSetupColumn("#", ImGuiTableColumnFlags_WidthFixed, 3 * ImGui::GetFontSize());
     ImGui::TableSetupColumn(tr("Mod ID", "模组 ID"), ImGuiTableColumnFlags_WidthStretch, 2.5f);
     ImGui::TableSetupColumn(tr("Version", "版本"), ImGuiTableColumnFlags_WidthStretch, 1.2f);
+    ImGui::TableSetupColumn(tr("Provides", "提供别名"), ImGuiTableColumnFlags_WidthStretch, 1.6f);
     ImGui::TableSetupColumn(tr("Status", "状态"), ImGuiTableColumnFlags_WidthStretch, 1.4f);
     ImGui::TableHeadersRow();
     std::size_t visible = 0;
@@ -187,12 +197,21 @@ void DepsPanel::draw_mods(float height, Translator tr) const {
         const auto& mod = data.at("mods")[rows[i]];
         const auto& id = field(mod, "id");
         const auto& status = field(mod, "status");
-        if (!matches(filter, {id, field(mod, "version"), status, label(status, tr)})) continue;
+        std::string provides;
+        if (mod.contains("provides") && mod.at("provides").is_array()) {
+            for (const auto& alias : mod.at("provides")) {
+                if (!alias.is_string()) continue;
+                if (!provides.empty()) provides += ", ";
+                provides += alias.get_ref<const std::string&>();
+            }
+        }
+        if (!matches(filter, {id, field(mod, "version"), status, label(status, tr), provides})) continue;
         ++visible;
         ImGui::TableNextRow();
         cell(i < data.at("order").size() ? std::to_string(i + 1).c_str() : "-");
         cell(id.c_str(), field(mod, "directory").c_str());
         cell(field(mod, "version").c_str());
+        cell(provides.c_str());
         status_cell(status, tr);
     }
     ImGui::EndTable();
@@ -200,7 +219,7 @@ void DepsPanel::draw_mods(float height, Translator tr) const {
 }
 
 void DepsPanel::draw_edges(float height, Translator tr) const {
-    ImGui::SeparatorText(tr("Declared dependencies and constraints", "依赖、冲突与顺序声明"));
+    ui::section(tr("Declared dependencies and constraints", "依赖、冲突、advisory 与顺序声明"), "edges");
     if (data.at("edges").empty()) {
         ImGui::TextDisabled("%s", tr("No declarations in enabled mods.", "已启用模组没有相关声明。"));
         return;
@@ -219,13 +238,26 @@ void DepsPanel::draw_edges(float height, Translator tr) const {
         const auto& kind = field(edge, "kind");
         const auto& status = field(edge, "status");
         const char* found = edge.at("found").is_string() ? field(edge, "found").c_str() : "-";
+        // `load-plan --json` adds `alias: true` + `providers: ["id version", ...]`
+        // on alias-resolved edges; surface them in the target cell/tooltip.
+        std::string providers;
+        if (edge.contains("providers") && edge.at("providers").is_array()) {
+            for (const auto& provider : edge.at("providers")) {
+                if (!provider.is_string()) continue;
+                if (!providers.empty()) providers += "; ";
+                providers += provider.get_ref<const std::string&>();
+            }
+        }
+        const bool is_alias = edge.contains("alias") && edge.at("alias").is_boolean() && edge.at("alias").get<bool>();
         if (!matches(filter, {field(edge, "source"), field(edge, "target"), field(edge, "range"), found,
-                              kind, label(kind, tr), status, label(status, tr)})) continue;
+                              kind, label(kind, tr), status, label(status, tr), providers})) continue;
         ++visible;
         ImGui::TableNextRow();
         cell(field(edge, "source").c_str());
         cell(label(kind, tr));
-        cell(field(edge, "target").c_str());
+        const std::string target_text = field(edge, "target") + (is_alias ? " *" : "");
+        const std::string target_tip = is_alias ? field(edge, "target") + tr(" via alias -> ", " 通过别名 -> ") + (providers.empty() ? "?" : providers) : "";
+        cell(target_text.c_str(), target_tip.empty() ? nullptr : target_tip.c_str());
         cell(field(edge, "range").c_str());
         cell(found);
         status_cell(status, tr);
@@ -238,59 +270,123 @@ void DepsPanel::draw(const BridgeOptions& bridge, const std::vector<std::string>
     if ((!data.is_null() || !error.empty()) && paths != mods)
         *this = DepsPanel{};
     const bool unavailable = mods.empty();
-    ImGui::BeginDisabled(unavailable);
-    if (ImGui::Button(tr("Check workspace", "检查工作区"))) report(bridge, mods);
+    const float bh = ImGui::GetFrameHeight();
+    const char* check_label = tr("Check workspace", "检查工作区");
+    if (unavailable) {
+        ImGui::BeginDisabled(true);
+        ui::primary_button(check_label, ImVec2(ui::button_width(check_label), bh));
+        ImGui::EndDisabled();
+        ui::toolbar_hint(tr("Preflight saved mod.ini and enabled.txt files. No mod code runs.", "按已保存的 mod.ini 和 enabled.txt 静态预检，不运行模组代码。"));
+        ImGui::Dummy(ImVec2(0.0f, 1.0f));
+        ui::empty_state(tr("Load a workspace with mod.ini files", "请加载包含 mod.ini 的工作区"),
+                        tr("Set the Workspace path above to a runtime_mods folder, a mod directory or an examples directory, then press Reload.",
+                           "请在上方「工作区」填写 runtime_mods、单个模组目录或 examples 目录，然后点击「重新加载」。"));
+        return;
+    }
+    if (ui::primary_button(check_label, ImVec2(ui::button_width(check_label), bh))) report(bridge, mods);
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("%s", tr("Preflight saved mod.ini and enabled.txt files. No mod code runs.",
                                    "按已保存的 mod.ini 和 enabled.txt 静态预检，不运行模组代码。"));
-    ImGui::EndDisabled();
-    if (unavailable) {
-        ImGui::TextWrapped("%s", tr("Load a workspace with mod.ini files.",
-                                   "请加载包含 mod.ini 的工作区。"));
-        return;
-    }
+    ui::toolbar_hint(tr("static preflight of the whole workspace · load-plan --json", "整个工作区的静态预检 · load-plan --json"));
+    ImGui::Dummy(ImVec2(0.0f, 1.0f));
     if (data.is_null()) {
-        if (!error.empty()) ImGui::TextWrapped("%s  %s", tr("Check failed", "检查失败"), error.c_str());
-        ImGui::TextWrapped(tr("Check all %zu scanned mods using saved mod.ini and enabled.txt files. No mods will run.",
-                              "将按磁盘上的 mod.ini 和 enabled.txt 检查工作区内的 %zu 个模组，不运行模组代码。"),
-                           mods.size());
+        if (!error.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ui::g_pal.err);
+            ImGui::TextWrapped("%s  %s", tr("Check failed", "检查失败"), error.c_str());
+            ImGui::PopStyleColor();
+        }
+        char hint[256];
+        std::snprintf(hint, sizeof hint, tr("Check all %zu scanned mods using saved mod.ini and enabled.txt files. No mods will run.",
+                                            "将按磁盘上的 mod.ini 和 enabled.txt 检查工作区内的 %zu 个模组，不运行模组代码。"),
+                      mods.size());
+        ui::empty_state(tr("Not checked yet", "尚未检查工作区"), hint);
         return;
     }
-    ImGui::SameLine();
-    if (ImGui::Button(tr("Copy JSON", "复制 JSON"))) {
+    ImGui::SameLine(0.0f, 8.0f);
+    const char* copy_label = tr("Copy JSON", "复制 JSON");
+    if (ui::secondary_button(copy_label, ImVec2(ui::button_width(copy_label), bh))) {
         ImGui::SetClipboardText(data.dump(2).c_str());
         copied_until = ImGui::GetTime() + 1.5;
     }
     if (ImGui::GetTime() < copied_until) ImGui::SetTooltip("%s", tr("Full report copied", "已复制完整报告"));
-    if (ImGui::GetContentRegionAvail().x > 390.0f) ImGui::SameLine();
+    ImGui::SameLine(0.0f, 10.0f);
     ImGui::SetNextItemWidth(-1.0f);
     ImGui::InputTextWithHint("##deps-filter", tr("Filter by mod, version or status", "按模组、版本或状态筛选"), &filter);
 
     const auto& problems = data.at("problems");
-    ImGui::TextColored(signal_color(problems.empty()), tr("%zu issues", "%zu 项问题"), problems.size());
-    ImGui::SameLine();
-    ImGui::Text(tr("  %zu mods    %zu ready    %zu disabled    %zu declarations",
-                   "  共 %zu 个模组    %zu 个依赖满足    %zu 个停用    %zu 条声明"),
-                rows.size(), data.at("order").size(), disabled, data.at("edges").size());
+    ui::pill(problems.empty() ? tr("no problems", "无问题") : tr("problems found", "发现问题"), problems.empty() ? ui::g_pal.ok : ui::g_pal.warn, true);
+    {
+        char counts[192];
+        std::snprintf(counts, sizeof counts, tr("%zu mods · %zu ready · %zu disabled · %zu declarations",
+                                                "%zu 个模组 · %zu 个依赖满足 · %zu 个停用 · %zu 条声明"),
+                      rows.size(), data.at("order").size(), disabled, data.at("edges").size());
+        ui::hint_after_pill(counts);
+    }
+    // New manifest-tier fields in `load-plan --json`: aliases + advisories.
+    if (data.contains("aliases") && data.at("aliases").is_object() && !data.at("aliases").empty()) {
+        std::string aliases;
+        for (auto it = data.at("aliases").begin(); it != data.at("aliases").end(); ++it) {
+            if (!aliases.empty()) aliases += "; ";
+            aliases += it.key() + " -> ";
+            bool first = true;
+            for (const auto& provider : it.value()) {
+                if (!provider.is_string()) continue;
+                if (!first) aliases += ", ";
+                aliases += provider.get_ref<const std::string&>();
+                first = false;
+            }
+        }
+        if (!aliases.empty()) {
+            ui::push_font(ui::small_font());
+            ImGui::TextWrapped("%s: %s", tr("aliases", "别名"), aliases.c_str());
+            ui::pop_font(ui::small_font());
+        }
+    }
+    if (data.contains("advisories") && data.at("advisories").is_array() && !data.at("advisories").empty()) {
+        for (const auto& advisory : data.at("advisories")) {
+            if (!advisory.is_string()) continue;
+            ImGui::PushStyleColor(ImGuiCol_Text, ui::g_pal.warn);
+            ui::push_font(ui::small_font());
+            ImGui::TextWrapped("%s: %s", tr("advisory", "advisory"), advisory.get_ref<const std::string&>().c_str());
+            ui::pop_font(ui::small_font());
+            ImGui::PopStyleColor();
+        }
+    }
     const float line = ImGui::GetTextLineHeightWithSpacing();
     if (!problems.empty()) {
-        const float height = (1.0f + static_cast<float>(std::min<std::size_t>(3, problems.size()))) * line;
-        ImGui::BeginChild("deps-problems", ImVec2(0, height), ImGuiChildFlags_Borders);
+        ui::card_begin("deps-problems");
         bool visible = false;
         for (const auto& issue : problems) {
             const auto& message = issue.get_ref<const std::string&>();
             if (!matches(filter, {message})) continue;
+            ImGui::PushStyleColor(ImGuiCol_Text, ui::g_pal.warn);
             ImGui::TextWrapped("%s", message.c_str());
+            ImGui::PopStyleColor();
             visible = true;
         }
         if (!visible) ImGui::TextDisabled("%s", tr("No matching issues.", "没有匹配的问题。"));
-        ImGui::EndChild();
+        ui::card_end();
+        ImGui::Dummy(ImVec2(0.0f, 1.0f));
     }
-    const float room = ImGui::GetContentRegionAvail().y - 3.0f * line;
-    const float edge_height = data.at("edges").empty() ? line : std::clamp(
-        (1.5f + static_cast<float>(data.at("edges").size())) * line, 3.5f * line, std::max(3.5f * line, room * 0.45f));
-    draw_mods(std::max(4.0f * line, room - edge_height), tr);
-    draw_edges(edge_height, tr);
+    // Tables add CellPadding.y * 2 on top of the text line, and each ui::section
+    // heading takes ~35 px before its table.  Tables use tighter cell padding
+    // (8,2 -> 28 px rows) so the short edge/declaration table fits completely;
+    // the long mods table scrolls inside its own region.
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(8, 2));
+    const float row_px = ImGui::GetTextLineHeightWithSpacing() + ImGui::GetStyle().CellPadding.y * 2.0f;
+    const float section_px = 36.0f;
+    const float avail_h = ImGui::GetContentRegionAvail().y;
+    const bool edges_empty = data.at("edges").empty();
+    float edges_table_h = edges_empty ? 0.0f
+                                      : std::min((1.0f + static_cast<float>(data.at("edges").size())) * row_px + 4.0f, avail_h * 0.45f);
+    float mods_table_h = avail_h - 2.0f * section_px - edges_table_h - (edges_empty ? 2.0f : 6.0f);
+    if (mods_table_h < 4.0f * row_px) {
+        mods_table_h = std::max(3.0f * row_px, avail_h * 0.5f);
+        if (!edges_empty) edges_table_h = std::max(2.0f * row_px, avail_h - 2.0f * section_px - mods_table_h - 6.0f);
+    }
+    draw_mods(std::max(3.0f * row_px, mods_table_h), tr);
+    draw_edges(edges_table_h, tr);
+    ImGui::PopStyleVar();
 }
 
 }  // namespace rmwb
