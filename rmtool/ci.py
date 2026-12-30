@@ -4,8 +4,15 @@
 audits, packs and verifies a Runtime Mod on both ``ubuntu-latest`` and
 ``windows-latest`` using the public ``MHRelink/MHGUXX-Relink`` SDK scripts.
 The generated workflow has no dependency on the private ``MHGUXX-RM-Tools``
-checkout and references no signing secrets unless the author uncomments the
-documented optional Ed25519 step.
+checkout.  The default output references no signing secrets and documents
+Ed25519 signing as a commented optional step.  With ``--sign`` the workflow
+instead contains executable Ed25519 signing/verification steps that read the
+repository secrets ``RM_SIGNING_KEY_B64`` and ``RM_PUBLIC_KEY_B64``
+(base64-encoded PEM files; never commit private keys).  When both secrets are
+absent the signed workflow warns and falls back to an unsigned archive (fork
+PRs do not receive secrets); setting only the private key fails fast.  See
+``docs/AUTHORING.md`` ("签名、CI 签名与信任锚/密钥轮换") for key generation,
+secret storage, trust-anchor fingerprinting and rotation.
 
 Layout rules:
 
@@ -60,6 +67,13 @@ _REF_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
 _MOD_PATH_TOKEN = "@@MOD_PATH@@"
 _RELINK_REF_TOKEN = "@@RELINK_REF@@"
 _VERSION_TOKEN = "@@TOOL_VERSION@@"
+
+#: GitHub repository secrets read by the ``--sign`` workflow.  Both values are
+#: base64-encoded PEM files (Ed25519 private key / public key) so they can be
+#: stored as single-line repository secrets without newline mangling.
+SIGN_SECRET_KEY = "RM_SIGNING_KEY_B64"
+SIGN_SECRET_PUB = "RM_PUBLIC_KEY_B64"
+SIGN_SECRETS = (SIGN_SECRET_KEY, SIGN_SECRET_PUB)
 
 #: Shell script embedded in the generated workflow's "Prepare mod for the SDK tools"
 #: step.  It reads the repository-relative mod path from ``MOD_PATH`` at run
@@ -242,10 +256,119 @@ jobs:
           if-no-files-found: error
 """
 
+#: Steps replacing the unsigned pack/verify pair when ``--sign`` is requested.
+#: Signing is active only when both repository secrets are present; with neither
+#: secret the workflow warns and falls back to an unsigned pack + verify (fork
+#: PRs never receive secrets).  Only the private key set fails fast instead of
+#: producing an archive that cannot be verified.  Keys are written under
+#: ``$RUNNER_TEMP`` and removed after use; no literal key material appears in
+#: the workflow.
+_SIGNED_PACK_VERIFY_STEPS = """\
+      - name: Pack mod (rmod_pack, unsigned fallback without signing secrets)
+        if: env.RM_SIGNING_KEY_B64 == ''
+        shell: bash
+        env:
+          RELINK_DIR: "${{ runner.temp }}/MHGUXX-Relink"
+        run: |
+          set -euo pipefail
+          if [ -n "${RM_PUBLIC_KEY_B64:-}" ]; then
+            echo "::error title=RM signing misconfigured::RM_PUBLIC_KEY_B64 is set but RM_SIGNING_KEY_B64 is empty; set both repository secrets or neither."
+            exit 1
+          fi
+          MOD_PATH="$(cat .rm-ci/mod-path)"
+          mkdir -p "$ARTIFACT_DIR"
+          python "$RELINK_DIR/sdk/runtime-mod/rmod_pack.py" pack "$MOD_PATH" -o "$ARTIFACT_DIR/rm-mod-${{ matrix.os }}.rmod"
+
+      - name: Install signing dependency (Ed25519)
+        if: env.RM_SIGNING_KEY_B64 != ''
+        shell: bash
+        run: python -m pip install --disable-pip-version-check cryptography
+
+      - name: Pack and sign mod (rmod_pack, Ed25519)
+        if: env.RM_SIGNING_KEY_B64 != ''
+        shell: bash
+        env:
+          RELINK_DIR: "${{ runner.temp }}/MHGUXX-Relink"
+        run: |
+          set -euo pipefail
+          if [ -z "${RM_PUBLIC_KEY_B64:-}" ]; then
+            echo "::error title=RM signing misconfigured::RM_SIGNING_KEY_B64 is set but RM_PUBLIC_KEY_B64 is empty; set both repository secrets or neither."
+            exit 1
+          fi
+          MOD_PATH="$(cat .rm-ci/mod-path)"
+          mkdir -p "$ARTIFACT_DIR"
+          python -c "import base64, os, pathlib; pathlib.Path(os.environ['RUNNER_TEMP'], 'rm_signing.key').write_bytes(base64.b64decode(os.environ['RM_SIGNING_KEY_B64']))"
+          python -c "import base64, os, pathlib; pathlib.Path(os.environ['RUNNER_TEMP'], 'rm_signing.pub').write_bytes(base64.b64decode(os.environ['RM_PUBLIC_KEY_B64']))"
+          python "$RELINK_DIR/sdk/runtime-mod/rmod_pack.py" pack "$MOD_PATH" -o "$ARTIFACT_DIR/rm-mod-${{ matrix.os }}.rmod" --ed25519-key "$RUNNER_TEMP/rm_signing.key"
+          rm -f "$RUNNER_TEMP/rm_signing.key"
+
+      - name: Verify archive (rmod_pack, unsigned fallback without signing secrets)
+        if: env.RM_SIGNING_KEY_B64 == ''
+        shell: bash
+        env:
+          RELINK_DIR: "${{ runner.temp }}/MHGUXX-Relink"
+        run: |
+          set -euo pipefail
+          python "$RELINK_DIR/sdk/runtime-mod/rmod_pack.py" verify "$ARTIFACT_DIR/rm-mod-${{ matrix.os }}.rmod"
+
+      - name: Verify signed archive (rmod_pack, Ed25519)
+        if: env.RM_SIGNING_KEY_B64 != ''
+        shell: bash
+        env:
+          RELINK_DIR: "${{ runner.temp }}/MHGUXX-Relink"
+        run: |
+          set -euo pipefail
+          python -c "import base64, os, pathlib; pathlib.Path(os.environ['RUNNER_TEMP'], 'rm_signing.pub').write_bytes(base64.b64decode(os.environ['RM_PUBLIC_KEY_B64']))"
+          python "$RELINK_DIR/sdk/runtime-mod/rmod_pack.py" verify "$ARTIFACT_DIR/rm-mod-${{ matrix.os }}.rmod" --ed25519-pub "$RUNNER_TEMP/rm_signing.pub"
+          rm -f "$RUNNER_TEMP/rm_signing.pub"
+
+"""
+
 #: Workflow file written for a given mod path and Relink ref.
 WORKFLOW_STEPS_SUMMARY = (
     "checkout -> setup-python 3.12 -> clone MHGUXX-Relink -> rmod_check -> rmod_audit -> rmod_pack pack/verify -> upload-artifact"
 )
+#: Steps summary for the `--sign` workflow.
+SIGNED_WORKFLOW_STEPS_SUMMARY = (
+    "checkout -> setup-python 3.12 -> clone MHGUXX-Relink -> rmod_check -> rmod_audit -> "
+    "rmod_pack pack/verify (Ed25519 when RM_SIGNING_KEY_B64 + RM_PUBLIC_KEY_B64 are set, unsigned fallback otherwise) -> upload-artifact"
+)
+
+
+def _signed_workflow(rendered: str) -> str:
+    """Return the executable Ed25519 signing variant of the rendered workflow."""
+    old_header = (
+        "# Checks, audits, packs and verifies this Runtime Mod on Linux and Windows using\n"
+        "# the public MHGUXX-Relink SDK scripts. Re-run `rmtool ci init --force` after\n"
+        "# moving the mod or changing the Relink ref.\n"
+    )
+    new_header = (
+        "# Checks, audits, packs and verifies this Runtime Mod on Linux and Windows using\n"
+        "# the public MHGUXX-Relink SDK scripts. When repository secrets\n"
+        "# RM_SIGNING_KEY_B64 and RM_PUBLIC_KEY_B64 are configured (base64-encoded Ed25519\n"
+        "# PEM keys), the archive is Ed25519-signed and verified; otherwise the workflow\n"
+        "# falls back to an unsigned archive with a warning. Never commit private keys.\n"
+        "# Re-run `rmtool ci init --sign --force` after moving the mod, changing the Relink\n"
+        "# ref or rotating keys. See docs/AUTHORING.md (signing / trust anchor / rotation).\n"
+    )
+    if old_header not in rendered:
+        raise CiError("workflow template mismatch: signing header block not found")
+    rendered = rendered.replace(old_header, new_header, 1)
+    old_env = '      ARTIFACT_DIR: "dist"\n'
+    new_env = old_env + (
+        f"      {SIGN_SECRET_KEY}: ${{{{ secrets.{SIGN_SECRET_KEY} }}}}\n"
+        f"      {SIGN_SECRET_PUB}: ${{{{ secrets.{SIGN_SECRET_PUB} }}}}\n"
+    )
+    if old_env not in rendered:
+        raise CiError("workflow template mismatch: job env block not found")
+    rendered = rendered.replace(old_env, new_env, 1)
+    start_marker = "      - name: Pack mod (rmod_pack)\n"
+    end_marker = "      - name: Upload archive\n"
+    start = rendered.find(start_marker)
+    end = rendered.find(end_marker, start + 1) if start >= 0 else -1
+    if start < 0 or end < 0:
+        raise CiError("workflow template mismatch: pack/verify block not found")
+    return rendered[:start] + _SIGNED_PACK_VERIFY_STEPS + rendered[end:]
 
 
 class CiError(RuntimeError):
@@ -256,18 +379,25 @@ def _print_error(message: str) -> None:
     print(f"rmtool: error: {message}", file=sys.stderr)
 
 
-def render_workflow(mod_path: str, relink_ref: str = DEFAULT_RELINK_REF) -> str:
-    """Return the deterministic GitHub Actions workflow YAML for a mod."""
+def render_workflow(mod_path: str, relink_ref: str = DEFAULT_RELINK_REF, *, sign: bool = False) -> str:
+    """Return the deterministic GitHub Actions workflow YAML for a mod.
+
+    ``sign=False`` (default) keeps the secret-free workflow with the commented
+    optional signing recipe.  ``sign=True`` returns the executable Ed25519
+    signing/verification variant reading ``RM_SIGNING_KEY_B64`` and
+    ``RM_PUBLIC_KEY_B64`` (with an unsigned fallback when no secrets exist).
+    """
     prepare = "\n".join(
         ("          " + line) if line else "" for line in PREPARE_MOD_SCRIPT.rstrip("\n").split("\n")
     )
-    return (
+    rendered = (
         _WORKFLOW_TEMPLATE.replace(_VERSION_TOKEN, __version__)
         .replace("@@RELINK_URL@@", RELINK_URL)
         .replace("@@PREPARE_STEP@@", prepare)
         .replace(_RELINK_REF_TOKEN, json.dumps(relink_ref, ensure_ascii=False))
         .replace(_MOD_PATH_TOKEN, json.dumps(mod_path, ensure_ascii=False))
     )
+    return _signed_workflow(rendered) if sign else rendered
 
 
 # --------------------------------------------------------------------------- argument normalisation
@@ -484,18 +614,23 @@ def _display_path(path: str) -> str:
 def format_message(payload: dict[str, Any]) -> str:
     """Human message with next steps for a written workflow."""
     shown = _display_path(str(payload["path"]))
-    return "\n".join(
-        [
-            f"created {shown}",
-            f"  mod path: {payload['mod_path']} (relative to the repository root)",
-            f"  Relink ref: {payload['relink_ref']} (public MHGUXX-Relink SDK)",
-            "Next steps:",
-            f'  1. Review the workflow and commit it: git add "{shown}"',
-            "  2. Push to GitHub: Actions runs check + audit + pack + verify on ubuntu-latest and windows-latest, then uploads rm-mod-<os> artifacts.",
-            "  3. Download the archives from the workflow run (dist/*.rmod -> rm-mod-ubuntu-latest / rm-mod-windows-latest).",
-            "  4. Optional signing: follow the commented Ed25519 step in the workflow (never commit the private key).",
+    lines = [
+        f"created {shown}",
+        f"  mod path: {payload['mod_path']} (relative to the repository root)",
+        f"  Relink ref: {payload['relink_ref']} (public MHGUXX-Relink SDK)",
+        "Next steps:",
+        f'  1. Review the workflow and commit it: git add "{shown}"',
+        "  2. Push to GitHub: Actions runs check + audit + pack + verify on ubuntu-latest and windows-latest, then uploads rm-mod-<os> artifacts.",
+        "  3. Download the archives from the workflow run (dist/*.rmod -> rm-mod-ubuntu-latest / rm-mod-windows-latest).",
+    ]
+    if payload.get("sign"):
+        lines += [
+            f"  4. Signing is enabled: set GitHub repository secrets {SIGN_SECRET_KEY} (base64 of the Ed25519 private key PEM) and {SIGN_SECRET_PUB} (base64 of the public key PEM); without them the workflow warns and falls back to an unsigned archive. Never commit the private key.",
+            "  5. Publish the public key + its SHA-256 fingerprint as the trust anchor and follow docs/AUTHORING.md to verify/rotate keys (replace both secrets together).",
         ]
-    )
+    else:
+        lines.append("  4. Optional signing: follow the commented Ed25519 step in the workflow (never commit the private key).")
+    return "\n".join(lines)
 
 
 def _error_payload(args: Any, message: str) -> dict[str, Any]:
@@ -507,6 +642,7 @@ def _error_payload(args: Any, message: str) -> dict[str, Any]:
         except CiError:
             mod_path = None
     relink_ref = getattr(args, "relink_ref", None)
+    sign = bool(getattr(args, "sign", False))
     return {
         "tool": TOOL_VERSION,
         "command": "ci",
@@ -517,6 +653,8 @@ def _error_payload(args: Any, message: str) -> dict[str, Any]:
         "workflow": None,
         "written": False,
         "relink_ref": str(relink_ref) if relink_ref is not None else DEFAULT_RELINK_REF,
+        "sign": sign,
+        "secrets": list(SIGN_SECRETS) if sign else [],
         "error": message,
         "errors": [message],
     }
@@ -527,10 +665,11 @@ def run(args: Any) -> int:
     as_json = bool(getattr(args, "json", False))
     dry_run = bool(getattr(args, "dry_run", False))
     force = bool(getattr(args, "force", False))
+    sign = bool(getattr(args, "sign", False))
     try:
         layout = resolve_layout(args)
         out_path: Path = layout["out_path"]
-        workflow = render_workflow(layout["mod_path"], layout["relink_ref"])
+        workflow = render_workflow(layout["mod_path"], layout["relink_ref"], sign=sign)
         written = False
         if not dry_run:
             if out_path.exists() and not force:
@@ -550,6 +689,8 @@ def run(args: Any) -> int:
             "workflow": workflow,
             "written": written,
             "relink_ref": layout["relink_ref"],
+            "sign": sign,
+            "secrets": list(SIGN_SECRETS) if sign else [],
         }
     except CiError as exc:
         message = str(exc)

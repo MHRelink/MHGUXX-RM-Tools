@@ -1079,7 +1079,11 @@ def build_parser() -> argparse.ArgumentParser:
     ci_p = sub.add_parser(
         "ci",
         help="M4: author CI for a mod repository (GitHub Actions workflow)",
-        description="Generate a GitHub Actions workflow (check/audit/pack/verify on Linux + Windows) for an author mod repository.",
+        description=(
+            "Generate a GitHub Actions workflow (check/audit/pack/verify on Linux + Windows) for an author mod repository. "
+            "The default workflow is secret-free (signing is a commented recipe); --sign generates an executable "
+            "Ed25519 signing/verification workflow using repository secrets RM_SIGNING_KEY_B64 + RM_PUBLIC_KEY_B64."
+        ),
     )
     csub = ci_p.add_subparsers(dest="ci_command", required=True, metavar="ACTION")
     p = csub.add_parser(
@@ -1088,8 +1092,10 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Generate a GitHub Actions workflow that clones the public MHGUXX-Relink SDK and runs "
             "rmod_check, rmod_audit, rmod_pack pack/verify on ubuntu-latest + windows-latest, then "
-            "uploads dist/*.rmod. No dependency on the private RM-Tools repository; signing is a "
-            "commented optional step."
+            "uploads dist/*.rmod. No dependency on the private RM-Tools repository. The default output "
+            "has no secret references (signing is a commented recipe); --sign emits executable Ed25519 "
+            "signing/verification steps using GitHub Secrets RM_SIGNING_KEY_B64 + RM_PUBLIC_KEY_B64 "
+            "(base64-encoded PEM keys; unsigned fallback when neither is set). See docs/AUTHORING.md."
         ),
     )
     p.add_argument("mod", nargs="?", default=".", metavar="MOD_DIR", help="mod directory (or its mod.ini; default: current directory)")
@@ -1102,6 +1108,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--relink-ref", metavar="REF", default="master", help="MHGUXX-Relink git ref to clone: branch, tag or commit (default: master)")
     p.add_argument("--mod-path", metavar="REL", default=None, help="mod path relative to the repository root (override; required outside git)")
     p.add_argument("--force", action="store_true", help="overwrite an existing workflow file")
+    p.add_argument(
+        "--sign",
+        action="store_true",
+        help=(
+            "generate the executable Ed25519 signing workflow (GitHub Secrets RM_SIGNING_KEY_B64 + "
+            "RM_PUBLIC_KEY_B64, base64-encoded PEM keys; unsigned fallback when neither is set)"
+        ),
+    )
     p.add_argument("--dry-run", action="store_true", help="print the workflow YAML without writing anything")
     p.add_argument("--json", action="store_true", help="machine-readable report")
     p.set_defaults(func=cmd_ci_init)

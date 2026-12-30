@@ -159,7 +159,7 @@ class CiInitTest(unittest.TestCase):
         payload = json.loads(out)
         self.assertEqual(
             set(payload),
-            {"tool", "command", "ok", "mode", "path", "mod_path", "workflow", "written", "relink_ref"},
+            {"tool", "command", "ok", "mode", "path", "mod_path", "workflow", "written", "relink_ref", "sign", "secrets"},
         )
         self.assertEqual(payload["tool"], f"rmtool {ci.__version__}")
         self.assertEqual(payload["command"], "ci")
@@ -173,6 +173,8 @@ class CiInitTest(unittest.TestCase):
         self.assertEqual(payload["relink_ref"], "master")
         self.assertEqual(payload["workflow"], expected.read_text(encoding="utf-8"))
         self.assertEqual(payload["workflow"], ci.render_workflow(".", "master"))
+        self.assertIs(payload["sign"], False)
+        self.assertEqual(payload["secrets"], [])
 
     def test_dry_run_prints_yaml_and_writes_nothing(self) -> None:
         repo = self.git_repo()
@@ -821,6 +823,258 @@ class CiInitTest(unittest.TestCase):
         second = ci.render_workflow("mods/a", "master")
         self.assertEqual(first, second)
         self.assertIn('MOD_PATH: "mods/a"', first)
+
+    # ------------------------------------------------------------------ signed workflow (--sign)
+
+    def _signed_workflow(self) -> tuple[dict, str]:
+        repo = self.git_repo(subdir="mods/demo")
+        code, out, err = self.run_ci(mod=str(repo / "mods" / "demo"), sign=True, json=True)
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertEqual(payload["workflow"], (repo / WORKFLOW_REL).read_text(encoding="utf-8"))
+        return payload, payload["workflow"]
+
+    def test_sign_workflow_yaml_content_and_secrets(self) -> None:
+        payload, workflow = self._signed_workflow()
+        self.assertIs(payload["sign"], True)
+        self.assertEqual(payload["secrets"], [ci.SIGN_SECRET_KEY, ci.SIGN_SECRET_PUB])
+        self.assertEqual(payload["mod_path"], "mods/demo")
+        self.assertEqual(workflow, ci.render_workflow("mods/demo", "master", sign=True))
+        # Default (unsigned) output stays secret-free and is a different workflow.
+        default = ci.render_workflow("mods/demo", "master")
+        self.assertNotIn(ci.SIGN_SECRET_KEY, default)
+        self.assertNotIn(ci.SIGN_SECRET_PUB, default)
+        self.assertNotIn("--ed25519-key", "\n".join(
+            line for line in default.splitlines() if line.strip() and not line.lstrip().startswith("#")
+        ))
+
+        # Shared parts (triggers/matrix/clone/prepare/check/audit/upload) stay intact.
+        for needle in (
+            "\non:\n  push:\n  pull_request:\n  workflow_dispatch:\n",
+            "os: [ubuntu-latest, windows-latest]",
+            "git clone --depth 1 --branch \"$RELINK_REF\" \"$RELINK_URL\" \"$RELINK_DIR\"",
+            "name: Prepare mod for the SDK tools",
+            'rmod_check.py" "$MOD_PATH"',
+            'rmod_audit.py" "$MOD_PATH"',
+            "uses: actions/upload-artifact@v4",
+            "path: dist/*.rmod",
+            "if-no-files-found: error",
+            'MOD_PATH: "mods/demo"',
+        ):
+            self.assertIn(needle, workflow, needle)
+
+        # Secrets are read only via the two documented base64 PEM secret names.
+        self.assertIn(f"      {ci.SIGN_SECRET_KEY}: ${{{{ secrets.{ci.SIGN_SECRET_KEY} }}}}", workflow)
+        self.assertIn(f"      {ci.SIGN_SECRET_PUB}: ${{{{ secrets.{ci.SIGN_SECRET_PUB} }}}}", workflow)
+        self.assertIn("RM_SIGNING_KEY_B64", workflow)
+        self.assertIn("RM_PUBLIC_KEY_B64", workflow)
+
+        # Executable signing/verification steps (no longer commented out).
+        for needle in (
+            "name: Pack mod (rmod_pack, unsigned fallback without signing secrets)",
+            "name: Install signing dependency (Ed25519)",
+            "name: Pack and sign mod (rmod_pack, Ed25519)",
+            "name: Verify archive (rmod_pack, unsigned fallback without signing secrets)",
+            "name: Verify signed archive (rmod_pack, Ed25519)",
+            "if: env.RM_SIGNING_KEY_B64 == ''",
+            "if: env.RM_SIGNING_KEY_B64 != ''",
+            "python -m pip install --disable-pip-version-check cryptography",
+            "base64.b64decode(os.environ['RM_SIGNING_KEY_B64'])",
+            "base64.b64decode(os.environ['RM_PUBLIC_KEY_B64'])",
+            '--ed25519-key "$RUNNER_TEMP/rm_signing.key"',
+            '--ed25519-pub "$RUNNER_TEMP/rm_signing.pub"',
+            'rm -f "$RUNNER_TEMP/rm_signing.key"',
+            'rm -f "$RUNNER_TEMP/rm_signing.pub"',
+            "RM_SIGNING_KEY_B64 is set but RM_PUBLIC_KEY_B64 is empty",
+            "RM_PUBLIC_KEY_B64 is set but RM_SIGNING_KEY_B64 is empty",
+        ):
+            self.assertIn(needle, workflow, needle)
+
+        # Secret hygiene: active workflow references secrets only in job env; no key material,
+        # no old un-suffixed secret names, no committed private-key path, no rmtool dependency.
+        active = "\n".join(line for line in workflow.splitlines() if line.strip() and not line.lstrip().startswith("#"))
+        self.assertEqual(active.count("secrets."), 2, active.count("secrets."))
+        self.assertNotIn("secrets.RM_SIGNING_KEY }}", workflow)
+        self.assertNotIn("secrets.RM_PUBLIC_KEY }}", workflow)
+        self.assertNotIn("BEGIN PRIVATE KEY", workflow)
+        self.assertNotIn("BEGIN PUBLIC KEY", workflow)
+        self.assertNotIn("ed25519.key", workflow)
+        self.assertNotIn("rmtool", active)
+        self.assertNotIn("RM-Tools", active)
+        self.assertNotIn("-m rmtool", active)
+        self.assertNotIn("pull_request_target", workflow)
+
+        # Every run step pins bash (Linux + Windows use Git Bash).
+        self.assertEqual(active.count("shell: bash"), 9, active.count("shell: bash"))
+
+        # YAML validity + structured step assertions (PyYAML is optional).
+        try:
+            import yaml  # type: ignore
+        except ImportError:
+            yaml = None  # type: ignore[assignment]
+        if yaml is not None:
+            parsed = yaml.safe_load(workflow)
+            job = parsed["jobs"]["rm-mod"]
+            self.assertEqual(job["env"][ci.SIGN_SECRET_KEY], f"${{{{ secrets.{ci.SIGN_SECRET_KEY} }}}}")
+            self.assertEqual(job["env"][ci.SIGN_SECRET_PUB], f"${{{{ secrets.{ci.SIGN_SECRET_PUB} }}}}")
+            steps = {step["name"]: step for step in job["steps"]}
+            self.assertEqual(
+                steps["Pack mod (rmod_pack, unsigned fallback without signing secrets)"]["if"],
+                "env.RM_SIGNING_KEY_B64 == ''",
+            )
+            self.assertEqual(steps["Install signing dependency (Ed25519)"]["if"], "env.RM_SIGNING_KEY_B64 != ''")
+            self.assertEqual(steps["Pack and sign mod (rmod_pack, Ed25519)"]["if"], "env.RM_SIGNING_KEY_B64 != ''")
+            self.assertEqual(steps["Verify signed archive (rmod_pack, Ed25519)"]["if"], "env.RM_SIGNING_KEY_B64 != ''")
+            for name in (
+                "Clone public MHGUXX-Relink SDK",
+                "Check mod (rmod_check)",
+                "Audit mod (rmod_audit)",
+                "Pack mod (rmod_pack, unsigned fallback without signing secrets)",
+                "Pack and sign mod (rmod_pack, Ed25519)",
+                "Verify archive (rmod_pack, unsigned fallback without signing secrets)",
+                "Verify signed archive (rmod_pack, Ed25519)",
+            ):
+                self.assertEqual(
+                    steps[name].get("env", {}).get("RELINK_DIR"),
+                    "${{ runner.temp }}/MHGUXX-Relink",
+                    name,
+                )
+            for name in ("Check out the mod repository", "Set up Python 3.12", "Upload archive"):
+                self.assertNotIn("run", steps[name])
+            for step in job["steps"]:
+                if "run" in step:
+                    self.assertEqual(step.get("shell"), "bash", step.get("name"))
+
+    def test_sign_workflow_dry_run_deterministic_and_independent(self) -> None:
+        repo1 = self.git_repo("signed-one", subdir="mods/demo")
+        repo2 = self.git_repo("signed-two", subdir="mods/demo")
+        target = repo1 / WORKFLOW_REL
+        code, out, err = self.run_ci(mod=str(repo1 / "mods" / "demo"), sign=True, dry_run=True, json=True)
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertTrue(payload["ok"])
+        self.assertIs(payload["sign"], True)
+        self.assertIs(payload["written"], False)
+        self.assertFalse(target.exists())
+        self.assertIn("--ed25519-key", payload["workflow"])
+        # dry-run YAML output (non-JSON) is the signed workflow, prints only.
+        code, out, err = self.run_ci(mod=str(repo2 / "mods" / "demo"), sign=True, dry_run=True)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, payload["workflow"])
+        self.assertEqual(err, "")
+        self.assertFalse((repo2 / WORKFLOW_REL).exists())
+        # Deterministic and repo-independent.
+        self.assertEqual(payload["workflow"], ci.render_workflow("mods/demo", "master", sign=True))
+        self.assertNotIn("signed-one", payload["workflow"])
+        self.assertNotIn(str(self.tmp), payload["workflow"])
+        self.assertNotEqual(payload["workflow"], ci.render_workflow("mods/demo", "master"))
+
+    def test_sign_workflow_human_message_force_and_errors(self) -> None:
+        repo = self.git_repo("signed-human", subdir="mods/demo")
+        mod = repo / "mods" / "demo"
+        code, out, err = self.run_ci(mod=str(mod), sign=True)
+        self.assertEqual(code, 0, err)
+        self.assertIn("created ", out)
+        self.assertIn(ci.SIGN_SECRET_KEY, out)
+        self.assertIn(ci.SIGN_SECRET_PUB, out)
+        self.assertIn("trust anchor", out)
+        self.assertIn("rotate", out.lower())
+        self.assertNotIn("Optional signing: follow the commented", out)
+        self.assertIn("--ed25519-key", (repo / WORKFLOW_REL).read_text(encoding="utf-8"))
+
+        # Existing workflow refused without --force; --force can switch signed <-> unsigned.
+        code, out, err = self.run_ci(mod=str(mod), sign=True)
+        self.assertEqual(code, 2)
+        self.assertIn("already exists", err)
+        code, out, err = self.run_ci(mod=str(mod), force=True)
+        self.assertEqual(code, 0, err)
+        unsigned = (repo / WORKFLOW_REL).read_text(encoding="utf-8")
+        self.assertEqual(unsigned, ci.render_workflow("mods/demo", "master"))
+        unsigned_active = "\n".join(
+            line for line in unsigned.splitlines() if line.strip() and not line.lstrip().startswith("#")
+        )
+        self.assertNotIn("--ed25519-key", unsigned_active)
+        self.assertIn("Optional signing: follow the commented", out)
+        code, out, err = self.run_ci(mod=str(mod), sign=True, force=True)
+        self.assertEqual(code, 0, err)
+        signed = (repo / WORKFLOW_REL).read_text(encoding="utf-8")
+        signed_active = "\n".join(
+            line for line in signed.splitlines() if line.strip() and not line.lstrip().startswith("#")
+        )
+        self.assertIn("--ed25519-key", signed_active)
+
+        # Error payloads carry sign/secrets so callers can tell which mode failed.
+        bad = self.git_repo("signed-bad", mod_ini=False)
+        code, out, err = self.run_ci(mod=str(bad), sign=True, json=True)
+        self.assertEqual(code, 2)
+        payload = json.loads(out)
+        self.assertIs(payload["ok"], False)
+        self.assertIs(payload["sign"], True)
+        self.assertEqual(payload["secrets"], [ci.SIGN_SECRET_KEY, ci.SIGN_SECRET_PUB])
+        self.assertIn("no mod.ini found", payload["error"])
+        self.assertFalse((bad / ".github").exists())
+
+    def test_sign_workflow_relink_ref_and_mod_path(self) -> None:
+        repo = self.git_repo("signed-ref", subdir="mods/my mod")
+        code, out, err = self.run_ci(
+            mod=str(repo / "mods" / "my mod"), sign=True, relink_ref="v1.0.0", json=True
+        )
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertIn('RELINK_REF: "v1.0.0"', payload["workflow"])
+        self.assertIn('MOD_PATH: "mods/my mod"', payload["workflow"])
+        self.assertIn('MOD_PATH="$(cat .rm-ci/mod-path)"', payload["workflow"])
+        self.assertIs(payload["sign"], True)
+
+    def test_sign_help_and_base64_decode_commands(self) -> None:
+        from rmtool.cli import main as cli_main
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as caught:
+            cli_main(["ci", "init", "--help"])
+        self.assertEqual(caught.exception.code, 0)
+        help_text = out.getvalue()
+        for needle in ("--sign", ci.SIGN_SECRET_KEY, ci.SIGN_SECRET_PUB, "base64"):
+            self.assertIn(needle, help_text)
+
+        # Execute the exact base64 decode one-liners embedded in the workflow.
+        payload, workflow = self._signed_workflow()
+        commands = list(
+            dict.fromkeys(
+                line.strip()
+                for line in workflow.splitlines()
+                if "base64.b64decode(os.environ['RM_SIGNING_KEY_B64'])" in line
+                or "base64.b64decode(os.environ['RM_PUBLIC_KEY_B64'])" in line
+            )
+        )
+        self.assertEqual(len(commands), 2, commands)
+        if os.name == "nt":
+            self.skipTest("POSIX subprocess quoting check for embedded python -c snippets")
+        import base64
+        import shlex
+        import sys
+
+        key_bytes = b"-----BEGIN PRIVATE KEY-----\nunit-test-key-material\n-----END PRIVATE KEY-----\n"
+        pub_bytes = b"-----BEGIN PUBLIC KEY-----\nunit-test-pub-material\n-----END PUBLIC KEY-----\n"
+        with tempfile.TemporaryDirectory(prefix="rmtool-ci-keys-", dir=str(TMP_ROOT)) as temp:
+            runner_temp = Path(temp) / "runner temp"
+            runner_temp.mkdir()
+            env = dict(os.environ)
+            env.update(
+                {
+                    "RUNNER_TEMP": str(runner_temp),
+                    "RM_SIGNING_KEY_B64": base64.b64encode(key_bytes).decode("ascii"),
+                    "RM_PUBLIC_KEY_B64": base64.b64encode(pub_bytes).decode("ascii"),
+                }
+            )
+            for command in commands:
+                argv = shlex.split(command)
+                self.assertEqual(argv[0], "python")
+                argv[0] = sys.executable
+                proc = subprocess.run(argv, env=env, capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual((runner_temp / "rm_signing.key").read_bytes(), key_bytes)
+            self.assertEqual((runner_temp / "rm_signing.pub").read_bytes(), pub_bytes)
 
 
 if __name__ == "__main__":

@@ -98,9 +98,58 @@ Workbench keeps the previous installation under `.rmworkbench-install-*/previous
 
 `release MOD_DIR` runs check, audit, inspect, locale and deps and records them. `--report-only` writes nothing (exit 0 ready / 1 blocking issue / 2 fatal). By default it packs `<id>-<version>.rmod` into `--out` (default `dist/`), verifies it and writes `release.json` + `RELEASE.md`. Pass `--key PRIVATE.pem --pub PUBLIC.pem` for Ed25519 signing with independent verification; `--key` alone warns that the signature was not independently verified; `--pub` without `--key` is an error. Existing archives/reports are refused unless `--force`; a failed validation does not create the output directory. Audit medium/high risk is non-blocking but recorded. Reports contain no timestamps, so signed archives and reports are reproducible.
 
-`ci init [MOD_DIR]` 为模组仓库写入 `.github/workflows/rm-mod.yml`：Linux + Windows 矩阵克隆公开 `MHGUXX-Relink`（`--relink-ref`，默认 `master`），运行 `rmod_check`/`rmod_audit`/`rmod_pack pack+verify` 并上传 `.rmod`。仓库根目录就是模组时，工作流先用 `git archive HEAD` 暂存到 `.rm-ci/<id>`，并剔除 `.git/.github/.gitignore/.gitattributes/.gitmodules/.rm-ci/dist`（`tar` 不可用时回退 `git ls-files`），再交给 SDK 工具；子目录模组直接使用相对路径。`runner.temp` 等表达式只在 step 级 `env`（job 级会令 GitHub 拒绝工作流）。`--dry-run` 只打印 YAML；已存在需 `--force`。工作流不依赖本仓库或密钥；签名步骤仅作为注释示例（包含所需 `pip install cryptography` 的注释步骤）。**已在真实 GitHub Actions 验证**：root 布局、子目录布局、含空格/Unicode 路径、commit SHA ref、`workflow_dispatch`、`git ls-files` 回退在 ubuntu-latest + windows-latest 全部通过；上传归档仅含 mod 文件（不含 `.git/.rm-ci/dist/.github`）。
+`ci init [MOD_DIR]` 为模组仓库写入 `.github/workflows/rm-mod.yml`：Linux + Windows 矩阵克隆公开 `MHGUXX-Relink`（`--relink-ref`，默认 `master`），运行 `rmod_check`/`rmod_audit`/`rmod_pack pack+verify` 并上传 `.rmod`。仓库根目录就是模组时，工作流先用 `git archive HEAD` 暂存到 `.rm-ci/<id>`，并剔除 `.git/.github/.gitignore/.gitattributes/.gitmodules/.rm-ci/dist`（`tar` 不可用时回退 `git ls-files`），再交给 SDK 工具；子目录模组直接使用相对路径。`runner.temp` 等表达式只在 step 级 `env`（job 级会令 GitHub 拒绝工作流）。`--dry-run` 只打印 YAML；已存在需 `--force`。默认工作流不依赖本仓库或密钥，签名步骤仅作为注释示例（包含所需 `pip install cryptography` 的注释步骤）；加 `--sign` 生成可执行 Ed25519 签名/验签工作流（GitHub Secrets `RM_SIGNING_KEY_B64` + `RM_PUBLIC_KEY_B64`，base64 编码 PEM；详见下节「签名、CI 签名与信任锚/密钥轮换」）。**已在真实 GitHub Actions 验证**（默认无 secret 工作流）：root 布局、子目录布局、含空格/Unicode 路径、commit SHA ref、`workflow_dispatch`、`git ls-files` 回退在 ubuntu-latest + windows-latest 全部通过；上传归档仅含 mod 文件（不含 `.git/.rm-ci/dist/.github`）。
 
-`ci init [MOD_DIR]` writes `.github/workflows/rm-mod.yml` for a mod repository: a Linux + Windows matrix clones public `MHGUXX-Relink` (`--relink-ref`, default `master`), runs check/audit/pack/verify and uploads the `.rmod`. For a repo-root mod it stages tracked files with `git archive HEAD` into `.rm-ci/<id>` first and prunes `.git/.github/.gitignore/.gitattributes/.gitmodules/.rm-ci/dist` (falling back to `git ls-files` if `tar` is unavailable); subdirectory mods use their relative path directly. `runner.temp` expressions live only in step-level `env` (job-level is rejected by GitHub). `--dry-run` prints YAML only; an existing file needs `--force`. The workflow depends on neither this tool repo nor secrets; the signing step is a commented example (including the commented `pip install cryptography` step). Verified on real GitHub Actions: root and subdirectory layouts, spaces/Unicode paths, commit-SHA refs, `workflow_dispatch` and the `git ls-files` fallback all passed on ubuntu-latest + windows-latest; uploaded archives contain only mod files.
+`ci init [MOD_DIR]` writes `.github/workflows/rm-mod.yml` for a mod repository: a Linux + Windows matrix clones public `MHGUXX-Relink` (`--relink-ref`, default `master`), runs check/audit/pack/verify and uploads the `.rmod`. For a repo-root mod it stages tracked files with `git archive HEAD` into `.rm-ci/<id>` first and prunes `.git/.github/.gitignore/.gitattributes/.gitmodules/.rm-ci/dist` (falling back to `git ls-files` if `tar` is unavailable); subdirectory mods use their relative path directly. `runner.temp` expressions live only in step-level `env` (job-level is rejected by GitHub). `--dry-run` prints YAML only; an existing file needs `--force`. The default workflow depends on neither this tool repo nor secrets; the signing step is a commented example (including the commented `pip install cryptography` step). With `--sign` it emits an executable Ed25519 signing/verification workflow reading GitHub Secrets `RM_SIGNING_KEY_B64` + `RM_PUBLIC_KEY_B64` (base64-encoded PEM; see "Signing, CI signing and trust anchors" below). Verified on real GitHub Actions (default secret-free workflow): root and subdirectory layouts, spaces/Unicode paths, commit-SHA refs, `workflow_dispatch` and the `git ls-files` fallback all passed on ubuntu-latest + windows-latest; uploaded archives contain only mod files.
+
+## 签名、CI 签名与信任锚/密钥轮换 · Signing, CI signing and trust anchors
+
+### 密钥与归档/索引签名 · Keys, archives and index signatures
+
+- 生成密钥（需要 Python `cryptography`）：`python -m rmtool pack keygen --out keys`（等价于上游 `rmod_pack.py keygen --out keys`）→ `keys/ed25519.key`（Ed25519 私钥 PEM，**绝不提交/不进仓库/不贴日志**）+ `keys/ed25519.pub`（公钥 PEM，可提交/公开）。
+- 归档签名/验签：`rmtool pack pack MOD -o dist/mod.rmod --ed25519-key keys/ed25519.key`；`rmtool pack verify dist/mod.rmod --ed25519-pub keys/ed25519.pub`（或上游 `rmod_pack.py` 同名参数；`release --key keys/ed25519.key --pub keys/ed25519.pub` 自动 pack + 独立验签）。只给 `--key` 会提示未独立验签。
+- 索引签名/验签：`rmtool index DIR --sign-key keys/ed25519.key [--sig-out FILE]` 写 `index.json.sig`；`rmtool install index.json ID --index-sig index.json.sig --pub keys/ed25519.pub --dest runtime_mods` 在解析索引/任何写入前按索引原始字节验签；`rmtool release --with-index --key keys/ed25519.key --pub keys/ed25519.pub` 同时签名归档与索引；篡改索引/缺失或错误公钥 → exit 1 且不写目标。
+- HMAC（`--key FILE`）是共享密钥，只适合本地/离线校验，不用于公开发布；对外发布用 Ed25519 公钥信任。
+
+### 信任锚 · Trust anchor
+
+- 发布时同时公布 `keys/ed25519.pub` 与其 **SHA-256 指纹**（对公钥 PEM 文件原始字节计算）：
+  `python -c "import hashlib,pathlib; print(hashlib.sha256(pathlib.Path('keys/ed25519.pub').read_bytes()).hexdigest())"`（或 `sha256sum keys/ed25519.pub` / `Get-FileHash`）。
+- 使用者拿到公钥后先独立核对指纹（来自发布说明、README、仓库 commit 或签名公告；**不要**直接信任与归档一起下载、未经核对的公钥文件），一致后再 `pack verify ... --ed25519-pub` / `install --index-sig ... --pub`。
+- 指纹写进发布说明/README；同一密钥可同时签归档与索引，也可按用途分密钥并分别公布指纹。`release.json`/`RELEASE.md` 记录归档 sha256 与签名验证状态，但不替代外部固定的公钥指纹锚点。
+
+### CI 签名 · CI signing (`rmtool ci init --sign`)
+
+- 默认 `ci init` 输出与之前完全一致：无 `secrets.` 引用，签名步骤全是注释；`ci init --sign` 生成可执行的 Ed25519 签名/验签工作流（其余 checkout/clone/check/audit/upload 保持一致）。
+- 仓库 Secrets（Settings → Secrets and variables → Actions，或 `gh secret set`）：`RM_SIGNING_KEY_B64` = `keys/ed25519.key` PEM 的 base64；`RM_PUBLIC_KEY_B64` = `keys/ed25519.pub` PEM 的 base64。base64 让多行 PEM 成为单行 secret：
+  ```sh
+  python -c "import base64,pathlib; print(base64.b64encode(pathlib.Path('keys/ed25519.key').read_bytes()).decode())" | gh secret set RM_SIGNING_KEY_B64
+  python -c "import base64,pathlib; print(base64.b64encode(pathlib.Path('keys/ed25519.pub').read_bytes()).decode())" | gh secret set RM_PUBLIC_KEY_B64
+  ```
+  （Windows/macOS/Linux 的 Python 命令相同；也可在网页粘贴 base64 字符串。不要把私钥提交到仓库或写进 workflow/YAML/日志。）
+- 工作流行为：两个 secrets 都存在 → 安装 `cryptography` → 解码到 `$RUNNER_TEMP/rm_signing.key`/`rm_signing.pub` → `rmod_pack pack --ed25519-key` → `rmod_pack verify --ed25519-pub` → 上传签名 `.rmod`；pack 后立即 `rm -f` 临时私钥。两个都缺失 → `::warning::` 并回落未签名 pack+verify（fork PR 不会收到 secrets）。只设 `RM_SIGNING_KEY_B64` 缺公钥、或只设公钥缺私钥 → 失败并给出明确报错（不会静默产出不可验证/未签名结果）。
+- 安全边界：工作流用 `pull_request`（**不要**改成 `pull_request_target` 再 checkout PR 代码）；同仓库有写权限者本就能读 secrets，生产仓库建议用 GitHub Environment 保护/审批 secrets；fork PR 自动降级为未签名；临时密钥只写 `$RUNNER_TEMP` 并清理。
+- 该工作流只产出单模组 `.rmod`，不在 CI 内生成/签名 `index.json`；索引签名用 `release --with-index --key --pub` 或 `index --sign-key` + `install --index-sig --pub`（本地或单独 release workflow，用同一对密钥解码成临时 PEM 文件后传参）。
+
+### 密钥轮换与吊销 · Key rotation and revocation
+
+1. 预生成新密钥对（如 `rmtool pack keygen --out keys-20270101`）；准备好新公钥+指纹与新私钥（仅放入 secret）。
+2. **双公布窗口**：发布说明/README 同时列出旧、新公钥及指纹；旧制品继续用旧公钥验证，新制品用新密钥签名。
+3. 原子更新两个 CI secrets：`RM_SIGNING_KEY_B64` 与 `RM_PUBLIC_KEY_B64` 必须同时换成配套的新密钥（只换一个会使验签失败，工作流会明确报错）；无需因轮换改 workflow（除非同时改 secret 名，不建议）。
+4. 用新密钥签名/发布后续版本；索引也签名时用新 `--sign-key` 重签索引并同步 `--pub`/`--index-sig`。
+5. 旧版本归档/索引保留原签名与旧公钥/指纹，直到不再支持；不要用新私钥重签旧归档冒充原发布。
+6. **疑似泄露**：立即换新密钥（两个 secret 一起）、从信任列表移除旧指纹、重签/重发受影响制品并公告；旧指纹不再列为有效。
+7. 轮换后同步更新发布说明/README 中的指纹与示例；`ci init --sign --force` 仅在 workflow 机制需要变化时重生成。
+
+### 验证与边界 · Verification and limits
+
+- 测试：`tests/test_ci.py` 覆盖 `--sign` YAML 结构/steps/条件/密钥名/密钥卫生/YAML 解析/`--sign --dry-run`/`--force` 切换/错误 payload/`--help`/嵌入的 base64 解码命令实跑；默认 `ci init` 输出逐字节不变（既有测试 + JSON 新增 `sign`/`secrets` 字段断言）。
+- 本地端到端：用真实上游 `rmod_pack.py keygen` → `pack --ed25519-key` → `verify --ed25519-pub` 与 base64 解码命令走通（见 `docs/evidence/2026-12-30-ci-signing-trust.md`）；**未在真实 GitHub Actions 上带 secrets 实跑**（本批仅生成/解析 YAML 与本地命令校验；fork PR/Environment 行为按 GitHub 文档与条件表达式推导，未实跑）。
+- 信任锚指纹核对、双公布与轮换是流程/文档约定；CLI 不强制校验外部指纹或自动轮换。轮换期间请保留旧公钥直到旧版本停止支持。
+
+### English summary
+
+Keys: `rmtool pack keygen --out keys` writes `keys/ed25519.key` (private PEM; never commit) and `keys/ed25519.pub` (public PEM). Sign archives/indexes with `--ed25519-key`/`--sign-key` and verify with `--ed25519-pub`/`--pub`/`--index-sig`; HMAC `--key` is a shared secret for local/offline use only. Trust anchor: publish `ed25519.pub` together with its SHA-256 fingerprint (over the raw PEM bytes) in release notes/README, verify that fingerprint out-of-band, then verify archives/indexes with the pinned key; `release.json`/`RELEASE.md` record hashes and verification status but do not replace an externally pinned fingerprint. `ci init --sign` emits an executable Ed25519 workflow using repository secrets `RM_SIGNING_KEY_B64` + `RM_PUBLIC_KEY_B64` (base64-encoded PEM): both present → sign + verify; neither → warning + unsigned fallback (fork PRs get no secrets); only one → fail fast with an actionable error; keys are decoded under `$RUNNER_TEMP` and removed after use, and `pull_request` (not `pull_request_target`) is kept. The workflow packages only the `.rmod`; index signing stays in `release --with-index --key --pub` / `index --sign-key` + `install --index-sig --pub`. Rotation: generate a new keypair, publish old+new public keys/fingerprints during an overlap window, replace both CI secrets atomically, sign new artifacts/indexes with the new key, keep old releases verifiable with the old key; on suspected compromise rotate both secrets immediately, remove the old fingerprint from the trusted set, re-sign/re-publish affected artifacts and announce it.
 
 ## 分发 · Distribution
 
