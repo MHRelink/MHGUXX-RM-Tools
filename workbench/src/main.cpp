@@ -51,6 +51,7 @@
 #include "imgui_internal.h"  // ImGui::GetInputTextState() for reloading the editor buffer after undo/redo
 #include "undo_stack.h"
 #include "syntax_highlight.h"
+#include "dep_graph.h"
 
 namespace fs = std::filesystem;
 using nlohmann::json;
@@ -257,6 +258,40 @@ struct OverviewState {
     std::vector<OverviewRow> rows;
 };
 
+// Load plan > dependency graph state (TabLoadPlan; `依赖图` toggle / `--graph`).
+// Cached per workspace: scan_mods() resets it; the run is lazy (one pending
+// frame renders the loading state, then `rmtool deps --json <workspace>` runs
+// synchronously).  `attempted` is true after success OR failure so the view can
+// distinguish "not run yet" from the error state; `model.valid` is true when a
+// graph was built.  UI-only view fields (pan/zoom/hover/press) never affect
+// the CLI/JSON contract.
+struct DepGraphState {
+    bool attempted = false;
+    bool pending = false;
+    bool available = true;
+    bool ok = false;
+    int exit_code = -1;
+    std::string workspace;
+    std::string error;
+    std::string output;
+    json result;
+    depgraph::Model model;
+    depgraph::Layout layout;
+    depgraph::View view;
+    bool auto_fit = true;
+    int hovered_node = -1;
+    int hovered_edge = -1;
+    int press_node = -1;
+    bool press_active = false;
+    bool dragged = false;
+    float drag_distance = 0.0f;
+    // Last canvas geometry (screen coordinates), used by the zoom buttons.
+    float last_origin_x = 0.0f;
+    float last_origin_y = 0.0f;
+    float last_view_w = 0.0f;
+    float last_view_h = 0.0f;
+};
+
 struct AppState {
     rmwb::BridgeOptions bridge;
     std::string workspace;
@@ -397,6 +432,10 @@ struct AppState {
     rmwb::DepsPanel deps;
     rmwb::CreatePanel create;
     bool open_deps = false;
+    // Load plan view: false = existing tables (load-plan --json), true = the
+    // dependency graph (`rmtool deps --json <workspace>`); `--graph` starts here.
+    bool load_plan_graph = false;
+    DepGraphState graph;
     bool open_check = false;
     std::string open_builder;
     int active_tab = TabManifest;
@@ -481,6 +520,7 @@ std::string trim_copy(const std::string& value);
 void reset_diagnostics(AppState& state);
 void reset_release(AppState& state);
 std::string release_summary(const AppState& state);  // defined with the Release tab UI
+bool select_mod_by_path(AppState& state, const std::string& path);  // defined with the overview widgets
 
 enum class DialogTarget {
     Relink = 0,
@@ -1094,6 +1134,9 @@ void load_manifest(AppState& state) {
 
 void scan_mods(AppState& state) {
     state.deps = {};
+    // The dependency graph snapshot is tied to the workspace root/mods; a
+    // rescan invalidates it (next graph visit auto-runs again).
+    state.graph = DepGraphState{};
     // A workspace (re)scan invalidates the read-only coexist scan and the
     // cross-mod overview snapshot: both are tied to the workspace root/paths.
     state.coexist_ran = false;
@@ -3604,6 +3647,138 @@ bool run_workspace_overview(AppState& state) {
                               " mods (overview cap=" + std::to_string(kOverviewMaxMods) + "); remaining rows marked not checked");
     }
     return ok_sources > 0;
+}
+
+// --------------------------------------------------------------------------- dependency graph (Load plan > 依赖图)
+
+// Run `rmtool deps --json <workspace>`.  `deps` exits 1 when dependency issues
+// are found but still prints a valid report (chart data); fatal errors (missing
+// target / no mods / CLI unavailable) exit 2 with only `rmtool: error: ...` on
+// the merged stream.  Returns true only when a JSON report was parsed; `output`
+// keeps the raw merged text for the error state.  No files are written and no
+// mod code runs (same read-only contract as the CLI).
+bool fetch_deps_graph_report(const rmwb::BridgeOptions& bridge, const std::string& root, json& result, int& exit_code,
+                             std::string& output, std::string& error) {
+    result = json();
+    exit_code = 0;
+    output.clear();
+    error.clear();
+    if (!rmwb::run_rmtool(bridge, {"deps", "--json", root}, output, exit_code, error)) {
+        error = error.empty() ? "failed to run rmtool deps" : error;
+        return false;
+    }
+    if (!parse_cli_json(output, result)) {
+        error = cli_error_summary(output);
+        if (error.empty()) error = "invalid JSON from rmtool deps";
+        result = json();
+        return false;
+    }
+    return true;
+}
+
+// Fetch + build the graph model/layout for the current workspace.  A failed run
+// keeps `attempted=true`, `model.valid=false` and an error message so the UI can
+// render the error state; a report whose `ok` is false (missing deps, conflicts,
+// cycles...) is still a successful graph load (`model.valid=true`,
+// `model.ok=false`, status `graph issues`).  Read-only.
+bool run_deps_graph(AppState& state) {
+    DepGraphState& graph = state.graph;
+    graph.attempted = true;
+    graph.pending = false;
+    graph.workspace = state.workspace;
+    graph.result = json();
+    graph.model = depgraph::Model{};
+    graph.layout = depgraph::Layout{};
+    graph.error.clear();
+    graph.output.clear();
+    graph.available = true;
+    graph.ok = false;
+    graph.exit_code = -1;
+    graph.hovered_node = graph.hovered_edge = graph.press_node = -1;
+    graph.press_active = false;
+    graph.dragged = false;
+    graph.drag_distance = 0.0f;
+    graph.auto_fit = true;
+    graph.view = depgraph::View{};
+
+    const std::string root = trim_copy(state.workspace);
+    json result;
+    int code = 0;
+    std::string output;
+    std::string error;
+    if (!fetch_deps_graph_report(state.bridge, root, result, code, output, error)) {
+        graph.available = !cli_command_missing(error);
+        graph.error = error.empty() ? "rmtool deps failed" : error;
+        graph.output = clip_output(output.empty() ? error : output, 4000);
+        graph.exit_code = code;
+        state.status = graph.available ? "graph failed" : "graph unavailable";
+        append_log(state, std::string("[graph] ") + (graph.available ? "" : "command unavailable: ") + clip_output(graph.error, 800));
+        return false;
+    }
+    depgraph::Model model = depgraph::build_model(result);
+    if (!model.valid) {
+        graph.error = model.error.empty() ? "invalid deps report" : model.error;
+        graph.output = clip_output(output, 4000);
+        graph.exit_code = code;
+        state.status = "graph failed";
+        append_log(state, "[graph] invalid deps report: " + graph.error);
+        return false;
+    }
+    graph.result = result;
+    graph.exit_code = code;
+    graph.available = true;
+    graph.ok = model.ok;
+    graph.model = std::move(model);
+    graph.layout = depgraph::compute_layout(graph.model);
+    state.status = graph.ok ? "graph loaded" : "graph issues";
+    char line[256];
+    std::snprintf(line, sizeof line, "[graph] root=%s mods=%zu deps=%zu edges=%zu cycles=%d issues=%d/%d (rc=%d, ok=%s)",
+                  root.c_str(), graph.model.nodes.size(), graph.model.dependency_edge_count, graph.model.edges.size(),
+                  graph.model.cycle_count, graph.model.error_count, graph.model.warning_count, code, graph.ok ? "true" : "false");
+    append_log(state, line);
+    return true;
+}
+
+// Click a graph node: select the matching mod in the sidebar (by directory, so
+// an id/folder mismatch such as `relink-town-demo` in `town/` still resolves).
+// Unresolved targets and graph-only siblings (e.g. --workspace points at one mod
+// dir while `deps` reads its parent siblings) cannot be selected; log instead.
+bool graph_select_node(AppState& state, int node_index) {
+    const depgraph::Model& model = state.graph.model;
+    if (node_index < 0 || node_index >= static_cast<int>(model.nodes.size())) return false;
+    const depgraph::Node& node = model.nodes[static_cast<size_t>(node_index)];
+    if (node.unresolved || node.dir.empty()) {
+        state.status = "graph node is not a workspace mod";
+        append_log(state, "[graph] cannot select unresolved target '" + node.id + "' (not a mod in this workspace)");
+        return false;
+    }
+    for (size_t i = 0; i < state.mods.size(); ++i) {
+        if (same_path(state.mods[i], node.dir)) {
+            if (state.selected != static_cast<int>(i)) {
+                state.selected = static_cast<int>(i);
+                load_manifest(state);
+                state.sidebar_last_selected = -2;  // make the sidebar scroll to the selection
+            }
+            state.status = "graph selected " + node.id;
+            return true;
+        }
+    }
+    // Fallback: match by mod id parsed from mod.ini (covers symlinked/copied
+    // workspaces whose scanned paths differ from the CLI's resolved `dir`).
+    for (size_t i = 0; i < state.mods.size(); ++i) {
+        if (mod_row_info(state.mods[i]).id == node.id) {
+            if (state.selected != static_cast<int>(i)) {
+                state.selected = static_cast<int>(i);
+                load_manifest(state);
+                state.sidebar_last_selected = -2;
+            }
+            state.status = "graph selected " + node.id;
+            return true;
+        }
+    }
+    state.status = "graph node is not in the scanned workspace";
+    append_log(state, "[graph] mod '" + node.id + "' (" + node.dir + ") is not in the scanned workspace; nothing selected");
+    return false;
 }
 
 void run_pack(AppState& state, bool verify_only) {
@@ -6486,12 +6661,151 @@ int self_test(AppState& state) {
     if (!self_test_highlight_pure()) return 1;
     if (!self_test_editor(state, selftest_dir)) return 1;
 
+    // Dependency graph (Load plan > 依赖图): pure model/layout/routing assertions
+    // (depgraph::self_test) + state-level fixture through the real
+    // `rmtool deps --json <workspace>`: cycle a<->b, alias -> provider, optional
+    // present/missing, isolated mod, unsatisfied required edge, active conflict;
+    // node click selection, cache reset on scan, fatal/empty error states.
+    if (!depgraph::self_test()) return 1;
+    {
+        const fs::path graph_ws = selftest_dir / "graph-ws";
+        fs::remove_all(graph_ws, ec);
+        const std::string lua_main = "-- workbench graph self-test fixture\n";
+        auto write_mod = [&](const char* dir, const std::string& ini) {
+            write_selftest_file(graph_ws / dir / "mod.ini", ini);
+            write_selftest_file(graph_ws / dir / "main.lua", lua_main);
+        };
+        write_mod("cyc-a", "[mod]\nid = cyc-a\nname = Graph Cycle A\nversion = 1.0.0\napi = 1\ngame = 1.4.0\nkind = lua\nlua = main.lua\n\n[dependencies]\ncyc-b = >=1.0.0\n");
+        write_mod("cyc-b", "[mod]\nid = cyc-b\nname = Graph Cycle B\nversion = 1.0.0\napi = 1\ngame = 1.4.0\nkind = lua\nlua = main.lua\n\n[dependencies]\ncyc-a = >=1.0.0\n");
+        write_mod("prov", "[mod]\nid = prov\nname = Graph Provider\nversion = 2.1.0\napi = 1\ngame = 1.4.0\nkind = lua\nlua = main.lua\nprovides = shared-net, net-alias\n");
+        write_mod("consumer", "[mod]\nid = consumer\nname = Graph Consumer\nversion = 1.0.0\napi = 1\ngame = 1.4.0\nkind = lua\nlua = main.lua\n\n[dependencies]\nshared-net = >=1.0.0\n\n[optional_dependencies]\nopt-lib = >=1.0.0\nprov = >=1.0.0\n\n[conflicts]\nrival = >=1.0.0\n\n[recommends]\nnet-alias = >=2.0.0\n");
+        write_mod("rival", "[mod]\nid = rival\nname = Graph Rival\nversion = 1.0.0\napi = 1\ngame = 1.4.0\nkind = lua\nlua = main.lua\n");
+        write_mod("isolated", "[mod]\nid = isolated\nname = Graph Isolated\nversion = 0.9.0\napi = 1\ngame = 1.4.0\nkind = wasm\nlua = main.lua\n");
+        write_mod("needy", "[mod]\nid = needy\nname = Graph Needy\nversion = 1.0.0\napi = 1\ngame = 1.4.0\nkind = lua\nlua = main.lua\n\n[dependencies]\nmissing-lib = >=3.0.0\n");
+        write_mod("opt-user", "[mod]\nid = opt-user\nname = Graph Optional User\nversion = 1.0.0\napi = 1\ngame = 1.4.0\nkind = lua\nlua = main.lua\n\n[optional_dependencies]\nprov = >=1.0.0\nabsent-opt = >=1.0.0\n");
+        state.workspace = graph_ws.u8string();
+        scan_mods(state);
+        if (state.mods.size() != 8 || state.graph.attempted) {
+            std::fprintf(stderr, "self-test: graph fixture scan mismatch (mods=%zu attempted=%d)\n", state.mods.size(), state.graph.attempted ? 1 : 0);
+            return 1;
+        }
+        if (!run_deps_graph(state)) {
+            std::fprintf(stderr, "self-test: graph deps run failed: %s\n", state.graph.error.c_str());
+            return 1;
+        }
+        const depgraph::Model& gm = state.graph.model;
+        if (!state.graph.attempted || state.graph.workspace != state.workspace || !gm.valid || gm.nodes.size() != 11 || gm.edges.size() != 10 ||
+            gm.cycle_count != 1 || gm.unresolved_nodes != 3 || gm.invalid_nodes != 0 || gm.conflict_count != 1 || gm.optional_count != 4 ||
+            gm.alias_count != 2 || gm.unsatisfied_count != 3 || gm.ok || state.status != "graph issues" || state.graph.layout.boxes.size() != 11 ||
+            state.graph.layout.routes.size() != 10) {
+            std::fprintf(stderr,
+                         "self-test: graph model mismatch (nodes=%zu edges=%zu cycles=%d unresolved=%d conflict=%d optional=%d alias=%d unsat=%d ok=%d status='%s')\n",
+                         gm.nodes.size(), gm.edges.size(), gm.cycle_count, gm.unresolved_nodes, gm.conflict_count, gm.optional_count, gm.alias_count,
+                         gm.unsatisfied_count, gm.ok ? 1 : 0, state.status.c_str());
+            return 1;
+        }
+        auto find_edge = [&](const std::string& from, const std::string& target, depgraph::EdgeKind kind, bool alias) -> const depgraph::Edge* {
+            for (const auto& edge : gm.edges) {
+                if (edge.from_id == from && edge.target == target && edge.kind == kind && edge.alias_resolved == alias) return &edge;
+            }
+            return nullptr;
+        };
+        const depgraph::Edge* alias_edge = find_edge("consumer", "prov", depgraph::EdgeKind::Required, true);
+        const depgraph::Edge* rec_edge = find_edge("consumer", "prov", depgraph::EdgeKind::Recommends, true);
+        const depgraph::Edge* opt_missing = find_edge("consumer", "opt-lib", depgraph::EdgeKind::Optional, false);
+        const depgraph::Edge* req_missing = find_edge("needy", "missing-lib", depgraph::EdgeKind::Required, false);
+        const depgraph::Edge* opt_absent = find_edge("opt-user", "absent-opt", depgraph::EdgeKind::Optional, false);
+        const depgraph::Edge* conflict_edge = find_edge("consumer", "rival", depgraph::EdgeKind::Conflict, false);
+        if (!alias_edge || alias_edge->alias != "shared-net" || alias_edge->providers.size() != 1 ||
+            alias_edge->providers[0] != "prov 2.1.0" || !rec_edge || rec_edge->alias != "net-alias" || !opt_missing || !opt_missing->unresolved ||
+            !opt_missing->optional || opt_missing->satisfied || !req_missing || !req_missing->unresolved || req_missing->satisfied ||
+            !opt_absent || !opt_absent->unresolved || !conflict_edge || !conflict_edge->conflict) {
+            std::fprintf(stderr, "self-test: graph fixture edge resolution mismatch (alias=%d rec=%d opt=%d req=%d absent=%d conflict=%d)\n",
+                         alias_edge ? 1 : 0, rec_edge ? 1 : 0, opt_missing ? 1 : 0, req_missing ? 1 : 0, opt_absent ? 1 : 0,
+                         conflict_edge ? 1 : 0);
+            return 1;
+        }
+        // Cycle: a<->b highlighted; label, nodes and both edges marked; layout
+        // keeps the pair in one layer with nested right arcs.
+        const int ia = gm.node_index.at("cyc-a");
+        const int ib = gm.node_index.at("cyc-b");
+        const int iiso = gm.node_index.at("isolated");
+        if (!gm.nodes[static_cast<size_t>(ia)].cycle || !gm.nodes[static_cast<size_t>(ib)].cycle || gm.nodes[static_cast<size_t>(iiso)].cycle ||
+            gm.cycles[0].label != "cyc-a -> cyc-b -> cyc-a" || gm.cycles[0].edges.size() != 2 ||
+            state.graph.layout.boxes[static_cast<size_t>(ia)].layer != state.graph.layout.boxes[static_cast<size_t>(ib)].layer) {
+            std::fprintf(stderr, "self-test: graph cycle highlight/layout mismatch (label='%s' edges=%zu)\n",
+                         gm.cycles.empty() ? "" : gm.cycles[0].label.c_str(), gm.cycles.empty() ? 0 : gm.cycles[0].edges.size());
+            return 1;
+        }
+        bool cycle_edges_marked = false;
+        bool isolated_has_edges = false;
+        for (const auto& edge : gm.edges) {
+            if (edge.from_id == "cyc-a" && edge.target == "cyc-b" && edge.cycle) cycle_edges_marked = true;
+            if (edge.from_id == "cyc-b" && edge.target == "cyc-a" && edge.cycle) cycle_edges_marked = true;
+            if (edge.from == iiso || edge.to == iiso) isolated_has_edges = true;
+        }
+        if (!cycle_edges_marked || isolated_has_edges) {
+            std::fprintf(stderr, "self-test: graph cycle edge marking / isolated node mismatch\n");
+            return 1;
+        }
+        // Click selection: real node selects the sidebar mod; unresolved target
+        // cannot be selected and leaves the selection unchanged.
+        const int iconsumer = gm.node_index.at("consumer");
+        const int ioptlib = gm.node_index.at("opt-lib");
+        if (!graph_select_node(state, iconsumer) || state.selected < 0 ||
+            fs::u8path(state.mods[static_cast<size_t>(state.selected)]).filename() != "consumer" ||
+            state.manifest_text.find("id = consumer") == std::string::npos || state.status != "graph selected consumer") {
+            std::fprintf(stderr, "self-test: graph node click did not select consumer in the sidebar (status '%s')\n", state.status.c_str());
+            return 1;
+        }
+        if (graph_select_node(state, ioptlib) || state.selected < 0 ||
+            fs::u8path(state.mods[static_cast<size_t>(state.selected)]).filename() != "consumer") {
+            std::fprintf(stderr, "self-test: graph unresolved target click must not change the selection\n");
+            return 1;
+        }
+        // Cache reset: scanning the workspace invalidates the graph snapshot.
+        scan_mods(state);
+        if (state.graph.attempted || state.graph.model.valid || !state.graph.layout.boxes.empty()) {
+            std::fprintf(stderr, "self-test: graph cache was not cleared by scan_mods\n");
+            return 1;
+        }
+        // Fatal error: missing workspace -> error state, no model, readable error.
+        state.workspace = (selftest_dir / "graph-missing-root").u8string();
+        scan_mods(state);
+        if (run_deps_graph(state) || !state.graph.attempted || state.graph.model.valid || state.graph.error.empty() || !state.graph.available ||
+            state.graph.error.find("not found") == std::string::npos || state.status != "graph failed") {
+            std::fprintf(stderr, "self-test: graph missing-workspace error state mismatch (status '%s', available=%d, error='%s')\n",
+                         state.status.c_str(), state.graph.available ? 1 : 0, state.graph.error.c_str());
+            return 1;
+        }
+        // Empty workspace (no mod.ini): deps reports `no mods found` -> error state.
+        const fs::path graph_empty = selftest_dir / "graph-empty";
+        fs::create_directories(graph_empty, ec);
+        state.workspace = graph_empty.u8string();
+        scan_mods(state);
+        if (run_deps_graph(state) || !state.graph.attempted || state.graph.model.valid || state.graph.error.empty() || state.status != "graph failed" ||
+            state.graph.error.find("no mods") == std::string::npos) {
+            std::fprintf(stderr, "self-test: graph empty-workspace error state mismatch (status '%s', error='%s')\n", state.status.c_str(),
+                         state.graph.error.c_str());
+            return 1;
+        }
+        // Restore the original workspace/selection and clean the fixture.
+        fs::remove_all(graph_ws, ec);
+        fs::remove_all(graph_empty, ec);
+        state.workspace = original_workspace;
+        scan_mods(state);
+        if (chosen >= 0 && chosen < static_cast<int>(state.mods.size())) {
+            state.selected = chosen;
+            load_manifest(state);
+        }
+    }
+
     fs::remove_all(selftest_dir, ec);
     const std::string ports_suffix = state.bridge.ports.empty()
         ? std::string()
         : (" ports=" + std::to_string(ports_count) + " ports_check=ok ports_render=ok ports_cmd=ok");
     std::printf(
-        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok builder=ok api_matches=%zu explain=ok locale=ok %s %s %s%s %s builder_fields=ok coexist=ok overview=ok editor=ok highlight=ok\n",
+        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok builder=ok api_matches=%zu explain=ok locale=ok %s %s %s%s %s builder_fields=ok coexist=ok overview=ok editor=ok highlight=ok graph=ok\n",
         state.mods.size(),
         relative_label(state, state.mods[chosen]).c_str(),
         state.catalog["hooks"].size(),
@@ -6608,6 +6922,11 @@ std::string status_label(const std::string& status) {
         {"builder fields missing", "构建字段缺失"},
         {"content builder OK", "内容构建成功"},
         {"content builder failed", "内容构建失败"},
+        {"graph running", "依赖图运行中"},
+        {"graph loaded", "依赖图已加载"},
+        {"graph issues", "依赖图发现问题"},
+        {"graph failed", "依赖图加载失败"},
+        {"graph unavailable", "依赖图不可用"},
     };
     for (const auto& [en, zh] : kExact) {
         if (status == en) return zh;
@@ -6628,6 +6947,7 @@ std::string status_label(const std::string& status) {
     if (status.rfind("menu command filled", 0) == 0) return "已生成菜单命令";
     if (status.rfind("map-port command filled", 0) == 0) return "已生成地图移植命令";
     if (status.rfind("coexist ", 0) == 0) return "共存扫描：" + status.substr(8);
+    if (status.rfind("graph selected ", 0) == 0) return "已选中 " + status.substr(15);
     if (status.rfind("overview ", 0) == 0) return "总览：" + status.substr(9);
     return status;
 }
@@ -9789,6 +10109,898 @@ void draw_coexist_tab(AppState& state) {
     ImGui::EndChild();
 }
 
+// --------------------------------------------------------------------------- Load plan: dependency graph view
+
+ImVec4 graph_mix(const ImVec4& a, const ImVec4& b, float t) {
+    return ImVec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, a.w + (b.w - a.w) * t);
+}
+
+const char* graph_kind_name(depgraph::EdgeKind kind) {
+    switch (kind) {
+        case depgraph::EdgeKind::Required: return tr("required", "必需");
+        case depgraph::EdgeKind::Optional: return tr("optional", "可选");
+        case depgraph::EdgeKind::Conflict: return tr("conflict", "冲突");
+        case depgraph::EdgeKind::SoftConflict: return tr("soft conflict", "软冲突");
+        case depgraph::EdgeKind::Recommends: return tr("recommends", "推荐");
+        case depgraph::EdgeKind::Suggests: return tr("suggests", "建议");
+        case depgraph::EdgeKind::LoadOrder: return tr("load order", "加载顺序");
+    }
+    return "relation";
+}
+
+// Visual encoding for one edge: colour + line pattern.  The same function feeds
+// the canvas, the legend and the tooltips, so the legend is always truthful.
+struct GraphEdgeStyle {
+    ImVec4 color;
+    float width = 1.8f;
+    float dash_on = 0.0f;   // 0 = solid
+    float dash_off = 0.0f;
+    ImVec4 label_color;
+};
+
+GraphEdgeStyle graph_edge_style(const depgraph::Edge& edge, bool highlighted) {
+    using depgraph::EdgeKind;
+    GraphEdgeStyle style;
+    const bool alias = edge.alias_resolved || !edge.alias.empty();
+    switch (edge.kind) {
+        case EdgeKind::Required:
+            if (!edge.satisfied) {
+                style.color = ui::g_pal.err;
+                style.width = 2.2f;
+                if (alias) { style.dash_on = 7.0f; style.dash_off = 4.5f; }
+            } else if (alias) {
+                style.color = ui::g_pal.info;
+                style.width = 1.9f;
+                style.dash_on = 7.0f;
+                style.dash_off = 4.5f;
+            } else {
+                style.color = ui::alpha(ui::g_pal.text, 0.62f);
+                style.width = 1.8f;
+            }
+            break;
+        case EdgeKind::Optional:
+            style.color = edge.satisfied ? ui::g_pal.info : ui::g_pal.warn;
+            style.width = edge.satisfied ? 1.8f : 2.0f;
+            if (alias) { style.dash_on = 7.0f; style.dash_off = 4.5f; }
+            else { style.dash_on = 2.0f; style.dash_off = 4.5f; }
+            break;
+        case EdgeKind::Conflict:
+            style.color = ui::g_pal.err;
+            style.width = 2.4f;
+            break;
+        case EdgeKind::SoftConflict:
+            style.color = ui::g_pal.warn;
+            style.width = 1.9f;
+            style.dash_on = 6.0f;
+            style.dash_off = 4.0f;
+            break;
+        case EdgeKind::Recommends:
+            style.color = ui::g_pal.violet;
+            style.width = 1.6f;
+            if (alias) { style.dash_on = 6.0f; style.dash_off = 4.0f; }
+            else { style.dash_on = 2.0f; style.dash_off = 4.5f; }
+            break;
+        case EdgeKind::Suggests:
+            style.color = ui::g_pal.muted;
+            style.width = 1.4f;
+            if (alias) { style.dash_on = 6.0f; style.dash_off = 4.0f; }
+            else { style.dash_on = 2.0f; style.dash_off = 4.5f; }
+            break;
+        case EdgeKind::LoadOrder:
+            style.color = edge.satisfied ? ui::g_pal.muted : ui::g_pal.warn;
+            style.width = 1.4f;
+            style.dash_on = 9.0f;
+            style.dash_off = 5.0f;
+            break;
+    }
+    if (edge.cycle) {
+        style.color = ui::g_pal.err;
+        style.width = 2.5f;
+        style.dash_on = 0.0f;
+        style.dash_off = 0.0f;
+    }
+    if (highlighted) {
+        style.width += 0.7f;
+        style.color = ui::alpha(graph_mix(style.color, ui::g_pal.text, 0.18f), 1.0f);
+    }
+    style.label_color = graph_mix(style.color, ui::g_pal.text, 0.22f);
+    if (edge.cycle) style.label_color = ui::g_pal.err;
+    return style;
+}
+
+std::vector<ImVec2> graph_round_rect_points(const ImVec2& a, const ImVec2& b, float radius) {
+    std::vector<ImVec2> points;
+    const float r = std::max(0.0f, std::min(radius, std::min(b.x - a.x, b.y - a.y) * 0.5f));
+    const float pi = 3.14159265358979f;
+    auto arc = [&](float cx, float cy, float start, float end) {
+        for (int i = 0; i <= 5; ++i) {
+            const float t = start + (end - start) * static_cast<float>(i) / 5.0f;
+            points.push_back(ImVec2(cx + std::cos(t) * r, cy + std::sin(t) * r));
+        }
+    };
+    arc(a.x + r, a.y + r, pi, pi * 1.5f);
+    arc(b.x - r, a.y + r, pi * 1.5f, pi * 2.0f);
+    arc(b.x - r, b.y - r, 0.0f, pi * 0.5f);
+    arc(a.x + r, b.y - r, pi * 0.5f, pi);
+    if (!points.empty()) points.push_back(points.front());
+    return points;
+}
+
+// Stroke a screen-space polyline, optionally dashed/dotted.  Dash lengths are
+// in screen pixels so the pattern stays legible at any zoom level.
+void graph_stroke(ImDrawList* dl, const std::vector<ImVec2>& points, ImU32 color, float thickness, float dash_on, float dash_off) {
+    if (!dl || points.size() < 2) return;
+    if (dash_on <= 0.0f || dash_off <= 0.0f) {
+        dl->AddPolyline(points.data(), static_cast<int>(points.size()), color, ImDrawFlags_None, thickness);
+        return;
+    }
+    // Intersect each polyline segment with the repeating "on" intervals in the
+    // distance domain; integer interval indexing avoids fmod/epsilon stalls and
+    // is exact for the short screen-space routes/labels drawn here.
+    const float period = dash_on + dash_off;
+    float travelled = 0.0f;
+    for (size_t i = 1; i < points.size(); ++i) {
+        const ImVec2 a = points[i - 1];
+        const ImVec2 b = points[i];
+        const float dx = b.x - a.x;
+        const float dy = b.y - a.y;
+        const float len = std::sqrt(dx * dx + dy * dy);
+        if (len <= 0.0001f) continue;
+        const float begin = travelled;
+        const float end = travelled + len;
+        long long k = static_cast<long long>(std::floor(begin / period));
+        for (; static_cast<float>(k) * period < end; ++k) {
+            const float on_start = static_cast<float>(k) * period;
+            const float on_end = on_start + dash_on;
+            const float seg_start = std::max(on_start, begin);
+            const float seg_end = std::min(on_end, end);
+            if (seg_end <= seg_start + 0.0005f) continue;
+            const float t0 = (seg_start - begin) / len;
+            const float t1 = (seg_end - begin) / len;
+            dl->AddLine(ImVec2(a.x + dx * t0, a.y + dy * t0), ImVec2(a.x + dx * t1, a.y + dy * t1), color, thickness);
+        }
+        travelled = end;
+    }
+}
+
+void graph_arrow(ImDrawList* dl, const ImVec2& tip, const ImVec2& from, ImU32 color, float length, float half_width) {
+    float dx = tip.x - from.x;
+    float dy = tip.y - from.y;
+    const float len = std::sqrt(dx * dx + dy * dy);
+    if (len < 0.001f) return;
+    dx /= len;
+    dy /= len;
+    const ImVec2 base(tip.x - dx * length, tip.y - dy * length);
+    const float nx = -dy;
+    const float ny = dx;
+    dl->AddTriangleFilled(tip, ImVec2(base.x + nx * half_width, base.y + ny * half_width),
+                          ImVec2(base.x - nx * half_width, base.y - ny * half_width), color);
+}
+
+ImVec2 graph_to_screen(const depgraph::View& view, const depgraph::Point& point, const ImVec2& origin) {
+    return ImVec2(origin.x + view.pan_x + point.x * view.zoom, origin.y + view.pan_y + point.y * view.zoom);
+}
+
+std::vector<ImVec2> graph_route_points(const depgraph::EdgeRoute& route, const depgraph::View& view, const ImVec2& origin, int samples = 28) {
+    std::vector<ImVec2> points;
+    points.reserve(static_cast<size_t>(samples) + 1);
+    for (int i = 0; i <= samples; ++i) {
+        const depgraph::Point graph_point = depgraph::cubic_point(route, static_cast<float>(i) / static_cast<float>(samples));
+        points.push_back(graph_to_screen(view, graph_point, origin));
+    }
+    return points;
+}
+
+// Unresolved target colour: red when a required dependency is missing, amber
+// for optional/advisory/order targets (mirrors the edge colour rules).
+ImVec4 graph_unresolved_color(const depgraph::Model& model, int node_index) {
+    bool required = false;
+    bool optional = false;
+    for (const auto& edge : model.edges) {
+        if (edge.to != node_index || !edge.unresolved) continue;
+        if (edge.kind == depgraph::EdgeKind::Required && !edge.satisfied) required = true;
+        else optional = true;
+    }
+    return required ? ui::g_pal.err : (optional ? ui::g_pal.warn : ui::g_pal.warn);
+}
+
+std::string graph_join(const std::vector<std::string>& items, const char* sep) {
+    std::string out;
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i) out += sep;
+        out += items[i];
+    }
+    return out;
+}
+
+std::vector<std::string> graph_node_tooltip(const AppState& state, int node_index) {
+    const depgraph::Model& model = state.graph.model;
+    const depgraph::Node& node = model.nodes[static_cast<size_t>(node_index)];
+    std::vector<std::string> lines;
+    std::string title = node.id;
+    if (!node.version.empty()) title += "  v" + node.version;
+    if (!node.kind.empty()) title += "  [" + node.kind + "]";
+    lines.push_back(title);
+    if (node.unresolved) {
+        lines.push_back(tr("Unresolved target: not a mod in this workspace (no folder/install).", "未解析目标：不在当前工作区模组中（无目录/安装）。"));
+    } else {
+        std::string order = node.in_order ? ("#" + std::to_string(node.order + 1)) : std::string(tr("not in load order (invalid)", "不在加载顺序（无效）"));
+        lines.push_back(std::string(tr("Load order: ", "加载顺序：")) + order);
+        if (!node.dir.empty()) lines.push_back(std::string(tr("Path: ", "路径：")) + node.dir);
+    }
+    if (!node.provides.empty()) lines.push_back(std::string(tr("Provides aliases: ", "提供别名：")) + graph_join(node.provides, ", "));
+    if (node.cycle) {
+        for (const int cycle_id : node.cycle_ids) {
+            if (cycle_id >= 0 && cycle_id < static_cast<int>(model.cycles.size()))
+                lines.push_back(std::string(tr("Cycle: ", "依赖环：")) + model.cycles[static_cast<size_t>(cycle_id)].label);
+        }
+    }
+    if (!node.issues.empty()) {
+        lines.push_back(tr("Issues:", "问题："));
+        size_t shown = 0;
+        for (const auto& issue : node.issues) {
+            if (shown >= 6) {
+                lines.push_back("  ... (+" + std::to_string(node.issues.size() - shown) + ")");
+                break;
+            }
+            lines.push_back("  - " + clip_output(issue, 260));
+            ++shown;
+        }
+    }
+    std::vector<const depgraph::Edge*> incident;
+    for (const auto& edge : model.edges) {
+        if (edge.from == node_index || edge.to == node_index) incident.push_back(&edge);
+    }
+    if (!incident.empty()) {
+        lines.push_back(tr("Relations:", "关系："));
+        size_t shown = 0;
+        for (const depgraph::Edge* edge : incident) {
+            if (shown >= 8) {
+                lines.push_back("  ... (+" + std::to_string(incident.size() - shown) + ")");
+                break;
+            }
+            const bool outgoing = edge->from == node_index;
+            const std::string other = outgoing ? edge->target : edge->from_id;
+            std::string line = outgoing ? "  -> " : "  <- ";
+            line += other;
+            line += "  [" + std::string(graph_kind_name(edge->kind));
+            if (edge->cycle) line += std::string(tr(" / cycle", " / 环"));
+            line += "]";
+            const std::string compact = depgraph::edge_label(*edge, g_cjk);
+            if (!compact.empty()) line += "  " + compact;
+            if (!edge->range.empty()) line += "  " + std::string(tr("range ", "范围 ")) + edge->range;
+            if (!edge->providers.empty() && edge->kind != depgraph::EdgeKind::Conflict && edge->kind != depgraph::EdgeKind::SoftConflict)
+                line += "  " + std::string(tr("providers: ", "提供者：")) + graph_join(edge->providers, ", ");
+            if (!edge->issue.empty()) line += "  " + std::string(tr("issue: ", "问题：")) + edge->issue;
+            lines.push_back(clip_output(line, 360));
+            ++shown;
+        }
+    }
+    if (!node.unresolved) lines.push_back(tr("Click to select this mod in the sidebar.", "点击在左侧选中该模组。"));
+    return lines;
+}
+
+std::vector<std::string> graph_edge_tooltip(const depgraph::Edge& edge) {
+    std::vector<std::string> lines;
+    std::string title = edge.from_id + " -> ";
+    if (edge.alias_resolved || !edge.alias.empty()) title += edge.alias + " (" + tr("alias", "别名") + ") -> " + edge.target;
+    else title += edge.target;
+    lines.push_back(title);
+    std::string state_text = std::string(graph_kind_name(edge.kind));
+    if (edge.kind == depgraph::EdgeKind::Conflict || edge.kind == depgraph::EdgeKind::SoftConflict) {
+        state_text += edge.conflict ? std::string(tr(" · active", " · 生效")) : std::string(tr(" · declared", " · 已声明"));
+    } else if (!edge.satisfied) {
+        state_text += edge.unresolved ? std::string(tr(" · missing", " · 缺失")) : std::string(tr(" · unsatisfied", " · 未满足"));
+    } else {
+        state_text += std::string(tr(" · satisfied", " · 满足"));
+    }
+    if (edge.cycle) state_text += std::string(tr(" · cycle edge", " · 环边"));
+    lines.push_back(state_text);
+    if (!edge.range.empty()) lines.push_back(std::string(tr("Range: ", "版本范围：")) + edge.range);
+    if (!edge.alias.empty()) {
+        std::string alias_line = std::string(tr("Alias: ", "别名：")) + edge.alias + " -> " +
+                                 (edge.alias_resolved ? edge.target : std::string("?"));
+        if (!edge.providers.empty()) alias_line += "  (" + std::string(tr("providers: ", "提供者：")) + graph_join(edge.providers, ", ") + ")";
+        lines.push_back(alias_line);
+    }
+    if (edge.kind == depgraph::EdgeKind::LoadOrder) {
+        lines.push_back(edge.order_label == "before" ? tr("Order: this mod loads before the target", "顺序：本模组早于目标加载")
+                                                     : tr("Order: this mod loads after the target", "顺序：本模组晚于目标加载"));
+    }
+    if (!edge.issue.empty()) lines.push_back(std::string(tr("Issue: ", "问题：")) + edge.issue);
+    return lines;
+}
+
+void graph_show_tooltip(const std::vector<std::string>& lines) {
+    if (lines.empty()) return;
+    ImGui::BeginTooltip();
+    ImGui::PushTextWrapPos(ImGui::GetFontSize() * 36.0f);
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (i == 0) ImGui::TextUnformatted(lines[i].c_str());
+        else ImGui::TextWrapped("%s", lines[i].c_str());
+    }
+    ImGui::PopTextWrapPos();
+    ImGui::EndTooltip();
+}
+
+// Graph canvas: header overlay (stats + cycle labels + hint), layer bands,
+// styled edges with arrowheads and labels, node cards, hover/click tooltips,
+// drag-to-pan, wheel zoom (around cursor), fit button.  All coordinates are
+// deterministic from the pure layout; only view transform/selection are UI state.
+void draw_dep_graph_view(AppState& state) {
+    DepGraphState& graph = state.graph;
+    const float bh = ImGui::GetFrameHeight();
+
+    if (graph.attempted && graph.workspace != state.workspace) graph = DepGraphState{};
+    if (graph.pending) {
+        graph.pending = false;
+        run_deps_graph(state);
+    }
+    if (!graph.attempted && !graph.pending) {
+        graph.pending = true;
+        state.status = "graph running";
+    }
+
+    // ---- toolbar row: refresh + command hint + zoom controls ----------------
+    const char* run_label = graph.attempted ? tr("Refresh graph", "刷新依赖图") : tr("Run deps", "运行依赖图");
+    if (ui::primary_button(run_label, ImVec2(ui::button_width(run_label), bh))) {
+        graph.attempted = false;
+        graph.pending = true;
+        graph.model = depgraph::Model{};
+        graph.layout = depgraph::Layout{};
+        graph.error.clear();
+        graph.output.clear();
+        graph.ok = false;
+        graph.hovered_node = graph.hovered_edge = graph.press_node = -1;
+        graph.press_active = false;
+        graph.dragged = false;
+        graph.drag_distance = 0.0f;
+        graph.auto_fit = true;
+        graph.view = depgraph::View{};
+        state.status = "graph running";
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s", tr("Run read-only `rmtool deps --json <workspace>` and rebuild the graph (cached per workspace).",
+                                   "运行只读 `rmtool deps --json <工作区>` 并重建依赖图（按工作区缓存）。"));
+    ui::toolbar_hint(tr("rmtool deps --json <workspace> · read-only", "rmtool deps --json <工作区> · 只读"));
+
+    if (graph.attempted && graph.model.valid) {
+        const char* fit_label = tr("Fit", "适应");
+        const float fit_w = ui::button_width(fit_label);
+        const float btn_w = 27.0f;
+        const float zoom_text_w = 48.0f;
+        const float controls_w = btn_w + 4.0f + btn_w + 4.0f + fit_w + 4.0f + zoom_text_w;
+        ImGui::SameLine(0.0f, 10.0f);
+        const float avail = ImGui::GetContentRegionAvail().x;
+        if (avail > controls_w) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail - controls_w));
+        auto apply_zoom_click = [&](float factor) {
+            graph.auto_fit = false;
+            const float next_zoom = std::min(2.4f, std::max(0.35f, graph.view.zoom * factor));
+            if (graph.last_view_w > 1.0f && graph.last_view_h > 1.0f) {
+                const ImVec2 origin(graph.last_origin_x, graph.last_origin_y);
+                const float cx = origin.x + graph.last_view_w * 0.5f;
+                const float cy = origin.y + graph.last_view_h * 0.5f;
+                const depgraph::Point anchor = depgraph::to_graph(graph.view, cx, cy, origin.x, origin.y);
+                graph.view.zoom = next_zoom;
+                graph.view.pan_x = cx - origin.x - anchor.x * next_zoom;
+                graph.view.pan_y = cy - origin.y - anchor.y * next_zoom;
+            } else {
+                graph.view.zoom = next_zoom;
+            }
+        };
+        if (ui::secondary_button("-", ImVec2(btn_w, bh))) apply_zoom_click(1.0f / 1.18f);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Zoom out (mouse wheel also zooms around the cursor)", "缩小（滚轮也可围绕光标缩放）"));
+        ImGui::SameLine(0.0f, 4.0f);
+        if (ui::secondary_button("+", ImVec2(btn_w, bh))) apply_zoom_click(1.18f);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Zoom in (mouse wheel also zooms around the cursor)", "放大（滚轮也可围绕光标缩放）"));
+        ImGui::SameLine(0.0f, 4.0f);
+        if (ui::secondary_button(fit_label, ImVec2(fit_w, bh))) graph.auto_fit = true;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Fit the whole graph into the canvas", "将整张依赖图适配到画布"));
+        ImGui::SameLine(0.0f, 4.0f);
+        char zoom_buf[16];
+        std::snprintf(zoom_buf, sizeof zoom_buf, "%d%%", static_cast<int>(std::lround(graph.view.zoom * 100.0f)));
+        ImGui::AlignTextToFramePadding();
+        ui::push_font(ui::small_font());
+        ImGui::TextDisabled("%s", zoom_buf);
+        ui::pop_font(ui::small_font());
+    }
+
+    // ---- loading / error / empty states -------------------------------------
+    if (graph.pending || !graph.attempted) {
+        ui::empty_state(tr("Loading dependency graph…", "正在加载依赖图…"),
+                        tr("Running read-only `rmtool deps --json <workspace>`; the graph appears on the next frame.",
+                           "正在运行只读 `rmtool deps --json <工作区>`，下一帧显示依赖图。"));
+        return;
+    }
+    if (!graph.model.valid) {
+        ui::card_begin("dep-graph-error");
+        char detail[96];
+        std::snprintf(detail, sizeof detail, "exit=%d", graph.exit_code);
+        status_row(graph.available ? tr("graph failed", "依赖图加载失败") : tr("graph unavailable", "依赖图不可用"), ui::g_pal.err, detail);
+        ImGui::PushStyleColor(ImGuiCol_Text, ui::g_pal.err);
+        ImGui::TextWrapped("%s", graph.error.empty() ? tr("rmtool deps failed", "rmtool deps 运行失败") : graph.error.c_str());
+        ImGui::PopStyleColor();
+        ui::push_font(ui::small_font());
+        ImGui::TextDisabled("%s: %s", tr("Workspace", "工作区"), state.workspace.c_str());
+        ImGui::TextDisabled("%s", graph.available ? tr("Read-only `rmtool deps --json <workspace>` did not return a graph report; check the workspace path and the rmtool CLI.",
+                                                      "只读命令 `rmtool deps --json <工作区>` 未返回依赖报告；请检查工作区路径与 rmtool CLI。")
+                                                 : tr("`rmtool deps` is unavailable in this CLI; see the log for details.", "当前 CLI 不可用 `rmtool deps`；详见日志。"));
+        ui::pop_font(ui::small_font());
+        ui::card_end();
+        if (!graph.output.empty() && graph.output.find(graph.error) == std::string::npos) {
+            ImGui::Dummy(ImVec2(0.0f, 2.0f));
+            ui::box_begin("dep-graph-error-output", 78.0f);
+            ImGui::TextUnformatted(graph.output.c_str());
+            ui::box_end();
+        }
+        ImGui::Dummy(ImVec2(0.0f, 4.0f));
+        const char* retry_label = tr("Retry graph", "重试依赖图");
+        if (ui::primary_button(retry_label, ImVec2(ui::button_width(retry_label), bh))) {
+            graph.pending = true;
+            graph.attempted = false;
+            state.status = "graph running";
+        }
+        return;
+    }
+    if (graph.model.nodes.empty()) {
+        ui::empty_state(tr("No mods to draw", "没有可绘制的模组"),
+                        tr("`rmtool deps` reported zero mods for this workspace; check the Workspace path and Reload.",
+                           "`rmtool deps` 在此工作区报告 0 个模组；请检查「工作区」路径并重新加载。"));
+        return;
+    }
+
+    // ---- legend row ---------------------------------------------------------
+    {
+        struct LegendItem {
+            const char* en;
+            const char* zh;
+            ImVec4 color;
+            int pattern;  // 0 solid, 1 dotted, 2 dashed, 3 long dash
+            bool arrow;
+            bool dashed_box;
+            float width;
+        };
+        const LegendItem items[] = {
+            {"Required", "必需", ui::alpha(ui::g_pal.text, 0.62f), 0, true, false, 1.8f},
+            {"Optional", "可选", ui::g_pal.info, 1, true, false, 1.8f},
+            {"Alias", "别名", ui::g_pal.info, 2, true, false, 1.9f},
+            {"Conflict / missing", "冲突/缺失", ui::g_pal.err, 0, true, false, 2.2f},
+            {"Soft / optional missing", "软冲突/可选缺失", ui::g_pal.warn, 2, true, false, 1.9f},
+            {"Advisory", "推荐/建议", ui::g_pal.violet, 1, true, false, 1.6f},
+            {"Load order", "顺序", ui::g_pal.muted, 3, true, false, 1.4f},
+            {"Cycle", "成环", ui::g_pal.err, 0, true, false, 2.5f},
+            {"Unresolved", "未解析", ui::g_pal.warn, 2, false, true, 1.6f},
+        };
+        const float sample_w = 26.0f;
+        const float gap = 5.0f;
+        const float item_gap = 14.0f;
+        const float row_h = 21.0f;
+        const size_t item_count = sizeof(items) / sizeof(items[0]);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const ImVec2 start = ImGui::GetCursorScreenPos();
+        const float right = start.x + ImGui::GetContentRegionAvail().x;
+        float x = start.x;
+        float y = start.y;
+        int rows = 1;
+        std::vector<float> xs;
+        std::vector<float> ys;
+        for (size_t i = 0; i < item_count; ++i) {
+            const auto& item = items[i];
+            const char* label = g_cjk ? item.zh : item.en;
+            const float w = sample_w + gap + ui::text_width(label, ui::small_font());
+            if (x + w > right && x > start.x) {
+                x = start.x;
+                y += row_h;
+                ++rows;
+            }
+            xs.push_back(x);
+            ys.push_back(y);
+            x += w + item_gap;
+        }
+        ImGui::Dummy(ImVec2(0.0f, static_cast<float>(rows) * row_h - 3.0f));
+        ImFont* sf = ui::small_font();
+        const float sfs = ui::font_size(sf);
+        for (size_t i = 0; i < item_count; ++i) {
+            const LegendItem& item = items[i];
+            const float lx = xs[i];
+            const float ly = ys[i];
+            const float yc = ly + row_h * 0.5f;
+            const ImU32 col = ImGui::GetColorU32(item.color);
+            if (item.dashed_box) {
+                const std::vector<ImVec2> box = graph_round_rect_points(ImVec2(lx + 3.0f, yc - 7.0f), ImVec2(lx + 21.0f, yc + 7.0f), 3.5f);
+                graph_stroke(dl, box, col, item.width, 4.0f, 3.0f);
+            } else {
+                std::vector<ImVec2> line = {ImVec2(lx, yc), ImVec2(lx + sample_w - 5.0f, yc)};
+                float on = 0.0f;
+                float off = 0.0f;
+                if (item.pattern == 1) { on = 2.0f; off = 4.2f; }
+                else if (item.pattern == 2) { on = 6.5f; off = 4.0f; }
+                else if (item.pattern == 3) { on = 9.0f; off = 4.5f; }
+                graph_stroke(dl, line, col, item.width, on, off);
+                if (item.arrow) graph_arrow(dl, ImVec2(lx + sample_w, yc), ImVec2(lx + sample_w - 8.0f, yc), col, 6.0f, 3.2f);
+            }
+            const char* label = g_cjk ? item.zh : item.en;
+            dl->AddText(sf, sfs, ImVec2(lx + sample_w + gap, ly + (row_h - sfs) * 0.5f - 1.0f),
+                        ImGui::GetColorU32(ui::alpha(ui::g_pal.text, 0.86f)), label);
+        }
+    }
+
+    // ---- canvas geometry + interactions -------------------------------------
+    const float header_h = graph.model.cycle_count > 0 ? 56.0f : 36.0f;
+    const ImVec2 canvas_pos = ImGui::GetCursorScreenPos();
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    const float canvas_w = std::max(220.0f, avail.x);
+    const float canvas_h = std::max(140.0f, avail.y);
+    const ImVec2 canvas_size(canvas_w, canvas_h);
+    const ImVec2 view_origin(canvas_pos.x, canvas_pos.y + header_h);
+    const float view_w = canvas_w;
+    const float view_h = canvas_h - header_h;
+    graph.last_origin_x = view_origin.x;
+    graph.last_origin_y = view_origin.y;
+    graph.last_view_w = view_w;
+    graph.last_view_h = view_h;
+    if (graph.auto_fit) graph.view = depgraph::fit_view(graph.layout, view_w, view_h, 16.0f);
+
+    ImGui::SetCursorScreenPos(canvas_pos);
+    ImGui::InvisibleButton("##dep-graph-canvas", canvas_size);
+    const bool item_hovered = ImGui::IsItemHovered();
+    ImGuiIO& io = ImGui::GetIO();
+    const ImVec2 mouse = io.MousePos;
+    const bool inside = mouse.x >= canvas_pos.x && mouse.x <= canvas_pos.x + canvas_size.x && mouse.y >= canvas_pos.y &&
+                        mouse.y <= canvas_pos.y + canvas_size.y;
+    const bool in_view = inside && mouse.y >= view_origin.y;
+
+    auto hit_node = [&](const depgraph::Point& graph_point) {
+        for (int i = 0; i < static_cast<int>(graph.layout.boxes.size()); ++i) {
+            const depgraph::NodeBox& box = graph.layout.boxes[static_cast<size_t>(i)];
+            if (graph_point.x >= box.x && graph_point.x <= box.x + box.w && graph_point.y >= box.y && graph_point.y <= box.y + box.h) return i;
+        }
+        return -1;
+    };
+    auto hit_edge = [&](const depgraph::Point& graph_point) {
+        int best = -1;
+        float best_distance = 8.0f / std::max(0.2f, graph.view.zoom);
+        for (int i = 0; i < static_cast<int>(graph.layout.routes.size()); ++i) {
+            const float distance = depgraph::distance_to_route(graph.layout.routes[static_cast<size_t>(i)], graph_point, 28);
+            if (distance < best_distance) {
+                best_distance = distance;
+                best = i;
+            }
+        }
+        return best;
+    };
+    auto compute_hover = [&]() {
+        int node = -1;
+        int edge = -1;
+        if (in_view) {
+            const depgraph::Point point = depgraph::to_graph(graph.view, mouse.x, mouse.y, view_origin.x, view_origin.y);
+            node = hit_node(point);
+            if (node < 0) edge = hit_edge(point);
+        }
+        graph.hovered_node = node;
+        graph.hovered_edge = edge;
+    };
+    compute_hover();
+
+    // Mouse wheel: zoom around the cursor.
+    if (in_view && io.MouseWheel != 0.0f) {
+        const float old_zoom = graph.view.zoom;
+        const float new_zoom = std::min(2.4f, std::max(0.35f, old_zoom * (1.0f + 0.12f * io.MouseWheel)));
+        if (new_zoom != old_zoom) {
+            const depgraph::Point anchor = depgraph::to_graph(graph.view, mouse.x, mouse.y, view_origin.x, view_origin.y);
+            graph.view.zoom = new_zoom;
+            graph.view.pan_x = mouse.x - view_origin.x - anchor.x * new_zoom;
+            graph.view.pan_y = mouse.y - view_origin.y - anchor.y * new_zoom;
+            graph.auto_fit = false;
+            compute_hover();
+        }
+    }
+    // Middle/right drag pans too.
+    if (in_view && (ImGui::IsMouseDragging(ImGuiMouseButton_Middle, 0.0f) || ImGui::IsMouseDragging(ImGuiMouseButton_Right, 0.0f))) {
+        graph.view.pan_x += io.MouseDelta.x;
+        graph.view.pan_y += io.MouseDelta.y;
+        graph.auto_fit = false;
+        compute_hover();
+    }
+    // Left click/drag: pan on drag, select node on click (press/release without
+    // exceeding a small movement threshold).
+    if (item_hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        graph.press_active = true;
+        graph.press_node = graph.hovered_node;
+        graph.dragged = false;
+        graph.drag_distance = 0.0f;
+    }
+    if (graph.press_active && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        const ImVec2 delta = io.MouseDelta;
+        if (delta.x != 0.0f || delta.y != 0.0f) {
+            graph.drag_distance += std::fabs(delta.x) + std::fabs(delta.y);
+            if (graph.drag_distance > 4.0f) {
+                graph.dragged = true;
+                graph.auto_fit = false;
+                graph.view.pan_x += delta.x;
+                graph.view.pan_y += delta.y;
+                compute_hover();
+            }
+        }
+    }
+    if (graph.press_active && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        if (!graph.dragged && graph.press_node >= 0) graph_select_node(state, graph.press_node);
+        graph.press_active = false;
+        graph.press_node = -1;
+        graph.dragged = false;
+    }
+    if (item_hovered && graph.hovered_node >= 0) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+
+    // Selected node follows the sidebar selection (directory match; unresolved
+    // nodes can never be selected).
+    int selected_node = -1;
+    if (state.selected >= 0 && state.selected < static_cast<int>(state.mods.size())) {
+        for (int i = 0; i < static_cast<int>(graph.model.nodes.size()); ++i) {
+            const depgraph::Node& node = graph.model.nodes[static_cast<size_t>(i)];
+            if (node.installed && !node.dir.empty() && same_path(node.dir, state.mods[state.selected])) {
+                selected_node = i;
+                break;
+            }
+        }
+    }
+
+    // ---- draw: background + header overlay ----------------------------------
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 canvas_max(canvas_pos.x + canvas_size.x, canvas_pos.y + canvas_size.y);
+    dl->AddRectFilled(canvas_pos, canvas_max, ImGui::GetColorU32(ui::g_pal.input_bg), 10.0f);
+    dl->AddRect(canvas_pos, canvas_max, ImGui::GetColorU32(ui::g_pal.border), 10.0f);
+
+    dl->PushClipRect(canvas_pos, ImVec2(canvas_pos.x + canvas_size.x, canvas_pos.y + header_h), true);
+    {
+        const depgraph::Model& model = graph.model;
+        struct StatPill {
+            std::string text;
+            ImVec4 color;
+        };
+        std::vector<StatPill> pills;
+        auto add_pill = [&](const std::string& text, const ImVec4& color) { pills.push_back({text, color}); };
+        add_pill(g_cjk ? std::to_string(model.nodes.size()) + " 模组" : std::to_string(model.nodes.size()) + " mods", ui::g_pal.info);
+        add_pill(g_cjk ? std::to_string(model.edges.size()) + " 关系" : std::to_string(model.edges.size()) + " edges", ui::alpha(ui::g_pal.text, 0.82f));
+        if (model.alias_count > 0) add_pill(g_cjk ? std::to_string(model.alias_count) + " 别名" : std::to_string(model.alias_count) + " aliases", ui::g_pal.info);
+        if (model.conflict_count + model.soft_conflict_count > 0)
+            add_pill(g_cjk ? std::to_string(model.conflict_count + model.soft_conflict_count) + " 冲突"
+                           : std::to_string(model.conflict_count + model.soft_conflict_count) + " conflicts",
+                     model.conflict_count > 0 ? ui::g_pal.err : ui::g_pal.warn);
+        if (model.cycle_count > 0) add_pill(g_cjk ? std::to_string(model.cycle_count) + " 环" : std::to_string(model.cycle_count) + " cycles", ui::g_pal.err);
+        if (model.unresolved_nodes > 0)
+            add_pill(g_cjk ? std::to_string(model.unresolved_nodes) + " 未解析" : std::to_string(model.unresolved_nodes) + " unresolved", ui::g_pal.warn);
+        if (model.error_count > 0) add_pill(g_cjk ? std::to_string(model.error_count) + " 错误" : std::to_string(model.error_count) + " errors", ui::g_pal.err);
+        if (model.warning_count > 0)
+            add_pill(g_cjk ? std::to_string(model.warning_count) + " 警告" : std::to_string(model.warning_count) + " warnings", ui::g_pal.warn);
+        float px = canvas_pos.x + 12.0f;
+        const float pill_y = canvas_pos.y + 8.0f;
+        for (const auto& pill : pills) {
+            const ImVec2 psz = ui::pill_size(pill.text.c_str(), true);
+            if (px + psz.x > canvas_pos.x + canvas_size.x - 8.0f) break;
+            ui::pill_paint(ImVec2(px, pill_y), pill.text.c_str(), pill.color, true);
+            px += psz.x + 6.0f;
+        }
+        const char* hint_text = model.edges.empty() ? tr("No edges declared · drag to pan · wheel to zoom", "未声明依赖边 · 拖拽平移 · 滚轮缩放")
+                                                    : tr("Drag to pan · Wheel to zoom · Click node to select", "拖拽平移 · 滚轮缩放 · 点击节点选中模组");
+        ImFont* sf = ui::small_font();
+        const float sfs = ui::font_size(sf);
+        const float hint_w = ui::text_width(hint_text, sf);
+        const float hint_x = canvas_pos.x + canvas_size.x - 12.0f - hint_w;
+        if (hint_x > px + 6.0f)
+            dl->AddText(sf, sfs, ImVec2(hint_x, pill_y + (ui::pill_size("x", true).y - sfs) * 0.5f),
+                        ImGui::GetColorU32(ui::g_pal.muted), hint_text);
+        if (model.cycle_count > 0) {
+            const float row_y = canvas_pos.y + 33.0f;
+            const std::string cycle_pill = g_cjk ? "成环 " + std::to_string(model.cycle_count) : "cycles " + std::to_string(model.cycle_count);
+            const ImVec2 csz = ui::pill_size(cycle_pill.c_str(), true);
+            ui::pill_paint(ImVec2(canvas_pos.x + 12.0f, row_y), cycle_pill.c_str(), ui::g_pal.err, true);
+            std::vector<std::string> labels;
+            for (const auto& cycle : model.cycles) labels.push_back(cycle.label);
+            std::string cycle_text = graph_join(labels, "  |  ");
+            const float avail_w = canvas_pos.x + canvas_size.x - 12.0f - (canvas_pos.x + 12.0f + csz.x + 8.0f);
+            cycle_text = ui::elide_tail(cycle_text, std::max(40.0f, avail_w), sf);
+            dl->AddText(sf, sfs, ImVec2(canvas_pos.x + 12.0f + csz.x + 8.0f, row_y + (csz.y - sfs) * 0.5f),
+                        ImGui::GetColorU32(ui::g_pal.err), cycle_text.c_str());
+        }
+    }
+    dl->PopClipRect();
+
+    // ---- draw: graph (layer bands, edges, labels, nodes) --------------------
+    const depgraph::View& view = graph.view;
+    const float zoom = view.zoom;
+    const depgraph::Model& model = graph.model;
+    const depgraph::Layout& layout = graph.layout;
+    dl->PushClipRect(view_origin, ImVec2(view_origin.x + view_w, view_origin.y + view_h), true);
+
+    // Subtle layer bands keep the layered structure readable even when edges are sparse.
+    for (int layer = 0; layer < layout.layers; ++layer) {
+        const depgraph::Point top_left{layout.layer_left[static_cast<size_t>(layer)] - 10.0f, layout.layer_top[static_cast<size_t>(layer)] - 9.0f};
+        const depgraph::Point bottom_right{layout.layer_right[static_cast<size_t>(layer)] + 10.0f, layout.layer_bottom[static_cast<size_t>(layer)] + 9.0f};
+        const ImVec2 a = graph_to_screen(view, top_left, view_origin);
+        const ImVec2 b = graph_to_screen(view, bottom_right, view_origin);
+        dl->AddRectFilled(a, b, ImGui::GetColorU32(ui::alpha(ui::g_pal.panel_alt, ui::g_dark ? 0.55f : 0.85f)), 10.0f * zoom);
+    }
+
+    // Edges: non-cycle first, cycle edges on top so the red highlight wins.
+    for (int pass = 0; pass < 2; ++pass) {
+        for (size_t e = 0; e < model.edges.size(); ++e) {
+            const depgraph::Edge& edge = model.edges[e];
+            if ((pass == 1) != edge.cycle) continue;
+            if (edge.from < 0 || edge.to < 0) continue;
+            const bool incident = selected_node >= 0 && (edge.from == selected_node || edge.to == selected_node);
+            const bool hovered = graph.hovered_edge == static_cast<int>(e);
+            const GraphEdgeStyle style = graph_edge_style(edge, incident || hovered);
+            const std::vector<ImVec2> points = graph_route_points(layout.routes[e], view, view_origin, 28);
+            if (points.size() < 2) continue;
+            const ImU32 color = ImGui::GetColorU32(style.color);
+            graph_stroke(dl, points, color, style.width, style.dash_on, style.dash_off);
+            const ImVec2 tip = points.back();
+            const ImVec2 from = points[points.size() - 2];
+            const float arrow_len = (edge.cycle || edge.kind == depgraph::EdgeKind::Conflict || !edge.satisfied) ? 9.5f : 8.0f;
+            graph_arrow(dl, tip, from, color, arrow_len, arrow_len * 0.46f);
+        }
+    }
+
+    // Edge labels (drawn after all lines so a later line never strikes through
+    // a label); centered on each route midpoint with a small recessed backdrop.
+    {
+        ImFont* lf = ui::small_font();
+        const float base_fs = ui::font_size(lf);
+        const float fs = base_fs * zoom;
+        for (size_t e = 0; e < model.edges.size(); ++e) {
+            const depgraph::Edge& edge = model.edges[e];
+            if (edge.from < 0 || edge.to < 0) continue;
+            std::string label = depgraph::edge_label(edge, g_cjk);
+            if (label.empty()) continue;
+            const depgraph::NodeBox& from_box = layout.boxes[static_cast<size_t>(edge.from)];
+            const depgraph::NodeBox& to_box = layout.boxes[static_cast<size_t>(edge.to)];
+            if (!layout.routes[e].same_layer && to_box.layer > from_box.layer) {
+                const float gap_px = (to_box.x - (from_box.x + from_box.w)) * zoom - 10.0f;
+                if (gap_px > 24.0f) label = ui::elide_tail(label, gap_px / zoom, lf);
+            }
+            if (label.empty()) continue;
+            const ImVec2 mid = graph_to_screen(view, layout.routes[e].label_pos, view_origin);
+            const ImVec2 text_size = lf->CalcTextSizeA(fs, 1e30f, 0.0f, label.c_str());
+            const ImVec2 pos(mid.x - text_size.x * 0.5f, mid.y - text_size.y * 0.5f);
+            const ImVec2 pad(5.0f, 2.0f);
+            const bool incident = selected_node >= 0 && (edge.from == selected_node || edge.to == selected_node);
+            const bool hovered = graph.hovered_edge == static_cast<int>(e);
+            const GraphEdgeStyle style = graph_edge_style(edge, incident || hovered);
+            dl->AddRectFilled(ImVec2(pos.x - pad.x, pos.y - pad.y), ImVec2(pos.x + text_size.x + pad.x, pos.y + text_size.y + pad.y),
+                              ImGui::GetColorU32(ui::alpha(ui::g_pal.input_bg, 0.90f)), 4.0f);
+            dl->AddText(lf, fs, pos, ImGui::GetColorU32(style.label_color), label.c_str());
+        }
+    }
+
+    // Nodes: card = kind/state stripe + id + version/kind (+ order #) + badge.
+    {
+        ImFont* id_font = ui::tab_font();
+        ImFont* sm_font = ui::small_font();
+        const float id_base = ui::font_size(id_font);
+        const float sm_base = ui::font_size(sm_font);
+        for (int i = 0; i < static_cast<int>(model.nodes.size()); ++i) {
+            const depgraph::Node& node = model.nodes[static_cast<size_t>(i)];
+            const depgraph::NodeBox& box = layout.boxes[static_cast<size_t>(i)];
+            const ImVec2 a = graph_to_screen(view, {box.x, box.y}, view_origin);
+            const ImVec2 b = graph_to_screen(view, {box.x + box.w, box.y + box.h}, view_origin);
+            const float rounding = 8.0f * zoom;
+            const bool selected = i == selected_node;
+            const bool hovered = i == graph.hovered_node;
+            const ImVec4 unresolved_color = node.unresolved ? graph_unresolved_color(model, i) : ui::g_pal.warn;
+
+            ImVec4 fill = graph_mix(ui::g_pal.panel_alt, ui::g_pal.input_bg, 0.18f);
+            if (node.invalid) fill = graph_mix(fill, ui::g_pal.err, 0.10f);
+            if (node.cycle) fill = graph_mix(fill, ui::g_pal.err, 0.11f);
+            if (node.unresolved) fill = graph_mix(ui::g_pal.panel_alt, ui::g_pal.input_bg, 0.52f);
+            if (hovered) fill = graph_mix(fill, ui::g_pal.raised, 0.55f);
+            if (selected) fill = graph_mix(ui::g_pal.row_selected, fill, 0.22f);
+
+            ImVec4 border = ui::alpha(ui::g_pal.border_strong, 0.92f);
+            float border_w = 1.4f;
+            if (selected) { border = ui::g_pal.accent; border_w = 2.1f; }
+            else if (node.cycle) { border = ui::g_pal.err; border_w = 2.3f; }
+            else if (node.invalid) { border = ui::g_pal.err; border_w = 1.8f; }
+            else if (node.unresolved) { border = unresolved_color; border_w = 1.6f; }
+            else if (hovered) { border = ui::alpha(ui::g_pal.text, 0.80f); border_w = 1.7f; }
+
+            if (node.cycle) dl->AddRect(ImVec2(a.x - 2.6f * zoom, a.y - 2.6f * zoom), ImVec2(b.x + 2.6f * zoom, b.y + 2.6f * zoom),
+                                        ImGui::GetColorU32(ui::alpha(ui::g_pal.err, 0.32f)), rounding + 2.6f * zoom, 0, 2.0f);
+            if (selected) dl->AddRect(ImVec2(a.x - 2.2f * zoom, a.y - 2.2f * zoom), ImVec2(b.x + 2.2f * zoom, b.y + 2.2f * zoom),
+                                      ImGui::GetColorU32(ui::alpha(ui::g_pal.accent, 0.36f)), rounding + 2.2f * zoom, 0, 1.8f);
+            dl->AddRectFilled(a, b, ImGui::GetColorU32(fill), rounding);
+            ImVec4 stripe = node.unresolved ? unresolved_color : (node.invalid || node.cycle ? ui::g_pal.err : ui::kind_color(node.kind));
+            dl->AddRectFilled(ImVec2(a.x + 5.0f * zoom, a.y + 7.0f * zoom), ImVec2(a.x + 8.0f * zoom, b.y - 7.0f * zoom),
+                              ImGui::GetColorU32(stripe), 1.5f * zoom);
+            if (node.unresolved) {
+                const std::vector<ImVec2> outline = graph_round_rect_points(a, b, rounding);
+                graph_stroke(dl, outline, ImGui::GetColorU32(border), border_w, 5.0f, 4.0f);
+            } else {
+                dl->AddRect(a, b, ImGui::GetColorU32(border), rounding, 0, border_w);
+            }
+
+            // Badge: cycle / invalid / unresolved (mutually exclusive priority).
+            std::string badge;
+            ImVec4 badge_color = ui::g_pal.warn;
+            if (node.cycle) { badge = tr("cycle", "环"); badge_color = ui::g_pal.err; }
+            else if (node.invalid) { badge = "!"; badge_color = ui::g_pal.err; }
+            else if (node.unresolved) { badge = "?"; badge_color = unresolved_color; }
+            float badge_w = 0.0f;
+            const float badge_fs = std::max(10.0f, 11.5f * zoom);
+            if (!badge.empty()) {
+                const ImVec2 bts = sm_font->CalcTextSizeA(badge_fs, 1e30f, 0.0f, badge.c_str());
+                badge_w = bts.x + 10.0f * zoom;
+                const float badge_h = badge_fs + 4.0f;
+                const float bx = b.x - 7.0f * zoom - badge_w;
+                const float by = a.y + 6.0f * zoom;
+                dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + badge_w, by + badge_h), ImGui::GetColorU32(ui::alpha(badge_color, 0.18f)), badge_h * 0.5f);
+                dl->AddRect(ImVec2(bx, by), ImVec2(bx + badge_w, by + badge_h), ImGui::GetColorU32(ui::alpha(badge_color, 0.55f)), badge_h * 0.5f);
+                dl->AddText(sm_font, badge_fs, ImVec2(bx + (badge_w - bts.x) * 0.5f, by + (badge_h - bts.y) * 0.5f),
+                            ImGui::GetColorU32(badge_color), badge.c_str());
+            }
+            // Row 1: id (elided to leave room for the badge).
+            const float inner_left = a.x + 13.0f * zoom;
+            const float inner_right = b.x - 8.0f * zoom;
+            const float id_avail = std::max(20.0f, inner_right - inner_left - (badge_w > 0.0f ? badge_w + 5.0f * zoom : 0.0f));
+            const std::string id_shown = ui::elide_tail(node.id, id_avail / zoom, id_font);
+            dl->AddText(id_font, id_base * zoom, ImVec2(inner_left, a.y + 6.0f * zoom), ImGui::GetColorU32(ui::g_pal.text), id_shown.c_str());
+
+            // Row 2: version/kind or state; order index right-aligned.
+            std::string meta;
+            if (node.unresolved) meta = tr("unresolved target", "未解析目标");
+            else {
+                if (!node.version.empty()) meta = node.version;
+                if (!node.kind.empty()) { if (!meta.empty()) meta += " · "; meta += node.kind; }
+                if (node.invalid) meta = std::string(tr("invalid", "无效")) + (meta.empty() ? "" : " · " + meta);
+            }
+            std::string order_txt;
+            if (node.in_order && node.order >= 0) order_txt = "#" + std::to_string(node.order + 1);
+            float order_w = 0.0f;
+            if (!order_txt.empty()) order_w = sm_font->CalcTextSizeA(std::max(10.0f, 11.0f * zoom), 1e30f, 0.0f, order_txt.c_str()).x + 5.0f * zoom;
+            const std::string meta_shown = ui::elide_tail(meta, std::max(20.0f, (inner_right - inner_left - order_w) / zoom), sm_font);
+            ImVec4 meta_color = node.unresolved ? unresolved_color : (node.invalid ? ui::g_pal.err : ui::g_pal.muted);
+            dl->AddText(sm_font, sm_base * zoom, ImVec2(inner_left, a.y + 24.0f * zoom), ImGui::GetColorU32(meta_color), meta_shown.c_str());
+            if (!order_txt.empty()) {
+                const float ofs = std::max(10.0f, 11.0f * zoom);
+                const ImVec2 ots = sm_font->CalcTextSizeA(ofs, 1e30f, 0.0f, order_txt.c_str());
+                dl->AddText(sm_font, ofs, ImVec2(inner_right - ots.x, a.y + 26.0f * zoom), ImGui::GetColorU32(ui::alpha(ui::g_pal.muted, 0.85f)), order_txt.c_str());
+            }
+        }
+    }
+    dl->PopClipRect();
+
+    // ---- tooltips (ImGui popup; not clipped to the canvas) ------------------
+    if (item_hovered && !graph.dragged) {
+        if (graph.hovered_node >= 0 && graph.hovered_node < static_cast<int>(model.nodes.size())) {
+            graph_show_tooltip(graph_node_tooltip(state, graph.hovered_node));
+        } else if (graph.hovered_edge >= 0 && graph.hovered_edge < static_cast<int>(model.edges.size())) {
+            graph_show_tooltip(graph_edge_tooltip(model.edges[static_cast<size_t>(graph.hovered_edge)]));
+        }
+    }
+    ImGui::Dummy(ImVec2(0.0f, 0.0f));
+}
+
+// Load plan tab: table view (existing DepsPanel, unchanged) or dependency graph.
+// The toggle sits on the same toolbar row as the panel's own primary button, so
+// the table layout keeps its original row count/order.
+void draw_load_plan_tab(AppState& state) {
+    const char* table_label = tr("Table", "表格");
+    const char* graph_label = tr("Dependency graph", "依赖图");
+    if (ui::tab_button(table_label, !state.load_plan_graph)) {
+        state.load_plan_graph = false;
+        state.open_deps = false;
+    }
+    ImGui::SameLine(0.0f, 4.0f);
+    if (ui::tab_button(graph_label, state.load_plan_graph)) {
+        state.load_plan_graph = true;
+    }
+    ImGui::SameLine(0.0f, 10.0f);
+    if (!state.load_plan_graph) {
+        state.deps.draw(state.bridge, state.mods, tr);
+        return;
+    }
+    draw_dep_graph_view(state);
+}
+
 // --------------------------------------------------------------------------- release review tab UI
 
 // Join at most `limit` string items; `total` receives the full count so callers
@@ -11141,12 +12353,18 @@ void compute_tab_badges(const AppState& state, TabBadge out[kTabCount]) {
         out[TabCheck].color = errors ? ui::g_pal.err : (warnings ? ui::g_pal.warn : ui::g_pal.ok);
         out[TabCheck].text = (errors + warnings) ? std::to_string(errors + warnings) : "OK";
     }
-    // Load plan: workspace problem count, else OK.
+    // Load plan: workspace problem count, else OK.  When only the graph view ran
+    // (e.g. --graph), reflect its issue counts; the table snapshot wins when both exist.
     if (state.deps.loaded()) {
         const size_t problems = state.deps.problem_count();
         out[TabLoadPlan].show = true;
         out[TabLoadPlan].color = problems ? ui::g_pal.warn : ui::g_pal.ok;
         out[TabLoadPlan].text = problems ? std::to_string(problems) : "OK";
+    } else if (state.graph.attempted && state.graph.model.valid) {
+        const size_t issues = static_cast<size_t>(state.graph.model.error_count + state.graph.model.warning_count);
+        out[TabLoadPlan].show = true;
+        out[TabLoadPlan].color = state.graph.model.error_count ? ui::g_pal.err : (issues ? ui::g_pal.warn : ui::g_pal.ok);
+        out[TabLoadPlan].text = issues ? std::to_string(issues) : "OK";
     }
     // Ports: loaded registry module count.
     if (state.ports_loaded && state.ports_result.is_object() && state.ports_result.contains("modules") && state.ports_result["modules"].is_array()) {
@@ -11288,7 +12506,7 @@ void draw_detail_content(AppState& state) {
             break;
         case TabLoadPlan:
             state.open_deps = false;
-            state.deps.draw(state.bridge, state.mods, tr);
+            draw_load_plan_tab(state);
             if (!state.deps.log.empty()) {
                 append_log(state, state.deps.log);
                 state.deps.log.clear();
@@ -11473,6 +12691,7 @@ void print_usage() {
         "  --self-test          headless check of catalog + snippet insertion + checks/audit/diagnostics + release review + pack/install/launch/builder + ports forms + editor undo/redo + syntax tokenizer (no window; for CI)\n"
         "  --self-test-authoring  read-only template and dependency checks; prints `authoring self-test OK: mods=... ready=... templates=... available=... edges=... problems=...`\n"
         "  --load-plan          check all scanned mods (alias: --deps-report)\n"
+        "  --graph              start Load plan in the dependency-graph view (`rmtool deps --json <workspace>`; implies --tab load-plan)\n"
         "  --check-report       open Check and validate the selected mod\n"
         "  --templates          open the template gallery\n"
         "  --batch SPEC         preview a batch specification without writing a mod\n"
@@ -11602,6 +12821,21 @@ void inject_editor_script(SDL_Window* window, int frame) {
     }
 }
 
+// RM_WB_QA=graph: click the `user` card in the tiers-demo graph (1360x860,
+// --graph --workspace examples/tiers-demo --select lib-a) and verify the click
+// selects `user` in the sidebar (graph node gets the accent border, topbar
+// status becomes "graph selected user").  QA-only, like inject_editor_script.
+void inject_graph_script(SDL_Window* window, int frame) {
+    const char* script = std::getenv("RM_WB_QA");
+    if (!script || std::strcmp(script, "graph") != 0) return;
+    switch (frame) {
+        case 4: push_move(window, 565.0f, 470.0f); break;      // user node card center (tiers-demo, 130%)
+        case 5: push_button(window, 565.0f, 470.0f, true); break;
+        case 6: push_button(window, 565.0f, 470.0f, false); break;
+        default: break;
+    }
+}
+
 }  // namespace qa
 #endif
 
@@ -11646,6 +12880,7 @@ int main(int argc, char** argv) {
     bool file_preview_flag = false;
     bool editor_demo_flag = false;
     bool explicit_tab = false;
+    bool graph_flag = false;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         auto next = [&](std::string& target) {
@@ -11666,6 +12901,10 @@ int main(int argc, char** argv) {
         } else if (arg == "--deps-report" || arg == "--load-plan") {
             state.open_deps = true;
             state.pending_tab = TabLoadPlan;
+        } else if (arg == "--graph") {
+            // Start Load plan in the dependency-graph view (implies --tab load-plan
+            // unless an explicit --tab was given).  Read-only `rmtool deps`.
+            graph_flag = true;
         } else if (arg == "--check-report") {
             state.open_check = true;
             state.pending_tab = TabCheck;
@@ -11776,6 +13015,16 @@ int main(int argc, char** argv) {
         } else {
             std::fprintf(stderr, "rmworkbench: unknown argument '%s' (try --help)\n", arg.c_str());
             return 2;
+        }
+    }
+
+    // --graph: open Load plan in the dependency-graph view; without an explicit
+    // --tab it also opens the Load plan tab (matching `--load-plan`).
+    if (graph_flag) {
+        state.load_plan_graph = true;
+        if (!explicit_tab) {
+            state.active_tab = TabLoadPlan;
+            state.pending_tab = TabLoadPlan;
         }
     }
 
@@ -11921,6 +13170,7 @@ int main(int argc, char** argv) {
         if (fs::is_directory(fs::u8path(state.bridge.relink), ec)) ensure_catalog(state);
     }
     if (state.open_deps) state.deps.report(state.bridge, state.mods);
+    if (state.load_plan_graph && state.active_tab == TabLoadPlan) run_deps_graph(state);
     if (state.open_check && state.selected >= 0) run_check(state);
     if (state.open_locale && state.selected >= 0) {
         if (initial_select.empty()) select_locale_mod(state);
@@ -11937,6 +13187,7 @@ int main(int argc, char** argv) {
     while (!done) {
 #ifdef RM_WB_QA
         qa::inject_editor_script(window, frame);
+        qa::inject_graph_script(window, frame);
 #endif
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
