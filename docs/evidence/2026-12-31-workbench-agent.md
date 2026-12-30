@@ -49,3 +49,10 @@ workbench self-test OK: mods=23 selected=hello-f1 hooks=21 events=23 exports=67 
 - Workbench 只生成配置与只读调用 CLI；实际 MCP 服务由外部客户端运行 `rmtool mcp`；页面不显示密钥/不做 `agent call` 写操作按钮（写工具经外部 Agent + `--allow-write` 或 CLI）。
 - 所有动作同步（`agent manifest/config/call` 各一次子进程）；切根/改开关即时重生成配置；工具表描述截断；`--agent-probe` 会向日志追加 probe 记录（只读）。
 - MCP 服务本体的限制见 `docs/AGENT-INTEGRATION.md` / `2026-12-31-agent-mcp.md`（仅 stdio/`tools` capability、无 progress/cancel/resources/prompts、超时仅杀直接子进程、输出上限、root 非沙箱、本地无认证）。
+
+## 最终验证与 CI（2026-12-31，`288fff5` / `8ed7c63`）
+
+- Workbench Agent 页合并入 `main` 后重建 `.work/build-agent`：`--self-test --ports` rc0、末尾 `... archive=ok archive_sign=ok release_pack=ok index_verify=ok agent=ok`；`--self-test-authoring` `mods=23 ready=21 ... problems=2`；`--self-test-locale`/`--self-test-install` 通过；`--tab 0..15` 全部 rc0；`--tab agent --agent-probe --frames 8 --screenshot` 截图 `docs/evidence/2026-12-31-workbench-agent.png`（1360×860）。
+- 全量 Python：默认 **832 tests OK（49 skipped）**；`MHGUXX_RELINK=<Relink>` **832 OK（0 skipped）**（含 `test_agent_mcp` 89 项）；`git diff --check` 干净。
+- CI（公开仓库 Actions）：`RM Workbench build` `52839289987`（`288fff5`）与 `52840499136`（`8ed7c63`）**ubuntu-latest + windows-latest 均 success**；`RM tools tests` `52840499326` **6/6 success**（832 tests；Windows 清理顺序修复见 `2026-12-31-agent-mcp.md`）。
+- 未验证/限制：未真实 Windows/macOS 桌面点击 Agent 页（Windows CI 构建+自检覆盖）；未在真实 Claude Desktop/Cursor/DeepSeek Harness 会话中粘贴验证（`mcp_client.py --self-check` 24/24、`agent config` 格式与 DSH 文档按客户规范核对）；Workbench 只生成配置与只读调用，不托管 MCP、无取消/进度、`--root` 仅单值；工具表描述截断 190 字符。
