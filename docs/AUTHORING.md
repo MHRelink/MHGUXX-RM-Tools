@@ -18,9 +18,9 @@ Copy the [example](../examples/workshop-kit.json). A batch creates a single Lua 
 
 | 类型 / Type | ID | 专属可选字段 / Optional fields |
 | --- | --- | --- |
-| `item` | 2991–65534 | `icon_type`, `rarity` (0–20), `sell_price`, `max_carry` |
+| `item` | 2991–65534 | `icon_type`, `rarity` (0–20), `sell_price`, `max_carry`；**不接受** `effects`/`traits`（后端 `JsonItemEntry` 无该字段且物品不是装备目标；构建器明确报错，见下文） |
 | `armor` | 1287–65535 | `part` (0–4), `model_id`, `price`, `defense` (0–255), `shop`；可选 `effects`/`traits` 绑定数组（字符串或 `{template\|preset, params?}` 对象；见下文「护石与 RM 内容预设」） |
-| `weapon` | 256–65535 | `weapon_kind`, `model_id`, `price`, `rarity` (1–11), `attack`, `kire_type` (0–163), `kire_level` (0–12), `slots`, `affinity`, `defense` |
+| `weapon` | 256–65535 | `weapon_kind`, `model_id`, `price`, `rarity` (1–11), `attack`, `kire_type` (0–163), `kire_level` (0–12), `slots`, `affinity`, `defense`；可选 `effects`/`traits` 绑定数组（字符串或 `{template\|preset, params?}` 对象；带绑定时经 `mhgu.native_rows` 生成原始 `weapons` 行 + 内联 `weapon_piece` claim/content_meta；见下文） |
 | `style` | 无原生 ID（`style_id` 10–65535 可选，省略自动分配） | `content_key` / `key`（完整键）或字符串 `id` slug（→ `<mod>:style/<slug>`，小写）；不给键时默认 `<mod>:style/<n>`（第 n 个 style 条目，1 起）；`name`, `name_locales`, `description`, `description_locales`, `base`（默认 `guild`；`null`/`""` 省略）, `kinds`（默认 `gs`；`null`/`[]`/`""` 省略=全部）, `art_slots` (0–3), `arts` (0–65535 整数或数组), `style_id` (10–65535) |
 | `style`（`custom: true`） | 原生 style 行（`style_id` 10–65535 **必填**） | 同上键规则；`custom: true`, `controller`（`stock`/`swap_x_a`/`registered`，必填）, `controller_input`（仅 `registered`，`stock`/`swap_x_a`）, `style_id`（必填）, `art_slots`（必填 0–3）, `kinds`（恰好一个 7–11/13–21，默认 `gs`）, `arts`（可选 1–190 去重）, `moves`, `hunter_arts`, `motion_banks`, `sync`（1–3）；`base` 禁止 |
 | `quest` / `map` / `monster` / `recipe` | 无原生整数 ID（`content_id` 0x100–0xffff 可选，省略自动 0x7000–0xffff） | **默认仅元数据**：`name`/`name_locales`/`description`/`description_locales`、`content_id`、`category`/`slot`/`size`/`kind`、`base_id`/`rarity`/`price`/`slots`/`level`/`defense`/`attack`/`duration`/`count`/`grade`/`rank`/`stack`；`recipe` 元数据必填 `kind`（`shop`/`forge`/`upgrade`/`derive`）及可选 `target`/`item`/`price`/`materials`。`map`/`quest`/`recipe` 可带 `native: {…}` 生成原生行（`monster` 原生行不支持）；`recipe` 原生行仅批量（需同批原生武器） |
@@ -134,41 +134,47 @@ mhgu.native_rows({
 - 批量中多个预设条目合并为每个 store 一个 map（`effect_presets`/`trait_presets` 每批各一个；`mhgu.lua` 限制）；同一 store 内预设重名被构建器拒绝（后端 `validate_extras` 也拒绝已注册重名，所以不要复用其他模组的预设名）。预设无 `content_id`/`content_meta`、无展示名/描述；`--id`/`--name`/`--description`/`--meta`/`--native` 均报错。
 - 预设只是注册引用，不会自动附加到装备；绑定方式见下节。`rmtool preset list|show` 是 RM-Tools 的只读代码片段库，**与 RM 内容预设无关**。
 
-### 护甲 `effects` / `traits` 绑定（`armor`）
+### 护甲与原生武器 `effects` / `traits` 绑定（`armor` / `weapon`）
 
-`content new MOD_ID --type armor --id 1401 --name "Helm" [--effects kit:spark,other:fx] [--traits kit:boost,mhgu:bladescale]`，或批量 `{"type":"armor","id":1401,"name":"Helm","effects":[...],"traits":[...]}`。绑定写入原生 `armor` 行的 `effects`/`traits` 数组（`mhgu.equipment` 的 `native` 表原样透传；后端 `ArmorEquipmentJson` → `EffectBindingJson`）：
+`content new MOD_ID --type armor --id 1401 --name "Helm" [--effects kit:spark,other:fx] [--traits kit:boost,mhgu:bladescale]`，或批量 `{"type":"armor",...,"effects":[...],"traits":[...]}`；原生武器同理：`content new MOD_ID --type weapon --id 31001 --name "Bound Edge" [--attack 82,92 --kire-type 1] --effects kit:spark --traits kit:boost,mhgu:bladescale`，或批量 `{"type":"weapon",...,"effects":[...],"traits":[...]}`。
 
+- **护甲**：绑定写入原生 `armor` 行的 `effects`/`traits` 数组（`mhgu.equipment` 的 `native` 表原样透传；后端 `ArmorEquipmentJson` → `EffectBindingJson`，在 GU 护甲表加载时入队，由后端 effect/trait 管理器实例化）。
+- **原生武器**：后端 `NativeWeaponJson`（`runtime/gu/src/equipment/manifest.rs`）同样接受 `effects`/`traits` 数组；自定义 ID ≥256 由 `wide::register` 在 `apply_batch` 期间调用 `bind_weapon(effects, traits)` 绑定。但上游 `mhgu.weapon` 的 `WEAPON_FIELDS`/`native_batch` 不接受/不透传这两个字段，因此带绑定的武器由构建器改为经 `mhgu.native_rows({ weapons = { { weapon = <class>, equipments = { <row> } } } })` 生成**原始原生武器行**：行内 `{id, name, details, price, model_id, rarity, levels, effects?, traits?}` 与 `native_batch` 的 `mhgu.weapon` 行完全一致（`kire_type`→`sharpness_type`、`kire_level`→`sharpness_level`、可选 `slots`/`affinity`/`defense`；`name`/`details` 按 `text()` 规则解析：默认 `zh`，再 `en`、`ja`、`ko`、…）；无绑定的武器仍走原 `mhgu.weapon` 路径，静态输出不变。
+- **原始武器行的兼容副作用**：构建器在 `mhgu.finalize()` 前内联生成 `do ... end` 块复刻 `mhgu.weapon(..., {native=true})` 的 `weapon_piece` claim（`rm.content_claim("weapon_piece", data_id)`，仅当宿主同时提供 `content_claim`+`content_alloc`）与 `rm.content_meta("weapon_piece", data_id, ...)`（字段与 `mhgu.lua` `export_content_meta` 相同；宿主提供 `content_meta` 时写入）；claim 冲突时 `error("<key>: data_id 0x...: ...")` 与 `mhgu.lua` 同形。差异：该武器不是 `mhgu.weapon` 条目，`mhgu.weapon_entry`/`mhgu.get` 不知道它；`mhgu: finalized: N weapon(s)` 只统计 `mhgu.weapon` 条目（原始绑定武器不计入 N）；**`mhgu.recipe(..., {native=true})` 不能以绑定武器为 `target`/`to`**（原生配方只挂到 `mhgu.weapon` 条目；构建器会明确拒绝，把配方目标留在非绑定武器上或手写原始行/配方）。混合批量中原始绑定武器的 claim/`content_meta` 先于 `mhgu.finalize()` 内的普通武器执行。
 - 数组元素可以是字符串或 `{template|preset, params?}` 对象（对象规则同预设：template/preset 互斥必填、`mhgu:` 校验、params 限制；批量 JSON 支持对象，`content new` 的 `--effects`/`--traits` 只接受逗号分隔名字，复杂绑定请用 batch/手写）。
 - 字符串语义按后端 `compile_binding_list`：`effects` 的字符串是 **preset 引用**（`BindingRef::Preset`），不会解析成 `mhgu:*` 模板——所以 `--effects mhgu:particle` 会报错，需要 `effect_preset` 或改用对象 `{template = "mhgu:particle"}`；`traits` 的字符串是 **Auto 简写**（先查 trait 预设，再查模板名），所以 `--traits mhgu:bladescale` 可直接绑定内置特性模板。
-- 同批交叉校验：armor `effects` 引用同批 `trait_preset`、`traits` 引用同批 `effect_preset` 会报错（两个 store 独立，永远无法解析）；外部预设/模板名透传（由其他已加载模组提供）。预设既可在同一批次定义（推荐），也可来自其他模组；缺失提供者时绑定保持 pending 并最终 warning 丢弃，不影响批次注册。
-- 绑定只支持 `armor` 行：`item` 原生行没有 `effects`/`traits` 字段，`mhgu.weapon` 原生路径也不透传这两个字段（`WEAPON_FIELDS` 不允许），故 `--effects`/`--traits` 用于非 `armor` 类型会报错；武器绑定需手写 `mhgu.native_rows` 原始 `weapons` 行或扩展武器 JSON。
-- 限制：无头验证覆盖 JSON 形状、`rmod_check` 0/0 与真实 `mhgu.lua` mock host 的原生批次；护甲 `effects`/`traits` 在 GU 护甲表加载时入队，由后端 effect/trait 管理器实例化（`resolve_with_templates` + `validate_and_compile_params`）；真实游戏内效果/特性行为（内置模板参数、视觉/战斗效果、跨模组提供者加载）未在无头环境验收，先备份存档并查看 `log.txt` 的 `[gu]` 绑定告警。
+- 同批交叉校验（armor 与 weapon 相同）：`effects` 引用同批 `trait_preset`、`traits` 引用同批 `effect_preset` 会报错（两个 store 独立，永远无法解析）；外部预设/模板名透传（由其他已加载模组提供）。预设既可在同一批次定义（推荐），也可来自其他模组；缺失提供者时绑定保持 pending 并最终 warning 丢弃，不影响批次注册。
+- **`item` 不支持绑定（后端 schema 限制）**：`runtime/gu/src/item/manifest.rs` 的 `JsonItemEntry` 使用 `deny_unknown_fields` 且**没有** `effects`/`traits` 字段；物品也不是装备绑定目标（`EquipmentTarget` 仅覆盖武器/护甲部件）。向原生 item 行写 `effects`/`traits` 会被后端拒绝，因此构建器对 `item` 的 `--effects`/`--traits` 或批量 `effects`/`traits` 直接报错并说明原因；请把绑定放到 `armor` 或原生 `weapon` 行（或使用 `effect`/`trait` 元数据声明，不产生绑定行为）。`style`/`quest`/`map`/`monster`/`recipe`/`amulet`/预设类型也不接受 `--effects`/`--traits`。
+- 限制：无头验证覆盖 JSON 形状、`rmod_check` 0/0 与真实 `mhgu.lua` mock host 的原生批次（含 claim/`content_meta`）；护甲与原生武器绑定均由后端 effect/trait 管理器实例化（`resolve_with_templates` + `validate_and_compile_params`）；真实游戏内效果/特性行为（内置模板参数、视觉/战斗效果、跨模组提供者加载）未在无头环境验收，先备份存档并查看 `log.txt` 的 `[gu]` 绑定告警。
 
 ```sh
 # 护石 bundle（--amulet-file 内容即 native 对象）
 python3 -B -m rmtool content new demo-amulet --type amulet --amulet-file amulet.json \
   --dest .work/tutorial/rmtool-out --relink "$RELINK"
 
-# 效果/特性预设（单条）与护甲绑定（单条）
+# 效果/特性预设（单条）与护甲/原生武器绑定（单条）
 python3 -B -m rmtool content new demo-preset --type trait_preset --content-key demo:boost \
   --template mhgu:bladescale --params '{"restore": 8}' \
   --dest .work/tutorial/rmtool-out --relink "$RELINK"
 python3 -B -m rmtool content new demo-armor --type armor --id 1401 --name "Bound Helm" \
   --effects demo:spark --traits mhgu:bladescale \
   --dest .work/tutorial/rmtool-out --relink "$RELINK"
+python3 -B -m rmtool content new demo-bw --type weapon --id 31001 --name "Bound Edge" \
+  --attack 82,92 --kire-type 1 --effects demo:spark --traits mhgu:bladescale \
+  --dest .work/tutorial/rmtool-out --relink "$RELINK"
 
 # 批量：预设 + 护甲绑定同批（合并为一个 mhgu.native_rows）/ 多个 amulet 条目合并
 python3 -B -m rmtool content batch preset-kit.json --out .work/tutorial/rmtool-out --relink "$RELINK"
 ```
 
-验证：`rmod_check` 0 error/0 warning；真实 `mhgu.lua` mock host（Lua 5.5.1 + LuaJIT）验证 `finalize()`、原生 `{"amulets":{...}}` / `{"effect_presets":{...},"trait_presets":{...}}` / 护甲行 `effects`/`traits` 与 `equipment` content_meta（`tests/test_content_amulet.py`、`tests/test_content_presets.py` 可选测试）。真实游戏内护石/效果/特性行为仍未验收；先备份存档并检查 `log.txt` 的 `[rm] register_content <id>: registered (rc=0)`。
+验证：`rmod_check` 0 error/0 warning；真实 `mhgu.lua` mock host（Lua 5.5.1 + LuaJIT）验证 `finalize()`、原生 `{"amulets":{...}}` / `{"effect_presets":{...},"trait_presets":{...}}` / 护甲行与原始武器行 `effects`/`traits`、`equipment`/`weapon_piece` content_meta 与 claim（`tests/test_content_amulet.py`、`tests/test_content_presets.py`、`tests/test_content_bindings.py` 可选测试）。真实游戏内护石/效果/特性行为仍未验收；先备份存档并检查 `log.txt` 的 `[rm] register_content <id>: registered (rc=0)`。
 
 **其它明确不在构建器范围的能力**：
 
 - `controller`：不存在独立控制器行；后端拒绝未绑定控制器（`unbound controller`）。控制器只作为 `custom=true` 风格的 `controller`/`controller_input` 生成（`registered` 时同时提交 `controllers` 行）。
 - 原生 `monster`：见上节（需要物种资源、`template`/`behavior` 或动作图/控制器与资源文件，无法无头验证；只生成元数据）。可玩怪物请手写 `mhgu.native_rows`/原生批次（`docs/RUNTIME-MODS-MONSTERS.md`、`tests/forge_rows.lua`、`tests/lua_monster_mod.lua`）。
 - 模板**实现**（自定义效果/特性提供者）：构建器只生成预设引用；内置 `mhgu:*` 模板始终可用，其他模板需其他模组/原生代码提供。
-- `item` 原生行上的 `effects`/`traits`、`mhgu.weapon` 原生行的 `effects`/`traits`：当前构建器不支持（`item` 行无绑定字段，`mhgu.weapon` helper 不透传）；手写原始 native batch 或 `mhgu.native_rows({weapons=[...]})`。
+- `item` 原生行上的 `effects`/`traits`：后端 `JsonItemEntry` 无该字段且物品不是装备目标，构建器明确拒绝（见上节）；原生武器绑定已支持，但带绑定的武器是原始 `weapons` 行，不能作为 `mhgu.recipe` 原生配方目标（见上节）。
 - `gauge`/`commands`/Lua 回调/`weapon.smithy`/原生 `weapon_type` 独立类别/道具原生行细节：继续手写 `mhgu.*` 或参考 `rmtool preset show content-style-weapon` / `content-recipe-forge` / `examples/forge-bridge`。
 
 ```sh

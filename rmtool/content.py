@@ -78,12 +78,23 @@ Capabilities
   within +-4294967295, table depth < 16).  Presets are registered, not
   applied: bind them from armor ``effects``/``traits`` (same or another mod)
   or hand-written equipment rows.
-* Armor ``effects`` / ``traits`` bindings (``--effects``/``--traits`` or
-  batch ``"effects": [...]``/``"traits": [...]``): emitted inside the native
-  ``armor`` row as ``EffectBindingJson`` arrays.  Bare strings in ``effects``
-  are preset references (``BindingRef::Preset``); bare strings in ``traits``
-  use the backend Auto shorthand (trait preset first, then template name).
-  Detailed ``{template|preset, params?}`` objects are emitted as provided.
+* Armor and native weapon ``effects`` / ``traits`` bindings
+  (``--effects``/``--traits`` or batch ``"effects": [...]``/``"traits": [...]``):
+  emitted as ``EffectBindingJson`` arrays inside the native ``armor`` row or,
+  for native weapons, on a raw ``weapons`` batch group row emitted through
+  ``mhgu.native_rows({ weapons = { { weapon = <class>, equipments = { ... } } } })``.
+  Raw weapon rows are required because upstream ``mhgu.weapon`` rejects
+  ``effects``/``traits`` (``WEAPON_FIELDS``/``native_batch`` do not expose
+  them); the builder mirrors ``native_batch``'s native mapping
+  (``kire_type`` -> ``sharpness_type``, ``kire_level`` -> ``sharpness_level``,
+  optional ``slots``/``affinity``/``defense``, ``name``/``details`` resolved
+  like ``text()``) plus the inline ``weapon_piece`` claim/``content_meta``
+  side effects.  Bare strings in ``effects`` are preset references
+  (``BindingRef::Preset``); bare strings in ``traits`` use the backend Auto
+  shorthand (trait preset first, then template name).  Detailed
+  ``{template|preset, params?}`` objects are emitted as provided.
+  ``item`` bindings are rejected: the GU item manifest has no
+  ``effects``/``traits`` fields and items are not equipment binding targets.
 * Localized names and descriptions: upstream accepts either a plain string or a
   locale table (``name = { en = "...", zh = "..." }``,
   ``description = { ... }``).  ``name_locales`` / ``description_locales`` emit
@@ -139,13 +150,15 @@ metadata), standalone controllers (the backend rejects an unbound controller;
 use ``--controller registered`` on a custom style), template *implementations*
 for custom presets (the backend builtin ``mhgu:*`` templates are always
 available, other providers must come from another mod), effect/trait bindings
-on items/native weapons (only armor rows carry ``effects``/``traits`` through
-``mhgu.equipment``), ``gauge``/``commands``/Lua callbacks and hand-written
-native weapons/armor outside the builder.  See ``docs/ROADMAP.md``.
+on ``item`` rows (the GU item manifest has ``deny_unknown_fields`` and no
+``effects``/``traits``; items are not equipment targets), ``gauge``/
+``commands``/Lua callbacks and hand-written native weapons/armor outside the
+builder.  See ``docs/ROADMAP.md``.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -493,9 +506,13 @@ class Declaration:
     # ``write_mod`` merges fragments from all entries into one call.
     native_rows: tuple[tuple[str, object], ...] = ()
     # Normalized armor ``effects`` / ``traits`` bindings (preset/template name
-    # strings or ``{"template"|"preset": name, "params"?: {...}}`` dicts).
+    # strings or ``{"template"|"preset": name, "params"?: {...}}`` dicts) and
+    # the same bindings on native weapon rows.
     effects: tuple[object, ...] = ()
     traits: tuple[object, ...] = ()
+    # Weapon kind alias for native weapon declarations (needed to emit the
+    # inline ``weapon_piece`` content metadata for raw binding rows).
+    weapon_kind: str | None = None
 
 
 def lua_string(value: str) -> str:
@@ -2005,13 +2022,19 @@ def _normalize_params(label: str, value: object, *, base_depth: int) -> dict[str
     return normalized
 
 
-def _normalize_bindings(kind: str, value: object, *, owner: str) -> tuple[object, ...]:
-    """Validate armor ``effects``/``traits`` bindings (backend ``EffectBindingJson``).
+def _normalize_bindings(kind: str, value: object, *, owner: str, base_depth: int = 5) -> tuple[object, ...]:
+    """Validate armor/weapon ``effects``/``traits`` bindings (backend ``EffectBindingJson``).
 
     A bare string in ``effects`` is a preset reference
     (``BindingRef::Preset``); a bare string in ``traits`` is the Auto shorthand
     (trait preset if registered, otherwise template name).  Detailed objects
     carry exactly one of ``template``/``preset`` plus optional ``params``.
+
+    ``base_depth`` is the nesting depth of the ``params`` object from the batch
+    root (``mhgu.lua`` ``native_json`` asserts tables ``depth < 16``): armor
+    rows are ``batch -> armor -> row -> effects -> binding -> params`` (5),
+    raw weapon rows are ``batch -> weapons -> group -> equipments -> row ->
+    effects -> binding -> params`` (7).
     """
     label = f"{owner}.{kind}"
     if value is None:
@@ -2060,8 +2083,7 @@ def _normalize_bindings(kind: str, value: object, *, owner: str) -> tuple[object
             normalized["preset"] = preset
         params_raw = entry.get("params")
         if params_raw is not None:
-            # batch(0) -> armor(1) -> row(2) -> effects/traits array(3) -> binding(4) -> params(5)
-            normalized["params"] = _normalize_params(f"{item_label}.params", params_raw, base_depth=5)
+            normalized["params"] = _normalize_params(f"{item_label}.params", params_raw, base_depth=base_depth)
         out.append(normalized)
     return tuple(out)
 
@@ -2075,14 +2097,42 @@ def _reject_stray_bundle_args(
     preset: object,
     params: object,
 ) -> None:
-    """Reject armor/preset-only keyword arguments on other bundle/metadata types."""
+    """Reject armor/weapon/preset-only keyword arguments on other bundle/metadata types."""
     if template is not None or preset is not None or params is not None:
         raise ContentError(
             f"--template/--preset/--params are only valid with --type effect_preset or --type trait_preset "
             f"(got --type {ctype})"
         )
     if effects is not None or traits is not None:
-        raise ContentError(f"--effects/--traits are only valid with --type armor (got --type {ctype})")
+        raise ContentError(
+            f"--effects/--traits are only valid with --type armor or --type weapon (got --type {ctype})"
+        )
+
+
+def _check_binding_target_type(ctype: str, effects: object, traits: object) -> None:
+    """Reject ``effects``/``traits`` on types whose native rows cannot carry bindings.
+
+    The GU backend accepts ``EffectBindingJson`` arrays on native weapon rows
+    (``NativeWeaponJson``), armor rows (``ArmorEquipmentJson``) and extended
+    weapon rows (``ExtendedWeaponJson``), and binds them to equipment targets.
+    Item rows (``runtime/gu/src/item/manifest.rs`` ``JsonItemEntry``) have
+    ``deny_unknown_fields`` and **no** ``effects``/``traits`` fields, and items
+    are not equipment binding targets; the builder therefore rejects bindings
+    on ``item`` instead of emitting rows the backend would reject.
+    """
+    if effects is None and traits is None:
+        return
+    if ctype == "item":
+        raise ContentError(
+            "--effects/--traits are not supported for item: the GU item manifest (`runtime/gu/src/item/manifest.rs` "
+            "`JsonItemEntry`) has `deny_unknown_fields` and no `effects`/`traits` fields, and items are not equipment "
+            "binding targets (`EquipmentTarget` covers weapon/armor); bind presets/templates on a native `armor` or "
+            "`weapon` row instead"
+        )
+    if ctype not in ("armor", "weapon"):
+        raise ContentError(
+            f"--effects/--traits are only valid with --type armor or --type weapon (got --type {ctype})"
+        )
 
 
 def _normalize_preset_binding(
@@ -2237,6 +2287,145 @@ def _normalize_amulet_bundle(raw: object, *, label: str = "amulet native") -> di
     return out
 
 
+def _resolved_text(plain: str, locales: Mapping[str, str]) -> str:
+    """Resolve a builder name/description like ``mhgu.lua`` ``text()`` (default locale ``zh``).
+
+    ``mhgu.lua`` resolves locale tables with ``M.locale`` (default ``zh``), then
+    the fallback order ``zh``, ``en``, ``ja``, ``zhT``, ``ko`` and finally any
+    string value.  Builder locale keys are ``en, es, zh, ko, ja, fr, de, ru``;
+    the builder picks the first present in the deterministic order ``zh``,
+    ``en``, ``ja``, ``ko``, then the remaining builder locales.  Native rows
+    (and the inline ``weapon_piece`` metadata) store this single resolved
+    string, mirroring the upstream native-row helpers exactly.
+    """
+    if not locales:
+        return plain
+    for lang in ("zh", "en", "ja", "ko", "fr", "de", "es", "ru"):
+        value = locales.get(lang)
+        if value:
+            return value
+    return plain or next(iter(locales.values()))
+
+
+def _weapon_native_level(row: Mapping[str, int]) -> dict[str, int]:
+    """Map one builder weapon level row to the raw ``NativeWeaponLevelJson`` keys.
+
+    Mirrors ``mhgu.lua`` ``native_batch``: copy the stat row and rename
+    ``kire_type``/``kire_level`` to the native ``sharpness_type``/
+    ``sharpness_level``; optional ``slots``/``affinity``/``defense`` survive.
+    """
+    out: dict[str, int] = {"attack": row["attack"], "sharpness_type": row["kire_type"]}
+    if "kire_level" in row:
+        out["sharpness_level"] = row["kire_level"]
+    if "slots" in row:
+        out["slots"] = row["slots"]
+    if "affinity" in row:
+        out["affinity"] = row["affinity"]
+    if "defense" in row:
+        out["defense"] = row["defense"]
+    return out
+
+
+def _weapon_raw_group(
+    *,
+    data_id: int,
+    name: tuple[str, dict[str, str]],
+    description: tuple[str, dict[str, str]],
+    price: int,
+    model_id: int,
+    rarity: int,
+    weapon_kind: str,
+    levels: list[dict[str, int]],
+    effects: tuple[object, ...],
+    traits: tuple[object, ...],
+) -> dict[str, object]:
+    """Build one raw ``weapons`` batch group for a bound native weapon.
+
+    The row mirrors what ``mhgu.lua`` ``native_batch`` emits for
+    ``mhgu.weapon(..., { native = true })`` (same keys/values) plus the
+    ``effects``/``traits`` arrays accepted by the GU backend
+    ``NativeWeaponJson`` (``runtime/gu/src/equipment/manifest.rs``).
+    """
+    name_text = _resolved_text(*name)
+    details_text = _resolved_text(*description) or name_text
+    row: dict[str, object] = {
+        "id": data_id,
+        "name": name_text,
+        "details": details_text,
+        "price": price,
+        "model_id": model_id,
+        "rarity": rarity,
+        "levels": [_weapon_native_level(level) for level in levels],
+    }
+    if effects:
+        row["effects"] = list(effects)
+    if traits:
+        row["traits"] = list(traits)
+    return {"weapon": WEAPON_KIND_IDS[weapon_kind] - 7, "equipments": [row]}
+
+
+def _weapon_binding_claim_lua(entry: Declaration) -> str:
+    """Render the inline ``weapon_piece`` claim + ``content_meta`` for a raw binding weapon row.
+
+    Native weapons emitted through ``mhgu.weapon(..., { native = true })`` get
+    ``rm.content_claim("weapon_piece", data_id)`` in ``apply_weapons`` and a
+    ``weapon_piece`` content metadata record in ``export_content_meta``.  A
+    weapon carrying ``effects``/``traits`` bindings bypasses ``mhgu.weapon``
+    (``WEAPON_FIELDS``/``native_batch`` do not expose those fields) and is
+    emitted as a raw ``weapons`` row via ``mhgu.native_rows``; this block
+    replicates the same claim + metadata with the same fields and host
+    conditions (``content_meta`` is written even when the host lacks
+    ``content_claim``/``content_alloc``, like ``mhgu.lua`` does for explicit
+    ``data_id``).
+    """
+    data_id = entry.native_id
+    if data_id is None:  # pragma: no cover - internal shape
+        raise ContentError(f"internal: native weapon {entry.key!r} has no data_id")
+    kind = WEAPON_KIND_IDS.get(entry.weapon_kind or "", 0)
+    name_text = _resolved_text(*entry.name)
+    meta = json.dumps(
+        {
+            "id": entry.key,
+            "name": name_text,
+            "piece_id": data_id,
+            "kind": kind,
+            "base_id": 1,
+            "icon_slot": None,
+            "style": None,
+            "obtain_box": False,
+            "box_level": 1,
+            "obtain": None,
+            "instance": None,
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    hex_id = f"0x{data_id:x}"
+    return "\n".join(
+        [
+            f"-- Native weapon `{entry.key}`: raw `weapons` row with effects/traits bindings (upstream `mhgu.weapon`",
+            "-- does not expose effects/traits). Replicate the `weapon_piece` claim/content_meta side effects that",
+            "-- `mhgu.weapon(..., { native = true })` performs in `apply_weapons`/`export_content_meta`.",
+            "do",
+            f"    local data_id = {data_id}",
+            '    local host_ids = type(rm.content_claim) == "function" and type(rm.content_alloc) == "function"',
+            "    if host_ids then",
+            '        local ok, err = rm.content_claim("weapon_piece", data_id)',
+            f"        if not ok then error({lua_string(f'{entry.key}: data_id {hex_id}: ')} .. tostring(err), 0) end",
+            "    end",
+            '    if type(rm.content_meta) == "function" then',
+            f'        local ok, err = rm.content_meta("weapon_piece", data_id, {lua_string(meta)})',
+            "        if ok then",
+            f'            rm.log("info", "mhgu: content meta set for weapon_piece {hex_id}")',
+            "        else",
+            '            rm.log("error", "mhgu: content meta failed: " .. tostring(err))',
+            "        end",
+            "    end",
+            "end",
+        ]
+    )
+
+
 def _native_rows_lua(rows: Sequence[tuple[str, object]]) -> str:
     """Render one deterministic ``mhgu.native_rows({...})`` call for amulet/preset fragments."""
     lines = ["mhgu.native_rows({"]
@@ -2259,6 +2448,23 @@ def _native_rows_lua(rows: Sequence[tuple[str, object]]) -> str:
             lines.append(f"    {key} = {{")
             for name, binding in payload.items():
                 lines.append(f"        {_lua_key(str(name))} = {_lua_value(binding)},")
+            lines.append("    },")
+        elif key == "weapons":
+            if isinstance(payload, (str, bytes, bytearray, Mapping)) or not isinstance(payload, Sequence):
+                raise ContentError("internal: weapons native_rows payload must be an array of groups")
+            lines.append("    weapons = {")
+            for group in payload:
+                if not isinstance(group, Mapping):  # pragma: no cover - internal shape
+                    raise ContentError("internal: weapons native_rows group must be an object")
+                rows_value = group.get("equipments")
+                if isinstance(rows_value, (str, bytes, bytearray, Mapping)) or not isinstance(rows_value, Sequence):
+                    raise ContentError("internal: weapons native_rows group needs an equipments array")
+                lines.append("        {")
+                lines.append(f"            weapon = {int(group['weapon'])},")
+                lines.append("            equipments = {")
+                lines.extend(f"                {_lua_value(row)}," for row in rows_value)
+                lines.append("            },")
+                lines.append("        },")
             lines.append("    },")
         else:  # pragma: no cover - internal shape
             raise ContentError(f"internal: unsupported native_rows key {key!r}")
@@ -2303,7 +2509,7 @@ def _preset_chain_errors(section: str, presets: Mapping[str, object], other: Map
 
 
 def validate_native_bundle(entries: Sequence[Declaration]) -> tuple[tuple[str, object], ...]:
-    """Merge amulet/preset ``native_rows`` fragments and validate cross-entry references.
+    """Merge amulet/preset/raw-weapon ``native_rows`` fragments and validate cross-entry references.
 
     ``mhgu.lua`` accepts at most one ``amulets``/``effect_presets``/
     ``trait_presets`` object per finalized batch, so multiple batch entries are
@@ -2311,13 +2517,17 @@ def validate_native_bundle(entries: Sequence[Declaration]) -> tuple[tuple[str, o
     ``slot_pools`` (duplicate tier IDs are rejected, mirroring backend
     ``validate_extras``), presets merge into one map per store (duplicate names
     are rejected).  Also checks preset chains (cycles, max depth 8, cross-store
-    references) and armor ``effects``/``traits`` references against presets
-    declared in the same batch (effect and trait stores are separate).
+    references) and armor/weapon ``effects``/``traits`` references against
+    presets declared in the same batch (effect and trait stores are separate).
+    Native weapons carrying ``effects``/``traits`` bindings contribute raw
+    ``weapons`` groups (one per weapon); their IDs must be unique in the batch.
     """
     amulet_bundles: list[tuple[str, Mapping[str, object]]] = []
     preset_maps: dict[str, dict[str, object]] = {"effect_presets": {}, "trait_presets": {}}
     preset_owner: dict[tuple[str, str], str] = {}
     tier_owner: dict[int, str] = {}
+    weapon_groups: list[dict[str, object]] = []
+    weapon_owner: dict[int, str] = {}
     for entry in entries:
         for key, payload in entry.native_rows:
             if key == "amulets":
@@ -2347,9 +2557,30 @@ def validate_native_bundle(entries: Sequence[Declaration]) -> tuple[tuple[str, o
                         )
                     preset_owner[(key, name)] = entry.key
                     preset_maps[key][name] = binding
+            elif key == "weapons":
+                if isinstance(payload, (str, bytes, bytearray, Mapping)) or not isinstance(payload, Sequence):
+                    raise ContentError(f"{entry.key}: internal: weapons native_rows payload must be an array of groups")
+                for group in payload:
+                    if not isinstance(group, Mapping):  # pragma: no cover - internal shape
+                        raise ContentError(f"{entry.key}: internal: weapons native_rows group must be an object")
+                    equipments = group.get("equipments")
+                    if isinstance(equipments, (str, bytes, bytearray, Mapping)) or not isinstance(equipments, Sequence):
+                        raise ContentError(f"{entry.key}: internal: weapons group needs an equipments array")
+                    for row in equipments:
+                        if not isinstance(row, Mapping) or "id" not in row:  # pragma: no cover - internal shape
+                            raise ContentError(f"{entry.key}: internal: raw weapon row needs a numeric id")
+                        weapon_id = int(row["id"])
+                        first = weapon_owner.setdefault(weapon_id, entry.key)
+                        if first != entry.key:
+                            raise ContentError(
+                                f"duplicate native weapon id {weapon_id}: declared by {first!r} and {entry.key!r}"
+                            )
+                    weapon_groups.append(dict(group))
             else:  # pragma: no cover - internal shape
                 raise ContentError(f"{entry.key}: internal: unsupported native_rows key {key!r}")
     rows: list[tuple[str, object]] = []
+    if weapon_groups:
+        rows.append(("weapons", weapon_groups))
     if amulet_bundles:
         merged: dict[str, list[object]] = {section: [] for section in AMULET_SECTION_FIELDS}
         for _owner, payload in amulet_bundles:
@@ -2365,16 +2596,16 @@ def validate_native_bundle(entries: Sequence[Declaration]) -> tuple[tuple[str, o
     errors += _preset_chain_errors(
         "trait_presets", preset_maps["trait_presets"], preset_maps["effect_presets"], "effect_presets"
     )
-    # Armor bindings: a same-batch reference to the other store can never resolve
-    # (BindingRef::Preset / Auto resolve only within their own store).
+    # Armor/weapon bindings: a same-batch reference to the other store can never
+    # resolve (BindingRef::Preset / Auto resolve only within their own store).
     effect_map = preset_maps["effect_presets"]
     trait_map = preset_maps["trait_presets"]
     for entry in entries:
-        if entry.ctype != "armor":
+        if entry.ctype not in ("armor", "weapon"):
             continue
         for kind, bindings in (("effects", entry.effects), ("traits", entry.traits)):
             for index, binding in enumerate(bindings, 1):
-                label = f"armor {entry.key!r}: {kind}[{index}]"
+                label = f"{entry.ctype} {entry.key!r}: {kind}[{index}]"
                 ref: str | None = None
                 other: dict[str, object]
                 other_section: str
@@ -2855,10 +3086,20 @@ def validate_recipe_refs(entry: Declaration, catalog: Mapping[str, Declaration])
         check_key(field, ref, {"weapon"}, "a weapon")
         return catalog.get(ref)
 
+    def check_binding_target(field: str, weapon_entry: Declaration | None) -> None:
+        if weapon_entry is not None and (weapon_entry.effects or weapon_entry.traits):
+            raise ContentError(
+                f"{entry.key}: {field} '{weapon_entry.key}' has effects/traits bindings and is emitted as a raw "
+                "native weapon row through mhgu.native_rows; mhgu.lua native recipes can only attach to "
+                "mhgu.weapon(...) entries — keep native recipe targets/to on a non-binding weapon entry or "
+                "hand-write the raw weapon row/recipe"
+            )
+
     if recipe.native:
         target_entry = check_native_weapon("recipe target", recipe.target)
         if target_entry is None:
             raise ContentError(f"{entry.key}: native recipe requires target (a native weapon content key in this mod)")
+        check_binding_target("recipe target", target_entry)
         if recipe.level is not None:
             levels = target_entry.level_count or 0
             if recipe.kind == "upgrade":
@@ -2873,8 +3114,7 @@ def validate_recipe_refs(entry: Declaration, catalog: Mapping[str, Declaration])
                         f"{entry.key}: derive level {recipe.level} out of range 1..{levels} "
                         f"for target weapon '{recipe.target}' with {levels} level(s)"
                     )
-        if recipe.to is not None:
-            check_native_weapon("recipe.to", recipe.to)
+        check_binding_target("recipe.to", check_native_weapon("recipe.to", recipe.to))
         for index, (item, _qty) in enumerate(recipe.materials, 1):
             if isinstance(item, str):
                 target = catalog.get(item)
@@ -3294,7 +3534,7 @@ def _build_readme(
             )
     elif level_summary:
         declared.append(level_summary)
-    if ctype == "armor" and (effects or traits):
+    if ctype in ("armor", "weapon") and (effects or traits):
         def _binding_line(kind: str, bindings: tuple[object, ...]) -> str:
             shown: list[str] = []
             for binding in bindings:
@@ -3312,15 +3552,18 @@ def _build_readme(
                     shown.append("{" + text + "}")
             return ", ".join(shown)
 
+        target_word = "Armor" if ctype == "armor" else "Native weapon"
+        effects_field = "`native.effects`" if ctype == "armor" else "raw `weapons` row `effects`"
+        traits_field = "`native.traits`" if ctype == "armor" else "raw `weapons` row `traits`"
         if effects:
             declared.append(
-                "- Armor effect bindings (`native.effects`): "
+                f"- {target_word} effect bindings ({effects_field}): "
                 + _binding_line("effects", effects)
                 + " (bare strings are preset references; detailed objects carry template/preset + params)."
             )
         if traits:
             declared.append(
-                "- Armor trait bindings (`native.traits`): "
+                f"- {target_word} trait bindings ({traits_field}): "
                 + _binding_line("traits", traits)
                 + " (bare strings use the Auto shorthand: trait preset first, then template name)."
             )
@@ -3597,6 +3840,33 @@ def _build_readme(
                 "  binding with a warning instead of failing the batch. Real in-game effect/trait behavior is not verified\n"
                 "  headlessly; test on a save copy and check `log.txt` for `[gu]` binding warnings."
             )
+        if ctype == "weapon" and (effects or traits):
+            notes.append(
+                "- Native weapon effect/trait bindings: emitted on a raw native `weapons` group row through\n"
+                "  `mhgu.native_rows({ weapons = { { weapon = <class>, equipments = { { id, name, details, price, model_id,\n"
+                "  rarity, levels, effects, traits } } } } })` instead of `mhgu.weapon(..., { native = true })`, because\n"
+                "  upstream `WEAPON_FIELDS`/`native_batch` do not expose `effects`/`traits`. The GU backend\n"
+                "  `NativeWeaponJson` (`runtime/gu/src/equipment/manifest.rs`) accepts the same `EffectBindingJson` arrays\n"
+                "  as armor; custom IDs >= 256 are registered by `wide::register`, which calls `bind_weapon(effects,\n"
+                "  traits)` during batch apply (so bindings are instantiated before the armor table load hook). A bare\n"
+                "  string in `effects` is a preset reference (`BindingRef::Preset`); a bare string in `traits` is the Auto\n"
+                "  shorthand (trait preset first, then template name). Presets must be registered in the same batch or by\n"
+                "  another loaded mod; builtin `mhgu:*` templates are always available; missing providers/bad params drop\n"
+                "  that binding with a warning instead of failing the batch.\n"
+                "- Raw binding weapon side effects: the builder replicates `mhgu.weapon(..., { native = true })`'s\n"
+                "  `weapon_piece` content ID claim (`rm.content_claim(\"weapon_piece\", data_id)` when the host provides\n"
+                "  claim+alloc) and `rm.content_meta(\"weapon_piece\", data_id, ...)` record inline (same fields: id, name,\n"
+                "  piece_id, kind, base_id, icon_slot, style, obtain_box, box_level, obtain, instance), before\n"
+                "  `mhgu.finalize()`. The row is not an `mhgu.weapon` entry, so `mhgu.weapon_entry`/`mhgu.get` do not know\n"
+                "  it and `mhgu.recipe(..., { native = true })` cannot target it (native recipe targets/`to` must stay on\n"
+                "  non-binding weapon entries; the builder rejects targeting a binding weapon). `name`/`details` are\n"
+                "  resolved like `mhgu.lua` `text()` (default `zh`, then `en`, `ja`, `ko`, ...). The `mhgu: finalized:\n"
+                "  N weapon(s)` log line counts only `mhgu.weapon` entries (raw binding weapons are not included in N;\n"
+                "  their claims/content_meta are emitted inline before `mhgu.finalize()`).\n"
+                "- Real in-game effect/trait behavior (builtin template params, visuals/combat effects, provider loading) is\n"
+                "  not verified headlessly; test on a save copy and check `log.txt` for `[rm] register_content <id>:\n"
+                "  registered (rc=0)` and `[gu]` binding warnings."
+            )
 
     return (
         f"# {mod_display}\n\n"
@@ -3788,8 +4058,7 @@ def declaration(
         raise ContentError(
             "--template/--preset/--params are only valid with --type effect_preset or --type trait_preset"
         )
-    if (effects is not None or traits is not None) and ctype != "armor":
-        raise ContentError("--effects/--traits are only valid with --type armor")
+    _check_binding_target_type(ctype, effects, traits)
     if ctype not in CONTENT_TYPES:
         raise ContentError("--type must be one of: " + ", ".join(BUILDER_TYPES))
     if custom and ctype != STYLE_TYPE:
@@ -3811,6 +4080,10 @@ def declaration(
     level_summary: str | None = None
     level_note: str | None = None
     weapon_level_count: int | None = None
+    effect_bindings: tuple[object, ...] = ()
+    trait_bindings: tuple[object, ...] = ()
+    native_rows: tuple[tuple[str, object], ...] = ()
+    weapon_kind_v: str | None = None
 
     if ctype == "item":
         native_id_v = _require_int("id", native_id, 2991, 65534)
@@ -3894,17 +4167,37 @@ def declaration(
                 if "kire_level" in row:
                     _require_int("kire-level", row["kire_level"], 0, 12)
         weapon_level_count = len(weapon_levels)
-        body = _weapon_lua(
-            key,
-            name=name_info,
-            description=description_info,
-            data_id=native_id_v,
-            weapon_kind=weapon_kind,
-            model_id=model_v,
-            price=price_v,
-            rarity=rarity_v,
-            levels=weapon_levels,
-        )
+        weapon_kind_v = weapon_kind
+        effect_bindings = _normalize_bindings("effects", effects, owner="weapon", base_depth=7)
+        trait_bindings = _normalize_bindings("traits", traits, owner="weapon", base_depth=7)
+        raw_binding_row = bool(effect_bindings or trait_bindings)
+        if raw_binding_row:
+            group = _weapon_raw_group(
+                data_id=native_id_v,
+                name=name_info,
+                description=description_info,
+                price=price_v,
+                model_id=model_v,
+                rarity=rarity_v,
+                weapon_kind=weapon_kind,
+                levels=weapon_levels,
+                effects=effect_bindings,
+                traits=trait_bindings,
+            )
+            native_rows = (("weapons", (group,)),)
+            body = _native_rows_lua(native_rows)
+        else:
+            body = _weapon_lua(
+                key,
+                name=name_info,
+                description=description_info,
+                data_id=native_id_v,
+                weapon_kind=weapon_kind,
+                model_id=model_v,
+                price=price_v,
+                rarity=rarity_v,
+                levels=weapon_levels,
+            )
         level_fields = ["attack", "kire_type"] + [
             field
             for field in ("kire_level", "slots", "affinity", "defense")
@@ -3915,13 +4208,26 @@ def declaration(
             + ", ".join(f"`{field}`" for field in level_fields)
             + " (optional stats appear only when provided)."
         )
-        level_note = (
-            "- Weapon `levels` follow upstream `mhgu.weapon`: `attack` and `kire_type` per level, plus optional\n"
-            "  `kire_level`, `slots`, `affinity` and `defense`. At registration `mhgu.lua` maps `kire_type`/`kire_level`\n"
-            "  to the native `sharpness_type`/`sharpness_level` keys. Upstream GU native limits (enforced at registration,\n"
-            "  not by `rmod_check`): rarity 1..11, `kire_level <= 12`, `kire_type < 164` without an exact sharpness table,\n"
-            "  `defense <= 255`, and 1..255 levels; builder validation uses the mhgu metadata ranges (e.g. `kire_level` 0..20)."
-        )
+        if raw_binding_row:
+            level_note = (
+                "- This native weapon carries `effects`/`traits` bindings, so it is emitted as a raw `weapons` batch\n"
+                "  row through `mhgu.native_rows({ weapons = { { weapon = <class>, equipments = { ... } } } })` instead of\n"
+                "  `mhgu.weapon(..., { native = true })` (upstream `WEAPON_FIELDS`/`native_batch` do not expose those\n"
+                "  fields). The builder applies the same mapping as `mhgu.lua` `native_batch`: `kire_type` ->\n"
+                "  `sharpness_type`, `kire_level` -> `sharpness_level`, optional `slots`/`affinity`/`defense`; `name`/\n"
+                "  `details` are resolved like `mhgu.lua` `text()` (default `zh`, then `en`, `ja`, `ko`, ...). Upstream GU\n"
+                "  native limits (enforced at registration, not by `rmod_check`): rarity 1..11, `kire_level <= 12`,\n"
+                "  `kire_type < 164` without an exact sharpness table, `defense <= 255`, and 1..255 levels; builder\n"
+                "  validation uses the mhgu metadata ranges (e.g. `kire_level` 0..20)."
+            )
+        else:
+            level_note = (
+                "- Weapon `levels` follow upstream `mhgu.weapon`: `attack` and `kire_type` per level, plus optional\n"
+                "  `kire_level`, `slots`, `affinity` and `defense`. At registration `mhgu.lua` maps `kire_type`/`kire_level`\n"
+                "  to the native `sharpness_type`/`sharpness_level` keys. Upstream GU native limits (enforced at registration,\n"
+                "  not by `rmod_check`): rarity 1..11, `kire_level <= 12`, `kire_type < 164` without an exact sharpness table,\n"
+                "  `defense <= 255`, and 1..255 levels; builder validation uses the mhgu metadata ranges (e.g. `kire_level` 0..20)."
+            )
     else:
         # Style declaration: static (non-custom) metadata or custom=true native row.
         base_arg = base
@@ -3955,8 +4261,10 @@ def declaration(
     return Declaration(ctype, native_id_v, key, body, name_info, description_info,
                        level_summary, level_note, part_v, armor_series, style=style_info,
                        level_count=weapon_level_count,
-                       effects=effect_bindings if ctype == "armor" else (),
-                       traits=trait_bindings if ctype == "armor" else ())
+                       effects=effect_bindings,
+                       traits=trait_bindings,
+                       native_rows=native_rows,
+                       weapon_kind=weapon_kind_v)
 
 
 def write_mod(
@@ -4032,9 +4340,20 @@ def write_mod(
             "-- effect/trait presets: registered through mhgu.native_rows(...); presets only store template/preset "
             "references (builtin mhgu:* templates or providers from other mods).\n"
         )
+    if any(entry.ctype == "weapon" and entry.native_rows for entry in entries):
+        header += (
+            "-- native weapons with effects/traits bindings are emitted as raw `weapons` rows through "
+            "mhgu.native_rows(...) instead of mhgu.weapon(...); the builder replicates the weapon_piece "
+            "claim/content_meta inline (upstream WEAPON_FIELDS/native_batch do not expose effects/traits).\n"
+        )
     blocks = [entry.lua for entry in entries if not entry.native_rows]
     if merged_rows:
         blocks.append(_native_rows_lua(merged_rows))
+    blocks.extend(
+        _weapon_binding_claim_lua(entry)
+        for entry in entries
+        if entry.ctype == "weapon" and entry.native_rows
+    )
     main_lua = (
         header
         + "local mhgu = assert(load(rm.asset_read('lib/mhgu.lua')))()\n\n"
@@ -4085,6 +4404,16 @@ def write_mod(
                 ref = binding.get(ref_key, "?") if isinstance(binding, Mapping) else "?"
                 return label + (
                     f" (native `{section}` preset; {ref_key} `{ref}`; merged into one `mhgu.native_rows` call)"
+                )
+            if entry.ctype == "weapon" and (entry.effects or entry.traits):
+                extra = []
+                if entry.effects:
+                    extra.append(f"{len(entry.effects)} effect binding(s)")
+                if entry.traits:
+                    extra.append(f"{len(entry.traits)} trait binding(s)")
+                return label + (
+                    f" (native raw weapon row; {', '.join(extra)}; emitted via `mhgu.native_rows` with inline "
+                    "weapon_piece claim/content_meta)"
                 )
             if entry.mode == "metadata":
                 return label + " (metadata-only; no native row)"
@@ -4299,15 +4628,18 @@ def create_content_mod(
             ``{tiers?, skill_pools?, slot_pools?}`` (tier ``id`` 11..255;
             skill pool 0..7 with all four fields; slot pool 0..3 with exactly
             four ``probs`` summing <= 100; at least one non-empty section).
-        effects: ``armor`` only: effect bindings array emitted inside the
-            native armor row.  Items are preset name strings (backend
-            ``BindingRef::Preset``; bare strings cannot name builtin
-            ``mhgu:*`` templates — use preset entries or detailed objects) or
-            ``{template|preset, params?}`` objects.
-        traits: ``armor`` only: trait bindings array emitted inside the native
-            armor row.  Bare strings use the backend Auto shorthand (trait
-            preset if registered, otherwise template name, including builtin
-            ``mhgu:*`` trait templates); detailed objects as for ``effects``.
+        effects: ``armor`` or ``weapon`` only (``item`` is rejected: the GU
+            item manifest has no ``effects``/``traits`` fields and items are
+            not equipment targets): effect bindings array emitted inside the
+            native armor row or the raw native weapon row.  Items are preset
+            name strings (backend ``BindingRef::Preset``; bare strings cannot
+            name builtin ``mhgu:*`` templates — use preset entries or detailed
+            objects) or ``{template|preset, params?}`` objects.
+        traits: ``armor`` or ``weapon`` only: trait bindings array emitted
+            inside the native armor row or raw native weapon row.  Bare
+            strings use the backend Auto shorthand (trait preset if
+            registered, otherwise template name, including builtin ``mhgu:*``
+            trait templates); detailed objects as for ``effects``.
         template: ``effect_preset``/``trait_preset``: provider template name
             (mutually exclusive with ``preset``); ``mhgu:*`` names must be a
             known builtin template for the matching store.
@@ -4408,6 +4740,16 @@ def create_content_mod(
         ref = binding.get(ref_key, "?") if isinstance(binding, Mapping) else "?"
         print(
             f"created {out} ({entry.ctype} preset content mod; name={entry.key}, {ref_key}={ref})"
+        )
+    elif entry.ctype == "weapon" and entry.native_rows:
+        extra = []
+        if entry.effects:
+            extra.append(f"{len(entry.effects)} effect binding(s)")
+        if entry.traits:
+            extra.append(f"{len(entry.traits)} trait binding(s)")
+        print(
+            f"created {out} (weapon content mod with bindings; key={entry.key}, native id={entry.native_id}, "
+            f"{', '.join(extra)}, raw native row via mhgu.native_rows)"
         )
     else:
         print(f"created {out} ({entry.ctype} content mod; key={entry.key}, native id={entry.native_id})")
