@@ -21,6 +21,7 @@
 #include <sstream>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -163,7 +164,93 @@ enum TabId : int {
     TabRun = 11,
     TabDiagnostics = 12,
     TabRelease = 13,
-    kTabCount = 14,
+    TabCoexist = 14,
+    kTabCount = 15,
+};
+
+// Cross-mod workspace overview (Diagnostics > Workspace overview).  One row per
+// `mod.ini` found by the workspace scan / `rmtool list --json`; each command
+// source keeps its own ran/ok/error state so the UI can distinguish "clean"
+// from "not checked" and "command failed" (truthful partial state).
+struct OverviewRow {
+    std::string path;
+    std::string id;
+    std::string kind;
+    std::string name;
+    bool check_ran = false;
+    bool check_failed = false;
+    int check_errors = 0;
+    int check_warnings = 0;
+    bool audit_ran = false;
+    bool audit_failed = false;
+    std::string audit_risk;
+    int audit_errors = 0;
+    int audit_warnings = 0;
+    int audit_hits = 0;
+    bool deps_ran = false;
+    bool deps_failed = false;
+    int deps_edges = 0;
+    int deps_conflicts = 0;       // hard [conflicts]
+    int deps_soft_conflicts = 0;  // [soft_conflicts], advisory only
+    int deps_advisories = 0;      // [recommends] / [suggests]
+    int deps_issues = 0;
+    int deps_issue_errors = 0;
+    int deps_issue_warnings = 0;
+};
+
+struct OverviewState {
+    bool ran = false;
+    bool partial = false;      // some source failed, rows were truncated or missed
+    bool truncated = false;    // more mods than kOverviewMaxMods
+    std::string root;
+    std::string generated_at;
+    int mods_total = 0;
+    int mods_checked = 0;
+    bool list_ok = false;
+    bool check_ok = false;
+    bool audit_ok = false;
+    bool deps_ok = false;
+    bool coexist_ok = false;
+    bool check_skipped = false;
+    bool audit_skipped = false;
+    bool deps_skipped = false;
+    int list_code = 0;
+    int check_code = 0;
+    int audit_code = 0;
+    int deps_code = 0;
+    int coexist_code = 0;
+    std::string list_error;
+    std::string check_error;
+    std::string audit_error;
+    std::string deps_error;
+    std::string coexist_error;
+    int check_errors = 0;
+    int check_warnings = 0;
+    int check_mod_errors = 0;
+    int check_mod_warnings = 0;
+    int audit_high = 0;
+    int audit_medium = 0;
+    int audit_low = 0;
+    int audit_unknown = 0;
+    int audit_errors = 0;
+    int audit_warnings = 0;
+    int audit_hits = 0;
+    int deps_mods = 0;
+    int deps_edges = 0;
+    int deps_conflicts = 0;
+    int deps_soft_conflicts = 0;
+    int deps_advisories = 0;
+    int deps_issues = 0;
+    int deps_errors = 0;
+    int deps_warnings = 0;
+    int deps_unattributed = 0;
+    bool deps_issue_ok = true;
+    bool coexist_both_present = false;
+    int coexist_rm = 0;
+    int coexist_forge = 0;
+    int coexist_legacy = 0;
+    int coexist_warnings = 0;
+    std::vector<OverviewRow> rows;
 };
 
 struct AppState {
@@ -209,6 +296,19 @@ struct AppState {
     bool deps_ran = false;
     bool deps_available = true;
     std::string deps_error;
+    // Coexist read-only scan tab (TabCoexist; recommended root = workspace).
+    json coexist_result;
+    bool coexist_ran = false;
+    bool coexist_available = true;
+    std::string coexist_error;
+    std::string coexist_output;
+    std::string coexist_root;
+    int coexist_exit_code = -1;
+    // Cross-mod overview (Diagnostics > Workspace overview) and sub-page state:
+    // 0 = workspace overview, 1 = selected mod diagnostics.
+    OverviewState overview;
+    int diag_page = 1;
+    bool diag_overview_force = false;  // one-shot: select Diagnostics > Workspace overview (e.g. --overview)
     json release_result;
     bool release_ran = false;
     bool release_available = true;
@@ -321,6 +421,19 @@ struct AppState {
     std::string builder_weapon_kind = "gs";
     std::string builder_attack = "82";
     std::string builder_kire_type = "1";
+    // New single-form fields (CLI content new): localized name/description
+    // (`LANG=TEXT` entries separated by ';'), optional weapon per-level lists,
+    // and style fields.  Defaults match the CLI defaults / legacy behavior.
+    std::string builder_name_locales;
+    std::string builder_description_locales;
+    std::string builder_kire_level;
+    std::string builder_slots;
+    std::string builder_affinity;
+    std::string builder_style_base = "guild";
+    std::string builder_style_kinds = "gs";
+    std::string builder_style_art_slots;
+    std::string builder_style_arts;
+    std::string builder_style_id;
     std::string builder_output;
     bool auto_refresh_log = true;
     double last_log_refresh = 0.0;
@@ -826,6 +939,16 @@ void load_manifest(AppState& state) {
 
 void scan_mods(AppState& state) {
     state.deps = {};
+    // A workspace (re)scan invalidates the read-only coexist scan and the
+    // cross-mod overview snapshot: both are tied to the workspace root/paths.
+    state.coexist_ran = false;
+    state.coexist_result = json();
+    state.coexist_available = true;
+    state.coexist_error.clear();
+    state.coexist_output.clear();
+    state.coexist_root.clear();
+    state.coexist_exit_code = -1;
+    state.overview = OverviewState{};
     state.mods.clear();
     state.selected = -1;
     std::error_code ec;
@@ -1077,6 +1200,15 @@ const json& json_field(const json& object, const char* key) {
 size_t json_array_size(const json& object, const char* key) {
     const json& value = json_field(object, key);
     return value.is_array() ? value.size() : 0;
+}
+
+// Array field accessor that never throws: returns a shared empty array when the
+// key is missing/not an array (used by the read-only coexist/overview renderers
+// and self-test).
+const json& json_array_field(const json& object, const char* key) {
+    static const json empty = json::array();
+    if (!object.is_object() || !object.contains(key) || !object[key].is_array()) return empty;
+    return object[key];
 }
 
 // run_rmtool_json() reports invalid JSON as "invalid JSON from ...: <exception>
@@ -2585,26 +2717,109 @@ void run_ports_form_validate(AppState& state, const char* action) {
     run_ports_custom(state);
 }
 
-void run_content_builder(AppState& state) {
+// --------------------------------------------------------------------------- builder fields (locale / multi-level / style)
+
+// Parse `LANG=TEXT` entries separated by ';' for --name-locale /
+// --description-locale.  The CLI validates the language key (en/es/zh/ko/ja/
+// fr/de/ru) and non-empty text and reports its own errors; here we only split
+// entries and reject entries without a non-empty `LANG=` prefix so malformed
+// input surfaces a clear builder error before spawning the CLI.
+bool parse_locale_list(const char* flag, const std::string& raw, std::vector<std::string>& out, std::string& error) {
+    out.clear();
+    error.clear();
+    const std::string text = trim_copy(raw);
+    if (text.empty()) return true;
+    size_t start = 0;
+    while (start <= text.size()) {
+        const size_t sep = text.find(';', start);
+        const std::string item = trim_copy(text.substr(start, sep == std::string::npos ? std::string::npos : sep - start));
+        if (!item.empty()) {
+            const size_t eq = item.find('=');
+            if (eq == std::string::npos || trim_copy(item.substr(0, eq)).empty()) {
+                error = std::string("--") + flag + " entry must be LANG=TEXT: '" + item + "'";
+                out.clear();
+                return false;
+            }
+            out.push_back(item);
+        }
+        if (sep == std::string::npos) break;
+        start = sep + 1;
+    }
+    return true;
+}
+
+// Pure argv builder for `rmtool --relink R content new ...` (asserted by
+// --self-test).  Legacy item/armor/weapon invocations keep the original flag
+// order and defaults; new options are appended only when set:
+//  - weapon: --kire-level, --slots, --affinity (comma lists; --attack /
+//    --kire-type / --defense already accept comma lists and pass through)
+//  - style: --base / --kinds (always passed so an explicit empty value keeps
+//    the CLI's "omit base" / "all kinds" meaning), --art-slots, --arts,
+//    --style-id; --id is omitted (styles have no native integer ID)
+//  - localization: repeated --name-locale / --description-locale entries
+bool build_content_builder_args(const AppState& state, const std::vector<std::string>& name_locales,
+                                const std::vector<std::string>& description_locales, std::vector<std::string>& args,
+                                std::string& error) {
+    args.clear();
+    error.clear();
+    const std::string type = trim_copy(state.builder_type);
     if (state.bridge.relink.empty()) {
-        state.status = "relink path not set";
-        append_log(state, "[builder] set the Relink path first");
-        return;
+        error = "relink path not set";
+        return false;
     }
-    if (state.builder_mod_id.empty() || state.builder_native_id.empty() || state.builder_name.empty()) {
-        state.status = "builder fields missing";
-        append_log(state, "[builder] mod id, native id and name are required");
-        return;
+    if (type != "item" && type != "armor" && type != "weapon" && type != "style") {
+        error = "--type must be item, armor, weapon or style: '" + type + "'";
+        return false;
     }
-    std::vector<std::string> args = {"--relink", state.bridge.relink, "content", "new", state.builder_mod_id,
-                                     "--type", state.builder_type, "--id", state.builder_native_id,
-                                     "--name", state.builder_name, "--dest", abs_from_cwd(state.builder_dest).u8string(),
-                                     "--icon-type", state.builder_icon_type, "--rarity", state.builder_rarity,
-                                     "--sell-price", state.builder_sell_price, "--max-carry", state.builder_max_carry,
-                                     "--part", state.builder_part, "--model-id", state.builder_model_id,
-                                     "--price", state.builder_price, "--defense", state.builder_defense,
-                                     "--weapon-kind", state.builder_weapon_kind, "--attack", state.builder_attack,
-                                     "--kire-type", state.builder_kire_type};
+    const bool style = type == "style";
+    const bool weapon = type == "weapon";
+    const std::string mod_id = trim_copy(state.builder_mod_id);
+    const std::string native_id = trim_copy(state.builder_native_id);
+    if (mod_id.empty()) {
+        error = "mod id is required";
+        return false;
+    }
+    if (!style && native_id.empty()) {
+        error = "native id is required for item/armor/weapon content";
+        return false;
+    }
+    if (trim_copy(state.builder_name).empty() && name_locales.empty()) {
+        error = "name (or at least one --name-locale entry) is required";
+        return false;
+    }
+    args = {"--relink", state.bridge.relink, "content", "new", mod_id, "--type", type};
+    if (!style) {
+        args.push_back("--id");
+        args.push_back(native_id);
+    }
+    if (!state.builder_name.empty()) {
+        args.push_back("--name");
+        args.push_back(state.builder_name);
+    }
+    args.push_back("--dest");
+    args.push_back(abs_from_cwd(state.builder_dest).u8string());
+    args.push_back("--icon-type");
+    args.push_back(state.builder_icon_type);
+    args.push_back("--rarity");
+    args.push_back(state.builder_rarity);
+    args.push_back("--sell-price");
+    args.push_back(state.builder_sell_price);
+    args.push_back("--max-carry");
+    args.push_back(state.builder_max_carry);
+    args.push_back("--part");
+    args.push_back(state.builder_part);
+    args.push_back("--model-id");
+    args.push_back(state.builder_model_id);
+    args.push_back("--price");
+    args.push_back(state.builder_price);
+    args.push_back("--defense");
+    args.push_back(state.builder_defense);
+    args.push_back("--weapon-kind");
+    args.push_back(state.builder_weapon_kind);
+    args.push_back("--attack");
+    args.push_back(state.builder_attack);
+    args.push_back("--kire-type");
+    args.push_back(state.builder_kire_type);
     if (!state.builder_description.empty()) {
         args.push_back("--description");
         args.push_back(state.builder_description);
@@ -2613,18 +2828,626 @@ void run_content_builder(AppState& state) {
         args.push_back("--content-key");
         args.push_back(state.builder_content_key);
     }
+    if (weapon) {
+        const std::pair<const char*, const std::string*> optional[] = {
+            {"--kire-level", &state.builder_kire_level},
+            {"--slots", &state.builder_slots},
+            {"--affinity", &state.builder_affinity},
+        };
+        for (const auto& [flag, value] : optional) {
+            const std::string trimmed = trim_copy(*value);
+            if (trimmed.empty()) continue;
+            args.push_back(flag);
+            args.push_back(trimmed);
+        }
+    }
+    if (style) {
+        // Always pass base/kinds: an empty base means "omit base" and empty
+        // kinds means "all kinds" in the CLI; omitting them would silently
+        // fall back to the CLI defaults (guild / gs).
+        args.push_back("--base");
+        args.push_back(trim_copy(state.builder_style_base));
+        args.push_back("--kinds");
+        args.push_back(trim_copy(state.builder_style_kinds));
+        const std::pair<const char*, const std::string*> optional[] = {
+            {"--art-slots", &state.builder_style_art_slots},
+            {"--arts", &state.builder_style_arts},
+            {"--style-id", &state.builder_style_id},
+        };
+        for (const auto& [flag, value] : optional) {
+            const std::string trimmed = trim_copy(*value);
+            if (trimmed.empty()) continue;
+            args.push_back(flag);
+            args.push_back(trimmed);
+        }
+    }
+    for (const std::string& entry : name_locales) {
+        args.push_back("--name-locale");
+        args.push_back(entry);
+    }
+    for (const std::string& entry : description_locales) {
+        args.push_back("--description-locale");
+        args.push_back(entry);
+    }
+    return true;
+}
+
+bool run_content_builder(AppState& state) {
+    if (state.bridge.relink.empty()) {
+        state.status = "relink path not set";
+        append_log(state, "[builder] set the Relink path first");
+        return false;
+    }
+    std::vector<std::string> name_locales;
+    std::vector<std::string> description_locales;
+    std::string error;
+    if (!parse_locale_list("name-locale", state.builder_name_locales, name_locales, error) ||
+        !parse_locale_list("description-locale", state.builder_description_locales, description_locales, error)) {
+        state.status = "builder fields invalid";
+        state.builder_output = "builder validation failed: " + error;
+        append_log(state, "[builder] " + error);
+        return false;
+    }
+    const bool style = trim_copy(state.builder_type) == "style";
+    if (trim_copy(state.builder_mod_id).empty() || (!style && trim_copy(state.builder_native_id).empty()) ||
+        (trim_copy(state.builder_name).empty() && name_locales.empty())) {
+        state.status = "builder fields missing";
+        append_log(state, style ? "[builder] mod id and name (or --name-locale) are required"
+                                : "[builder] mod id, native id and name (or --name-locale) are required");
+        return false;
+    }
+    std::vector<std::string> args;
+    if (!build_content_builder_args(state, name_locales, description_locales, args, error)) {
+        state.status = "builder fields invalid";
+        state.builder_output = "builder validation failed: " + error;
+        append_log(state, "[builder] " + error);
+        return false;
+    }
     std::string output;
     int code = -1;
-    std::string error;
-    if (!rmwb::run_rmtool(state.bridge, args, output, code, error)) {
+    std::string run_error;
+    if (!rmwb::run_rmtool(state.bridge, args, output, code, run_error)) {
         state.status = "builder failed to start";
-        state.builder_output = error;
-        append_log(state, "[builder] " + error);
-        return;
+        state.builder_output = run_error;
+        append_log(state, "[builder] " + run_error);
+        return false;
     }
     state.builder_output = output;
     state.status = code == 0 ? "content builder OK" : "content builder failed";
     append_log(state, "[builder] rc=" + std::to_string(code) + "\n" + clip_output(output, 1200));
+    return code == 0;
+}
+
+// Prefill the single-entry Builder with a demo entry for screenshots/demos
+// (`--builder-demo item|armor|weapon|style`).  Pure UI state only: nothing is
+// generated or written until the user clicks Generate content mod.
+bool apply_builder_demo(AppState& state, const std::string& kind) {
+    if (kind == "item") {
+        state.builder_type = "item";
+        state.builder_mod_id = "demo-item";
+        state.builder_native_id = "5301";
+        state.builder_name = "Demo Item";
+        state.builder_name_locales = "zh=演示道具";
+        state.builder_description = "Demo item generated from the Workbench builder";
+        state.builder_description_locales = "zh=由工作台构建器生成的演示道具";
+        state.builder_icon_type = "20";
+        state.builder_rarity = "2";
+        state.builder_sell_price = "3";
+        state.builder_max_carry = "10";
+    } else if (kind == "armor") {
+        state.builder_type = "armor";
+        state.builder_mod_id = "demo-armor";
+        state.builder_native_id = "1401";
+        state.builder_name = "Demo Armor";
+        state.builder_name_locales = "zh=演示防具";
+        state.builder_description = "Demo armor with three defense levels";
+        state.builder_description_locales = "zh=带三级防御的演示防具";
+        state.builder_part = "0";
+        state.builder_model_id = "1";
+        state.builder_price = "180";
+        state.builder_defense = "12,20,30";
+    } else if (kind == "weapon") {
+        state.builder_type = "weapon";
+        state.builder_mod_id = "demo-weapon";
+        state.builder_native_id = "31001";
+        state.builder_name = "Demo Weapon";
+        state.builder_name_locales = "zh=演示武器";
+        state.builder_description = "Demo weapon with two upgrade levels";
+        state.builder_description_locales = "zh=带两级强化的演示武器";
+        state.builder_weapon_kind = "gs";
+        state.builder_attack = "82,100";
+        state.builder_kire_type = "1,2";
+        state.builder_kire_level = "0,1";
+        state.builder_slots = "1,2";
+        state.builder_affinity = "0,10";
+        state.builder_defense = "12,20";
+        state.builder_model_id = "1";
+        state.builder_price = "180";
+        state.builder_rarity = "2";
+    } else if (kind == "style") {
+        state.builder_type = "style";
+        state.builder_mod_id = "demo-style";
+        state.builder_native_id.clear();
+        state.builder_name = "Demo Style";
+        state.builder_name_locales = "zh=演示风格";
+        state.builder_description = "Demo striker style for great sword and long sword";
+        state.builder_description_locales = "zh=适用于大剑与太刀的演示勇者风格";
+        state.builder_style_base = "striker";
+        state.builder_style_kinds = "gs,ls";
+        state.builder_style_art_slots = "2";
+        state.builder_style_arts = "1,2";
+        state.builder_style_id = "123";
+    } else {
+        return false;
+    }
+    state.pending_tab = TabBuilder;
+    state.open_builder.clear();
+    return true;
+}
+
+// --------------------------------------------------------------------------- coexist scan + cross-mod workspace overview
+
+// Normalize a path for comparison (absolute, lexically normal, generic UTF-8).
+// Workspace-scan paths and CLI JSON targets may be relative; resolve both
+// against the same cwd so relative/absolute spellings still compare equal.
+std::string comparison_path(const std::string& raw) {
+    if (raw.empty()) return {};
+    std::error_code ec;
+    fs::path path = fs::u8path(raw);
+    if (path.is_relative()) path = fs::current_path(ec) / path;
+    return path.lexically_normal().generic_u8string();
+}
+
+bool same_path(const std::string& a, const std::string& b) {
+    if (a.empty() || b.empty()) return false;
+    if (a == b) return true;
+    const std::string na = comparison_path(a);
+    const std::string nb = comparison_path(b);
+    return !na.empty() && na == nb;
+}
+
+// Known legacy mhgu-sdk content plugin NRO basenames (mirror of
+// rmtool.coexist.LEGACY_SDK_NRO_NAMES).  The CLI already emits the advisory
+// warning; this helper only flags the artifact row and picks the legacy card.
+bool is_legacy_sdk_nro(const std::string& path) {
+    std::string name = fs::u8path(path).filename().u8string();
+    std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return name == "mhgu-sdk.nro" || name == "mhgu_sdk_runtime.nro";
+}
+
+bool coexist_warning_is_legacy(const std::string& warning) {
+    return warning.find("legacy mhgu-sdk") != std::string::npos || warning.find("mhgu-sdk.nro") != std::string::npos ||
+           warning.find("mhgu_sdk_runtime.nro") != std::string::npos;
+}
+
+// Run `rmtool coexist --json <root>`.  Fatal errors (exit 2) print
+// `rmtool: error: ...` on stderr *and* a JSON error report on stdout, and the
+// bridge merges both streams; parse_cli_json() accepts either pure JSON or
+// "error line + JSON".  Returns true when a JSON report was parsed (even if
+// `ok` is false); `output` keeps the raw merged text for error display.
+bool fetch_coexist_report(const rmwb::BridgeOptions& bridge, const std::string& root, json& result, int& exit_code,
+                          std::string& output, std::string& error) {
+    result = json();
+    exit_code = 0;
+    output.clear();
+    error.clear();
+    if (!rmwb::run_rmtool(bridge, {"coexist", "--json", root}, output, exit_code, error)) {
+        error = error.empty() ? "failed to run rmtool coexist" : error;
+        return false;
+    }
+    if (!parse_cli_json(output, result)) {
+        error = "invalid JSON from rmtool coexist";
+        if (!output.empty()) error += "\n--- output ---\n" + output;
+        result = json();
+        return false;
+    }
+    return true;
+}
+
+// Read-only workspace coexistence scan for the Coexist tab (no writes; the
+// existing CLI only reports presence/warnings).
+bool run_coexist_scan(AppState& state) {
+    state.coexist_ran = true;
+    state.coexist_result = json();
+    state.coexist_error.clear();
+    state.coexist_output.clear();
+    state.coexist_available = true;
+    state.coexist_exit_code = -1;
+    state.coexist_root = state.workspace;
+    const std::string root = trim_copy(state.workspace);
+    json result;
+    int code = 0;
+    std::string output;
+    std::string error;
+    if (!fetch_coexist_report(state.bridge, root, result, code, output, error)) {
+        state.coexist_available = !cli_command_missing(error);
+        state.coexist_error = cli_error_summary(error);
+        state.coexist_output = clip_output(output.empty() ? error : output, 4000);
+        state.status = state.coexist_available ? "coexist scan failed" : "coexist unavailable";
+        append_log(state, std::string("[coexist] ") + (state.coexist_available ? "" : "command unavailable: ") + clip_output(error, 800));
+        return false;
+    }
+    state.coexist_result = result;
+    state.coexist_exit_code = code;
+    state.coexist_output = clip_output(output, 4000);
+    const bool ok = json_bool(result, "ok", false);
+    if (!ok) {
+        state.coexist_error = cli_json_error(result, output, "coexist scan failed");
+        state.status = "coexist scan failed";
+        append_log(state, "[coexist] scan failed (rc=" + std::to_string(code) + "): " + state.coexist_error);
+        return false;
+    }
+    const int rm_count = result.contains("rm") && result["rm"].is_object() ? static_cast<int>(json_array_size(result["rm"], "mods")) : 0;
+    const int forge_count =
+        result.contains("forge") && result["forge"].is_object() ? static_cast<int>(json_array_size(result["forge"], "artifacts")) : 0;
+    const bool both = json_bool(result, "both_present", false);
+    const size_t warnings = json_array_size(result, "warnings");
+    state.status = "coexist scan OK";
+    append_log(state, "[coexist] read-only scan root=" + root + " rm=" + std::to_string(rm_count) + " forge=" + std::to_string(forge_count) +
+                           " both_present=" + (both ? "true" : "false") + " warnings=" + std::to_string(warnings));
+    return true;
+}
+
+// Cross-mod overview (Diagnostics > Workspace overview).  Five existing CLI
+// commands, one subprocess each regardless of mod count: `list --json` for
+// id/kind/name (+ any mods beyond the bounded workspace scan), one batched
+// `check --json MOD...`, one batched `audit --json MOD...`, one workspace
+// `deps --json ROOT`, and one `coexist --json ROOT`.  `check`/`audit` are
+// capped at kOverviewMaxMods mods (rows beyond the cap stay "not checked" and
+// the summary is marked partial); per-source failures/missing results are
+// tracked separately so the UI never reports a failed source as OK.
+constexpr size_t kOverviewMaxMods = 250;
+
+bool run_workspace_overview(AppState& state) {
+    OverviewState& ov = state.overview;
+    ov = OverviewState{};
+    ov.ran = true;
+    ov.root = state.workspace;
+    ov.generated_at = timestamp_now();
+    const std::string root = trim_copy(state.workspace);
+    std::error_code ec;
+    if (root.empty() || !fs::is_directory(fs::u8path(root), ec)) {
+        const std::string missing = "workspace not found: " + state.workspace;
+        ov.list_error = ov.check_error = ov.audit_error = ov.deps_error = ov.coexist_error = missing;
+        ov.check_skipped = ov.audit_skipped = ov.deps_skipped = true;
+        ov.partial = true;
+        state.status = "overview failed";
+        append_log(state, "[overview] " + missing);
+        return false;
+    }
+
+    // --- rows: bounded workspace scan first (sidebar order), then `rmtool
+    // list` overlays id/kind/name and contributes any mods the scan missed.
+    std::map<std::string, size_t> row_by_path;
+    auto add_row = [&](const std::string& path, const ModRowInfo& info) -> size_t {
+        const std::string key = comparison_path(path);
+        auto it = row_by_path.find(key);
+        if (it != row_by_path.end()) return it->second;
+        OverviewRow row;
+        row.path = path;
+        row.id = info.id;
+        row.kind = info.kind;
+        row.name = info.name;
+        ov.rows.push_back(row);
+        const size_t index = ov.rows.size() - 1;
+        row_by_path[key] = index;
+        return index;
+    };
+    for (const std::string& path : state.mods) add_row(path, mod_row_info(path));
+    {
+        json list_result;
+        int code = 0;
+        std::string error;
+        bool ok = rmwb::run_rmtool_json(state.bridge, {"list", "--json", root}, list_result, code, error);
+        if (ok && !(list_result.is_object() && list_result.contains("mods") && list_result["mods"].is_array())) {
+            ok = false;
+            error = "invalid list report: missing mods array";
+        }
+        ov.list_code = code;
+        if (ok) {
+            ov.list_ok = true;
+            for (const auto& mod : list_result["mods"]) {
+                if (!mod.is_object()) continue;
+                std::string dir = json_string(mod, "directory");
+                if (dir.empty()) dir = json_string(mod, "path");
+                if (dir.empty()) continue;
+                size_t index;
+                auto it = row_by_path.find(comparison_path(dir));
+                if (it == row_by_path.end()) {
+                    ModRowInfo fallback;
+                    fallback.id = json_string(mod, "id", fs::u8path(dir).filename().u8string());
+                    fallback.kind = json_string(mod, "kind");
+                    fallback.name = json_string(mod, "name");
+                    index = add_row(dir, fallback);
+                } else {
+                    index = it->second;
+                }
+                OverviewRow& row = ov.rows[index];
+                const std::string id = json_string(mod, "id");
+                const std::string kind = json_string(mod, "kind");
+                const std::string name = json_string(mod, "name");
+                if (!id.empty()) row.id = id;
+                if (!kind.empty()) row.kind = kind;
+                if (!name.empty()) row.name = name;
+            }
+        } else {
+            ov.list_error = cli_error_summary(error);
+        }
+    }
+
+    ov.mods_total = static_cast<int>(ov.rows.size());
+    std::vector<size_t> batch;
+    for (size_t i = 0; i < ov.rows.size() && i < kOverviewMaxMods; ++i) batch.push_back(i);
+    ov.mods_checked = static_cast<int>(batch.size());
+    ov.truncated = ov.rows.size() > batch.size();
+    std::vector<std::string> batch_paths;
+    batch_paths.reserve(batch.size());
+    for (size_t index : batch) batch_paths.push_back(ov.rows[index].path);
+    auto find_row_for = [&](const std::string& path, const std::string& id, size_t& out) -> bool {
+        if (!path.empty()) {
+            auto it = row_by_path.find(comparison_path(path));
+            if (it != row_by_path.end()) {
+                out = it->second;
+                return true;
+            }
+            for (size_t i = 0; i < ov.rows.size(); ++i) {
+                if (same_path(ov.rows[i].path, path)) {
+                    out = i;
+                    return true;
+                }
+            }
+        }
+        if (!id.empty()) {
+            for (size_t i = 0; i < ov.rows.size(); ++i) {
+                if (ov.rows[i].id == id) {
+                    out = i;
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    // --- check: one `rmtool check --json <mods...>` batch
+    if (!batch_paths.empty()) {
+        std::vector<std::string> args = {"check", "--json"};
+        args.insert(args.end(), batch_paths.begin(), batch_paths.end());
+        json result;
+        int code = 0;
+        std::string error;
+        bool ok = rmwb::run_rmtool_json(state.bridge, args, result, code, error);
+        if (ok && !(result.is_object() && result.contains("results") && result["results"].is_array())) {
+            ok = false;
+            error = "invalid check report: missing results array";
+        }
+        ov.check_code = code;
+        if (ok) {
+            ov.check_ok = true;
+            std::vector<bool> matched(ov.rows.size(), false);
+            for (const auto& entry : result["results"]) {
+                if (!entry.is_object()) continue;
+                size_t index = 0;
+                if (!find_row_for(json_string(entry, "target"), std::string(), index)) continue;
+                matched[index] = true;
+                OverviewRow& row = ov.rows[index];
+                row.check_ran = true;
+                row.check_errors = static_cast<int>(json_array_size(entry, "errors"));
+                row.check_warnings = static_cast<int>(json_array_size(entry, "warnings"));
+            }
+            for (size_t index : batch) {
+                if (matched[index]) continue;
+                ov.rows[index].check_failed = true;
+                ov.partial = true;
+            }
+            for (const auto& row : ov.rows) {
+                if (!row.check_ran) continue;
+                ov.check_errors += row.check_errors;
+                ov.check_warnings += row.check_warnings;
+                if (row.check_errors > 0) ++ov.check_mod_errors;
+                if (row.check_warnings > 0) ++ov.check_mod_warnings;
+            }
+        } else {
+            ov.check_error = cli_error_summary(error);
+            for (size_t index : batch) ov.rows[index].check_failed = true;
+        }
+    } else {
+        ov.check_skipped = true;
+    }
+
+    // --- audit: one `rmtool audit --json <mods...>` batch (JSON array)
+    if (!batch_paths.empty()) {
+        std::vector<std::string> args = {"audit", "--json"};
+        args.insert(args.end(), batch_paths.begin(), batch_paths.end());
+        json result;
+        int code = 0;
+        std::string error;
+        bool ok = rmwb::run_rmtool_json(state.bridge, args, result, code, error);
+        if (ok && !result.is_array()) {
+            ok = false;
+            error = "invalid audit report: expected an array";
+        }
+        ov.audit_code = code;
+        if (ok) {
+            ov.audit_ok = true;
+            std::vector<bool> matched(ov.rows.size(), false);
+            for (const auto& entry : result) {
+                if (!entry.is_object()) continue;
+                size_t index = 0;
+                if (!find_row_for(json_string(entry, "dir"), json_string(entry, "id"), index)) continue;
+                matched[index] = true;
+                OverviewRow& row = ov.rows[index];
+                row.audit_ran = true;
+                row.audit_risk = json_string(entry, "risk");
+                row.audit_errors = static_cast<int>(json_array_size(entry, "errors"));
+                row.audit_warnings = static_cast<int>(json_array_size(entry, "warnings"));
+                int hits = 0;
+                if (entry.contains("hits") && entry["hits"].is_object()) {
+                    for (auto sev = entry["hits"].begin(); sev != entry["hits"].end(); ++sev) {
+                        if (!sev.value().is_object()) continue;
+                        for (auto cat = sev.value().begin(); cat != sev.value().end(); ++cat) {
+                            if (cat.value().is_array()) hits += static_cast<int>(cat.value().size());
+                        }
+                    }
+                }
+                row.audit_hits = hits;
+            }
+            for (size_t index : batch) {
+                if (matched[index]) continue;
+                ov.rows[index].audit_failed = true;
+                ov.partial = true;
+            }
+            for (const auto& row : ov.rows) {
+                if (!row.audit_ran) continue;
+                if (row.audit_risk == "high") ++ov.audit_high;
+                else if (row.audit_risk == "medium") ++ov.audit_medium;
+                else if (row.audit_risk == "low") ++ov.audit_low;
+                else ++ov.audit_unknown;
+                ov.audit_errors += row.audit_errors;
+                ov.audit_warnings += row.audit_warnings;
+                ov.audit_hits += row.audit_hits;
+            }
+        } else {
+            ov.audit_error = cli_error_summary(error);
+            for (size_t index : batch) ov.rows[index].audit_failed = true;
+        }
+    } else {
+        ov.audit_skipped = true;
+    }
+
+    // --- deps: one `rmtool deps --json <workspace>` report; attribute
+    // edges/conflicts/advisories/issues to every row they mention (from/to or
+    // mod/peer).  Issues with no matching row are counted as unattributed.
+    if (!batch_paths.empty()) {
+        json result;
+        int code = 0;
+        std::string error;
+        bool ok = rmwb::run_rmtool_json(state.bridge, {"deps", root, "--json"}, result, code, error);
+        if (ok && !(result.is_object() && result.contains("mods") && result["mods"].is_array() && result.contains("edges") &&
+                    result["edges"].is_array())) {
+            ok = false;
+            error = "invalid deps report: missing mods/edges arrays";
+        }
+        ov.deps_code = code;
+        if (ok) {
+            ov.deps_ok = true;
+            ov.deps_issue_ok = json_bool(result, "ok", false);
+            ov.deps_mods = static_cast<int>(json_array_size(result, "mods"));
+            std::map<std::string, size_t> row_by_id;
+            for (size_t i = 0; i < ov.rows.size(); ++i) {
+                if (!ov.rows[i].id.empty()) row_by_id.emplace(ov.rows[i].id, i);
+            }
+            // Attribute one deps item to every distinct row it mentions; returns
+            // false when none of from/to/mod/peer matches a known row.
+            auto bump_rows = [&](const json& item, auto&& fn) -> bool {
+                std::vector<size_t> seen;
+                for (const char* key : {"from", "to", "mod", "peer"}) {
+                    const std::string id = json_string(item, key);
+                    if (id.empty()) continue;
+                    auto it = row_by_id.find(id);
+                    if (it == row_by_id.end()) continue;
+                    if (std::find(seen.begin(), seen.end(), it->second) != seen.end()) continue;
+                    seen.push_back(it->second);
+                    fn(ov.rows[it->second]);
+                }
+                return !seen.empty();
+            };
+            auto each_object = [&](const char* key, auto&& fn) {
+                if (!result.contains(key) || !result[key].is_array()) return;
+                for (const auto& item : result[key]) {
+                    if (item.is_object()) fn(item);
+                }
+            };
+            each_object("edges", [&](const json& item) {
+                ov.deps_edges += 1;
+                bump_rows(item, [](OverviewRow& row) { row.deps_edges += 1; });
+            });
+            each_object("conflicts", [&](const json& item) {
+                ov.deps_conflicts += 1;
+                bump_rows(item, [](OverviewRow& row) { row.deps_conflicts += 1; });
+            });
+            each_object("soft_conflicts", [&](const json& item) {
+                ov.deps_soft_conflicts += 1;
+                bump_rows(item, [](OverviewRow& row) { row.deps_soft_conflicts += 1; });
+            });
+            each_object("advisories", [&](const json& item) {
+                ov.deps_advisories += 1;
+                bump_rows(item, [](OverviewRow& row) { row.deps_advisories += 1; });
+            });
+            each_object("issues", [&](const json& item) {
+                ov.deps_issues += 1;
+                const std::string severity = json_string(item, "severity", "error");
+                if (severity == "error") ov.deps_errors += 1;
+                else ov.deps_warnings += 1;
+                const bool attributed = bump_rows(item, [&](OverviewRow& row) {
+                    row.deps_issues += 1;
+                    if (severity == "error") row.deps_issue_errors += 1;
+                    else row.deps_issue_warnings += 1;
+                });
+                if (!attributed) ++ov.deps_unattributed;
+            });
+            for (auto& row : ov.rows) row.deps_ran = true;
+        } else {
+            ov.deps_error = cli_error_summary(error);
+            for (size_t index : batch) ov.rows[index].deps_failed = true;
+        }
+    } else {
+        ov.deps_skipped = true;
+    }
+
+    // --- coexist: read-only workspace scan summary
+    {
+        json result;
+        int code = 0;
+        std::string output;
+        std::string error;
+        if (fetch_coexist_report(state.bridge, root, result, code, output, error)) {
+            ov.coexist_code = code;
+            if (json_bool(result, "ok", false)) {
+                ov.coexist_ok = true;
+                ov.coexist_both_present = json_bool(result, "both_present", false);
+                ov.coexist_rm = result.contains("rm") && result["rm"].is_object() ? static_cast<int>(json_array_size(result["rm"], "mods")) : 0;
+                ov.coexist_forge =
+                    result.contains("forge") && result["forge"].is_object() ? static_cast<int>(json_array_size(result["forge"], "artifacts")) : 0;
+                ov.coexist_warnings = static_cast<int>(json_array_size(result, "warnings"));
+                if (result.contains("forge") && result["forge"].is_object() && result["forge"].contains("artifacts") &&
+                    result["forge"]["artifacts"].is_array()) {
+                    for (const auto& artifact : result["forge"]["artifacts"]) {
+                        if (artifact.is_object() && is_legacy_sdk_nro(json_string(artifact, "path"))) ++ov.coexist_legacy;
+                    }
+                }
+            } else {
+                ov.coexist_error = cli_json_error(result, output, "coexist scan failed");
+            }
+        } else {
+            ov.coexist_error = cli_command_missing(error) ? "coexist command unavailable" : cli_error_summary(error);
+        }
+    }
+
+    ov.partial = ov.partial || ov.truncated || !ov.list_ok || (!ov.check_ok && !ov.check_skipped) ||
+                 (!ov.audit_ok && !ov.audit_skipped) || (!ov.deps_ok && !ov.deps_skipped) || !ov.coexist_ok;
+    const int ok_sources = (ov.list_ok ? 1 : 0) + ((ov.check_ok || ov.check_skipped) ? 1 : 0) +
+                           ((ov.audit_ok || ov.audit_skipped) ? 1 : 0) + ((ov.deps_ok || ov.deps_skipped) ? 1 : 0) +
+                           (ov.coexist_ok ? 1 : 0);
+    state.status = ov.partial ? (ok_sources > 0 ? "overview partial" : "overview failed") : "overview refreshed";
+    append_log(state, "[overview] root=" + root + " mods=" + std::to_string(ov.mods_total) + " checked=" + std::to_string(ov.mods_checked) +
+                           " list=" + (ov.list_ok ? "ok" : "FAILED") +
+                           " check=" + (ov.check_skipped ? "skipped" : (ov.check_ok ? "ok" : "FAILED")) +
+                           " audit=" + (ov.audit_skipped ? "skipped" : (ov.audit_ok ? "ok" : "FAILED")) +
+                           " deps=" + (ov.deps_skipped ? "skipped" : (ov.deps_ok ? "ok" : "FAILED")) +
+                           " coexist=" + (ov.coexist_ok ? "ok" : "FAILED"));
+    auto log_failure = [&](const char* name, const std::string& message) {
+        if (!message.empty()) append_log(state, std::string("[overview] ") + name + " failed: " + clip_output(message, 500));
+    };
+    log_failure("list", ov.list_error);
+    log_failure("check", ov.check_error);
+    log_failure("audit", ov.audit_error);
+    log_failure("deps", ov.deps_error);
+    log_failure("coexist", ov.coexist_error);
+    if (ov.truncated) {
+        append_log(state, "[overview] checked the first " + std::to_string(ov.mods_checked) + " of " + std::to_string(ov.mods_total) +
+                              " mods (overview cap=" + std::to_string(kOverviewMaxMods) + "); remaining rows marked not checked");
+    }
+    return ok_sources > 0;
 }
 
 void run_pack(AppState& state, bool verify_only) {
@@ -4315,23 +5138,230 @@ int self_test(AppState& state) {
         std::fprintf(stderr, "self-test: detached launch produced no log output\n");
         return 1;
     }
-    // Content builder check: generate an item mod under .work and validate output (then clean up).
-    state.builder_type = "item";
-    state.builder_mod_id = "builder-item";
-    state.builder_native_id = "5301";
-    state.builder_name = "Builder Item";
-    state.builder_description = "self-test item";
-    state.builder_dest = (selftest_dir / "builder").u8string();
-    state.builder_content_key.clear();
-    state.builder_icon_type = "20";
-    state.builder_rarity = "2";
-    state.builder_sell_price = "3";
-    state.builder_max_carry = "10";
-    run_content_builder(state);
-    if (state.status != "content builder OK" || !fs::is_regular_file(selftest_dir / "builder" / "builder-item" / "main.lua", ec) ||
-        !fs::is_regular_file(selftest_dir / "builder" / "builder-item" / "lib" / "mhgu.lua", ec)) {
-        std::fprintf(stderr, "self-test: content builder failed: %s\n", state.status.c_str());
-        return 1;
+    // Content builder: pure argv/locale assertions + real item (locales) /
+    // multi-level weapon / style generations + invalid-input error paths (all
+    // under .work; cleaned up below).
+    {
+        std::vector<std::string> locales;
+        std::string parse_error;
+        if (!parse_locale_list("name-locale", "en=Iron Sword; zh=铁剑", locales, parse_error) || locales.size() != 2 ||
+            locales[0] != "en=Iron Sword" || locales[1] != "zh=铁剑") {
+            std::fprintf(stderr, "self-test: builder locale list parsing mismatch (error='%s')\n", parse_error.c_str());
+            return 1;
+        }
+        locales.clear();
+        if (!parse_locale_list("name-locale", "  ;  ", locales, parse_error) || !locales.empty()) {
+            std::fprintf(stderr, "self-test: builder empty locale list mismatch\n");
+            return 1;
+        }
+        if (parse_locale_list("name-locale", "zh", locales, parse_error) || parse_error.find("LANG=TEXT") == std::string::npos) {
+            std::fprintf(stderr, "self-test: builder malformed locale list was accepted or gave no error\n");
+            return 1;
+        }
+        auto arg_value = [](const std::vector<std::string>& a, const std::string& flag) -> std::string {
+            for (size_t i = 0; i + 1 < a.size(); ++i) {
+                if (a[i] == flag) return a[i + 1];
+            }
+            return "<missing>";
+        };
+        auto has_arg = [](const std::vector<std::string>& a, const std::string& flag) {
+            return std::find(a.begin(), a.end(), flag) != a.end();
+        };
+        AppState probe;
+        probe.bridge.relink = state.bridge.relink;
+        probe.builder_type = "item";
+        probe.builder_mod_id = "probe-item";
+        probe.builder_native_id = "5301";
+        probe.builder_name = "Probe Item";
+        probe.builder_dest = "rmtool-out";
+        std::vector<std::string> args;
+        std::string arg_error;
+        // Legacy item argv: original order/flags preserved and no new flags leaked.
+        if (!build_content_builder_args(probe, {}, {}, args, arg_error) || args.size() < 16 || args[0] != "--relink" ||
+            args[1] != state.bridge.relink || args[2] != "content" || args[3] != "new" || args[4] != "probe-item" || args[5] != "--type" ||
+            args[6] != "item" || args[7] != "--id" || args[8] != "5301" || args[9] != "--name" || args[10] != "Probe Item" ||
+            args[11] != "--dest" || arg_value(args, "--attack") != "82" || arg_value(args, "--defense") != "12" ||
+            arg_value(args, "--kire-type") != "1" || has_arg(args, "--name-locale") || has_arg(args, "--base") ||
+            has_arg(args, "--kire-level") || has_arg(args, "--slots") || has_arg(args, "--affinity")) {
+            std::fprintf(stderr, "self-test: builder legacy item argv mismatch: %s\n", format_command_line(args).c_str());
+            return 1;
+        }
+        // Weapon argv: comma lists pass through; optional per-level flags only when set.
+        probe.builder_type = "weapon";
+        probe.builder_mod_id = "probe-weapon";
+        probe.builder_native_id = "31001";
+        probe.builder_name = "Probe Weapon";
+        probe.builder_attack = "82,100";
+        probe.builder_kire_type = "1,2";
+        probe.builder_kire_level = "0,1";
+        probe.builder_slots = "1,2";
+        probe.builder_affinity = "0,10";
+        probe.builder_defense = "12,20";
+        probe.builder_name_locales = "zh=探针武器";
+        if (!build_content_builder_args(probe, {"zh=探针武器"}, {"ja=説明"}, args, arg_error) || arg_value(args, "--attack") != "82,100" ||
+            arg_value(args, "--kire-type") != "1,2" || arg_value(args, "--defense") != "12,20" || arg_value(args, "--kire-level") != "0,1" ||
+            arg_value(args, "--slots") != "1,2" || arg_value(args, "--affinity") != "0,10" || arg_value(args, "--name-locale") != "zh=探针武器" ||
+            arg_value(args, "--description-locale") != "ja=説明" || has_arg(args, "--base") || has_arg(args, "--style-id")) {
+            std::fprintf(stderr, "self-test: builder weapon multi-level argv mismatch: %s\n", format_command_line(args).c_str());
+            return 1;
+        }
+        // Style argv: no --id; base/kinds always sent (explicit empty keeps the
+        // CLI "omit base" / "all kinds" meaning); weapon-only lists do not leak.
+        probe.builder_type = "style";
+        probe.builder_mod_id = "probe-style";
+        probe.builder_native_id = "31001";
+        probe.builder_name = "Probe Style";
+        probe.builder_name_locales.clear();
+        probe.builder_style_base.clear();
+        probe.builder_style_kinds = "gs,ls";
+        probe.builder_style_art_slots = "2";
+        probe.builder_style_arts = "1,2";
+        probe.builder_style_id = "123";
+        if (!build_content_builder_args(probe, {}, {}, args, arg_error) || has_arg(args, "--id") || arg_value(args, "--base") != "" ||
+            arg_value(args, "--kinds") != "gs,ls" || arg_value(args, "--art-slots") != "2" || arg_value(args, "--arts") != "1,2" ||
+            arg_value(args, "--style-id") != "123" || has_arg(args, "--kire-level") || has_arg(args, "--slots") ||
+            has_arg(args, "--affinity") || arg_value(args, "--type") != "style") {
+            std::fprintf(stderr, "self-test: builder style argv mismatch: %s\n", format_command_line(args).c_str());
+            return 1;
+        }
+        probe.builder_style_base = "guild";
+        probe.builder_style_kinds = "gs";
+        if (!build_content_builder_args(probe, {}, {}, args, arg_error) || arg_value(args, "--base") != "guild" || arg_value(args, "--kinds") != "gs") {
+            std::fprintf(stderr, "self-test: builder style default base/kinds mismatch: %s\n", format_command_line(args).c_str());
+            return 1;
+        }
+        // Validation errors: style needs name/name-locale; non-style needs native id.
+        probe.builder_name.clear();
+        if (build_content_builder_args(probe, {}, {}, args, arg_error) || arg_error.find("name") == std::string::npos) {
+            std::fprintf(stderr, "self-test: builder style name validation failed\n");
+            return 1;
+        }
+        probe.builder_type = "weapon";
+        probe.builder_name = "Probe Weapon";
+        probe.builder_native_id.clear();
+        if (build_content_builder_args(probe, {}, {}, args, arg_error) || arg_error.find("native id") == std::string::npos) {
+            std::fprintf(stderr, "self-test: builder native id validation failed\n");
+            return 1;
+        }
+
+        // Real item generation with localized name/description.
+        state.builder_type = "item";
+        state.builder_mod_id = "builder-item";
+        state.builder_native_id = "5301";
+        state.builder_name = "Builder Item";
+        state.builder_description = "self-test item";
+        state.builder_name_locales = "zh=构建物品";
+        state.builder_description_locales = "zh=自检描述";
+        state.builder_dest = (selftest_dir / "builder").u8string();
+        state.builder_content_key.clear();
+        state.builder_icon_type = "20";
+        state.builder_rarity = "2";
+        state.builder_sell_price = "3";
+        state.builder_max_carry = "10";
+        run_content_builder(state);
+        const std::string item_lua = read_text_file(selftest_dir / "builder" / "builder-item" / "main.lua");
+        if (state.status != "content builder OK" || !fs::is_regular_file(selftest_dir / "builder" / "builder-item" / "lib" / "mhgu.lua", ec) ||
+            item_lua.find("zh = \"构建物品\"") == std::string::npos || item_lua.find("en = \"Builder Item\"") == std::string::npos ||
+            item_lua.find("zh = \"自检描述\"") == std::string::npos || item_lua.find("en = \"self-test item\"") == std::string::npos) {
+            std::fprintf(stderr, "self-test: localized content builder failed: %s\n", state.status.c_str());
+            return 1;
+        }
+        // Real multi-level weapon generation (attack/kire/slots/affinity/defense).
+        state.builder_type = "weapon";
+        state.builder_mod_id = "builder-weapon";
+        state.builder_native_id = "31001";
+        state.builder_name = "Builder Weapon";
+        state.builder_description.clear();
+        state.builder_name_locales.clear();
+        state.builder_description_locales.clear();
+        state.builder_weapon_kind = "gs";
+        state.builder_attack = "82,100";
+        state.builder_kire_type = "1,2";
+        state.builder_kire_level = "0,1";
+        state.builder_slots = "1,2";
+        state.builder_affinity = "0,10";
+        state.builder_defense = "12,20";
+        state.builder_rarity = "2";
+        state.builder_model_id = "1";
+        state.builder_price = "180";
+        run_content_builder(state);
+        const std::string weapon_lua = read_text_file(selftest_dir / "builder" / "builder-weapon" / "main.lua");
+        if (state.status != "content builder OK" || weapon_lua.find("{ attack = 82, kire_type = 1, kire_level = 0, slots = 1, affinity = 0, defense = 12 }") == std::string::npos ||
+            weapon_lua.find("{ attack = 100, kire_type = 2, kire_level = 1, slots = 2, affinity = 10, defense = 20 }") == std::string::npos) {
+            std::fprintf(stderr, "self-test: multi-level weapon builder failed: %s\n", state.status.c_str());
+            return 1;
+        }
+        // Real style generation (no native ID; base/kinds/art-slots/arts/style-id).
+        state.builder_type = "style";
+        state.builder_mod_id = "builder-style";
+        state.builder_native_id.clear();
+        state.builder_name = "Builder Style";
+        state.builder_style_base = "striker";
+        state.builder_style_kinds = "gs,ls";
+        state.builder_style_art_slots = "2";
+        state.builder_style_arts = "1,2";
+        state.builder_style_id = "123";
+        state.builder_attack = "82";
+        state.builder_kire_type = "1";
+        state.builder_defense = "12";
+        state.builder_kire_level.clear();
+        state.builder_slots.clear();
+        state.builder_affinity.clear();
+        run_content_builder(state);
+        const std::string style_lua = read_text_file(selftest_dir / "builder" / "builder-style" / "main.lua");
+        if (state.status != "content builder OK" || style_lua.find("base = \"striker\"") == std::string::npos ||
+            style_lua.find("kinds = { 7, 14 }") == std::string::npos || style_lua.find("art_slots = 2") == std::string::npos ||
+            style_lua.find("arts = { 1, 2 }") == std::string::npos || style_lua.find("style_id = 123") == std::string::npos) {
+            std::fprintf(stderr, "self-test: style content builder failed: %s\n", state.status.c_str());
+            return 1;
+        }
+        // Invalid CLI value: non-integer attack list -> CLI error surfaced; no mod written.
+        state.builder_type = "weapon";
+        state.builder_mod_id = "builder-bad-weapon";
+        state.builder_native_id = "31001";
+        state.builder_name = "Builder Bad";
+        state.builder_attack = "82,abc";
+        state.builder_output.clear();
+        run_content_builder(state);
+        if (state.status != "content builder failed" || state.builder_output.find("--attack") == std::string::npos ||
+            fs::exists(selftest_dir / "builder" / "builder-bad-weapon", ec)) {
+            std::fprintf(stderr, "self-test: invalid builder input was not reported cleanly (status '%s')\n", state.status.c_str());
+            return 1;
+        }
+        // Invalid client-side locale entry -> validation error; no CLI call / no mod written.
+        state.builder_type = "item";
+        state.builder_mod_id = "builder-bad-locale";
+        state.builder_native_id = "5301";
+        state.builder_name = "Builder Bad";
+        state.builder_attack = "82";
+        state.builder_name_locales = "zh";
+        state.builder_output.clear();
+        run_content_builder(state);
+        if (state.status != "builder fields invalid" || state.builder_output.find("LANG=TEXT") == std::string::npos ||
+            fs::exists(selftest_dir / "builder" / "builder-bad-locale", ec)) {
+            std::fprintf(stderr, "self-test: invalid builder locale was not reported cleanly (status '%s')\n", state.status.c_str());
+            return 1;
+        }
+        state.builder_name_locales.clear();
+        state.builder_description_locales.clear();
+        state.builder_mod_id = "builder-missing-name";
+        state.builder_name.clear();
+        run_content_builder(state);
+        if (state.status != "builder fields missing") {
+            std::fprintf(stderr, "self-test: builder missing-field validation failed (status '%s')\n", state.status.c_str());
+            return 1;
+        }
+        // Restore benign builder state for any later code.
+        state.builder_type = "item";
+        state.builder_mod_id = "builder-item";
+        state.builder_native_id = "5301";
+        state.builder_name = "Builder Item";
+        state.builder_attack = "82";
+        state.builder_kire_type = "1";
+        state.builder_defense = "12";
+        state.builder_description.clear();
+        state.builder_dest = "rmtool-out";
+        state.builder_output.clear();
     }
     fs::remove_all(selftest_dir / "builder", ec);
     size_t ports_count = 0;
@@ -4411,12 +5441,198 @@ int self_test(AppState& state) {
             }
         }
     }
+
+    // Coexist read-only scan + cross-mod workspace overview.  Fixtures live
+    // under .work/workbench-selftest and are removed with selftest_dir below.
+    const std::string original_workspace = state.workspace;
+    auto write_selftest_file = [&](const fs::path& path, const std::string& text) {
+        fs::create_directories(path.parent_path(), ec);
+        std::ofstream out(path, std::ios::binary);
+        out << text;
+    };
+    {
+        // --- coexist: RM-only examples, mixed fixture, fatal missing root.
+        if (!run_coexist_scan(state) || !state.coexist_result.is_object() || !json_bool(state.coexist_result, "ok", false) ||
+            json_bool(state.coexist_result, "both_present", false) || state.coexist_exit_code != 0 ||
+            state.status != "coexist scan OK") {
+            std::fprintf(stderr, "self-test: coexist scan failed on the workspace: %s\n", state.coexist_error.c_str());
+            return 1;
+        }
+        const json& ex_rm = state.coexist_result.contains("rm") && state.coexist_result["rm"].is_object() ? state.coexist_result["rm"] : json::object();
+        const json& ex_forge = state.coexist_result.contains("forge") && state.coexist_result["forge"].is_object() ? state.coexist_result["forge"] : json::object();
+        if (json_array_field(ex_rm, "mods").size() != state.mods.size() || !json_array_field(ex_forge, "artifacts").empty() ||
+            !json_array_field(state.coexist_result, "warnings").empty()) {
+            std::fprintf(stderr, "self-test: coexist examples scan mismatch (rm=%zu mods=%zu forge=%zu warnings=%zu)\n",
+                         json_array_field(ex_rm, "mods").size(), state.mods.size(), json_array_field(ex_forge, "artifacts").size(),
+                         json_array_field(state.coexist_result, "warnings").size());
+            return 1;
+        }
+        if (!is_legacy_sdk_nro("/x/mods/mhgu-sdk.nro") || !is_legacy_sdk_nro("/x/MHGU_SDK_RUNTIME.NRO") || is_legacy_sdk_nro("/x/mhgu-sdk-extra.nro") ||
+            is_legacy_sdk_nro("/x/forgebench.nro") || !coexist_warning_is_legacy("1 legacy mhgu-sdk content plugin(s) detected") ||
+            coexist_warning_is_legacy("launcher metadata detected")) {
+            std::fprintf(stderr, "self-test: coexist legacy mhgu-sdk detection helpers mismatch\n");
+            return 1;
+        }
+        const fs::path mix = selftest_dir / "coexist-mixed";
+        fs::remove_all(mix, ec);
+        write_selftest_file(mix / "runtime_mods" / "hello-f1" / "mod.ini", "[mod]\nid = hello-f1\nkind = lua\nname = Hello F1\n");
+        write_selftest_file(mix / "runtime_mods" / "native-demo" / "mod.ini", "[mod]\nid = native-demo\nkind = native\nname = Native Demo\n");
+        write_selftest_file(mix / "mods" / "nativeNX" / "plugins" / "mhgu-sdk.nro", "NRO0 legacy");
+        write_selftest_file(mix / "forge-demo" / "forgebench.nro", "NRO0 forge");
+        write_selftest_file(mix / "recomplauncher.json", "{\"name\":\"demo\"}\n");
+        state.workspace = mix.u8string();
+        scan_mods(state);
+        if (!run_coexist_scan(state) || !state.coexist_result.is_object() || !json_bool(state.coexist_result, "both_present", false) ||
+            state.status != "coexist scan OK") {
+            std::fprintf(stderr, "self-test: coexist mixed-fixture scan failed: %s\n", state.coexist_error.c_str());
+            return 1;
+        }
+        {
+            const json& rm = state.coexist_result["rm"];
+            const json& forge = state.coexist_result["forge"];
+            const json& warnings = json_array_field(state.coexist_result, "warnings");
+            int legacy_artifacts = 0;
+            for (const auto& artifact : json_array_field(forge, "artifacts")) {
+                if (artifact.is_object() && is_legacy_sdk_nro(json_string(artifact, "path"))) ++legacy_artifacts;
+            }
+            int legacy_warning_count = 0;
+            for (const auto& item : warnings) {
+                if (item.is_string() && coexist_warning_is_legacy(item.get<std::string>())) ++legacy_warning_count;
+            }
+            // 2 RM mods; Forge: 2 nro + mods-dir + plugins-dir + forge-dir + launcher-metadata = 6;
+            // warnings: legacy + launcher + both-present (3) = 5.
+            if (json_array_field(rm, "mods").size() != 2 || json_array_field(forge, "artifacts").size() != 6 || warnings.size() != 5 ||
+                legacy_artifacts != 1 || legacy_warning_count != 1 || json_bool(state.coexist_result, "both_present", false) != true) {
+                std::fprintf(stderr, "self-test: coexist mixed-fixture counts mismatch (rm=%zu forge=%zu warnings=%zu legacy=%d/%d)\n",
+                             json_array_field(rm, "mods").size(), json_array_field(forge, "artifacts").size(), warnings.size(), legacy_artifacts,
+                             legacy_warning_count);
+                return 1;
+            }
+        }
+        // Fatal error path: missing scan root -> exit 2 + JSON error report; the
+        // tab must keep the report/errors and mark the scan failed (not OK).
+        state.workspace = (selftest_dir / "coexist-missing-root").u8string();
+        if (run_coexist_scan(state) || state.coexist_available != true || !state.coexist_result.is_object() ||
+            json_bool(state.coexist_result, "ok", true) || state.coexist_error.find("root not found") == std::string::npos ||
+            state.coexist_output.find("root not found") == std::string::npos || state.coexist_exit_code != 2 ||
+            state.status != "coexist scan failed") {
+            std::fprintf(stderr, "self-test: coexist fatal error path mismatch (status '%s', error '%s')\n", state.status.c_str(),
+                         state.coexist_error.c_str());
+            return 1;
+        }
+        fs::remove_all(mix, ec);
+        state.workspace = original_workspace;
+        scan_mods(state);
+    }
+    {
+        // --- workspace overview: clean batch + legacy/file fixtures, truthful
+        // partial state without a Relink checkout, and fatal missing workspace.
+        const fs::path ov = selftest_dir / "overview-ws";
+        fs::remove_all(ov, ec);
+        const std::string lua_main = "local rm = require(\"rm\")\nrm.log(\"overview\")\n";
+        write_selftest_file(ov / "ov-clean" / "mod.ini", "[mod]\nid = ov-clean\nname = Overview Clean\nversion = 1.0.0\napi = 1\ngame = 1.4.0\nkind = lua\n");
+        write_selftest_file(ov / "ov-clean" / "main.lua", lua_main);
+        write_selftest_file(ov / "ov-missing" / "mod.ini",
+                            "[mod]\nid = ov-missing\nname = Overview Missing\nversion = 1.0.0\napi = 1\ngame = 1.4.0\nkind = lua\n\n"
+                            "[dependencies]\nghost-lib = >=1.0.0\n");
+        write_selftest_file(ov / "ov-missing" / "main.lua", lua_main);
+        write_selftest_file(ov / "ov-soft-a" / "mod.ini",
+                            "[mod]\nid = ov-soft-a\nname = Overview Soft A\nversion = 1.0.0\napi = 1\ngame = 1.4.0\nkind = lua\n\n"
+                            "[soft_conflicts]\nov-soft-b = >=1.0.0\n\n[recommends]\nov-clean = >=1.0.0\n");
+        write_selftest_file(ov / "ov-soft-a" / "main.lua", lua_main);
+        write_selftest_file(ov / "ov-soft-b" / "mod.ini", "[mod]\nid = ov-soft-b\nname = Overview Soft B\nversion = 2.0.0\napi = 1\ngame = 1.4.0\nkind = lua\n");
+        write_selftest_file(ov / "ov-soft-b" / "main.lua", lua_main);
+        state.workspace = ov.u8string();
+        scan_mods(state);
+        if (!run_workspace_overview(state) || !state.overview.ran || state.overview.partial || state.overview.truncated ||
+            state.overview.mods_total != 4 || state.overview.mods_checked != 4 || !state.overview.list_ok || !state.overview.check_ok ||
+            !state.overview.audit_ok || !state.overview.deps_ok || !state.overview.coexist_ok || state.overview.check_skipped ||
+            state.overview.audit_skipped || state.overview.deps_skipped || state.status != "overview refreshed") {
+            std::fprintf(stderr, "self-test: workspace overview batch failed (status '%s', rows=%zu, list=%d check=%d audit=%d deps=%d coexist=%d)\n",
+                         state.status.c_str(), state.overview.rows.size(), state.overview.list_ok, state.overview.check_ok, state.overview.audit_ok,
+                         state.overview.deps_ok, state.overview.coexist_ok);
+            return 1;
+        }
+        auto find_row = [&](const std::string& id) -> const OverviewRow* {
+            for (const auto& row : state.overview.rows) {
+                if (row.id == id) return &row;
+            }
+            return nullptr;
+        };
+        const OverviewRow* clean = find_row("ov-clean");
+        const OverviewRow* missing = find_row("ov-missing");
+        const OverviewRow* soft_a = find_row("ov-soft-a");
+        const OverviewRow* soft_b = find_row("ov-soft-b");
+        if (!clean || !missing || !soft_a || !soft_b || state.overview.rows.size() != 4) {
+            std::fprintf(stderr, "self-test: workspace overview rows missing (rows=%zu)\n", state.overview.rows.size());
+            return 1;
+        }
+        const bool rows_ok =
+            clean->check_ran && clean->check_errors == 0 && clean->check_warnings == 0 && clean->audit_ran && clean->audit_risk == "low" &&
+            clean->audit_hits == 1 && clean->deps_ran && clean->deps_edges == 0 && clean->deps_issues == 0 && clean->deps_advisories == 1 &&
+            missing->check_ran && missing->check_errors == 0 && missing->check_warnings == 1 && missing->audit_ran && missing->audit_risk == "low" &&
+            missing->audit_warnings == 1 && missing->deps_edges == 1 && missing->deps_issue_errors == 1 && missing->deps_issues == 1 &&
+            soft_a->check_ran && soft_a->check_warnings == 1 && soft_a->deps_soft_conflicts == 1 && soft_a->deps_advisories == 1 &&
+            soft_a->deps_issue_warnings == 1 && soft_a->deps_issues == 1 && soft_b->check_ran && soft_b->check_errors == 0 &&
+            soft_b->check_warnings == 0 && soft_b->deps_soft_conflicts == 1 && soft_b->deps_issue_warnings == 1 && soft_b->deps_issues == 1;
+        if (!rows_ok) {
+            std::fprintf(stderr, "self-test: workspace overview per-row attribution mismatch\n");
+            return 1;
+        }
+        const OverviewState& ovs = state.overview;
+        if (ovs.check_errors != 0 || ovs.check_warnings != 2 || ovs.check_mod_errors != 0 || ovs.check_mod_warnings != 2 || ovs.audit_low != 4 ||
+            ovs.audit_high != 0 || ovs.audit_medium != 0 || ovs.audit_warnings != 2 || ovs.audit_hits != 4 || ovs.deps_mods != 4 ||
+            ovs.deps_edges != 1 || ovs.deps_conflicts != 0 || ovs.deps_soft_conflicts != 1 || ovs.deps_advisories != 1 || ovs.deps_issues != 2 ||
+            ovs.deps_errors != 1 || ovs.deps_warnings != 1 || ovs.deps_unattributed != 0 || ovs.deps_issue_ok != false ||
+            ovs.coexist_rm != 4 || ovs.coexist_forge != 0 || ovs.coexist_both_present != false || ovs.coexist_legacy != 0 || ovs.coexist_warnings != 0) {
+            std::fprintf(stderr,
+                         "self-test: workspace overview totals mismatch (check=%d/%d audit=%d/%d/%d deps=%d/%d/%d/%d/%d coexist=%d/%d/%d)\n",
+                         ovs.check_errors, ovs.check_warnings, ovs.audit_high, ovs.audit_medium, ovs.audit_low, ovs.deps_edges, ovs.deps_conflicts,
+                         ovs.deps_advisories, ovs.deps_issues, ovs.deps_errors, ovs.coexist_rm, ovs.coexist_forge, ovs.coexist_legacy);
+            return 1;
+        }
+        // Truthful partial state: without a Relink checkout, list/check/audit
+        // fail while deps/coexist still succeed; rows must be marked failed and
+        // the overview must be partial, never "refreshed".
+        const std::string saved_relink = state.bridge.relink;
+        state.bridge.relink.clear();
+        if (!run_workspace_overview(state) || state.overview.list_ok || state.overview.check_ok || state.overview.audit_ok || !state.overview.deps_ok ||
+            !state.overview.coexist_ok || !state.overview.partial || state.status != "overview partial" || state.overview.list_error.empty() ||
+            state.overview.check_error.empty() || state.overview.audit_error.empty() || !state.overview.deps_error.empty() ||
+            state.overview.rows.size() != 4) {
+            std::fprintf(stderr, "self-test: workspace overview partial-state flags mismatch (status '%s', partial=%d)\n", state.status.c_str(),
+                         state.overview.partial);
+            return 1;
+        }
+        for (const auto& row : state.overview.rows) {
+            if (!row.check_failed || !row.audit_failed || row.check_ran || row.audit_ran || !row.deps_ran || row.deps_failed) {
+                std::fprintf(stderr, "self-test: workspace overview partial row '%s' not marked truthfully\n", row.id.c_str());
+                return 1;
+            }
+        }
+        state.bridge.relink = saved_relink;
+        // Fatal missing workspace -> every source fails, status overview failed.
+        state.workspace = (selftest_dir / "overview-missing-root").u8string();
+        if (run_workspace_overview(state) || !state.overview.partial || state.status != "overview failed" || state.overview.list_error.empty() ||
+            state.overview.check_error.empty() || state.overview.coexist_error.empty() || !state.overview.rows.empty()) {
+            std::fprintf(stderr, "self-test: workspace overview fatal-state mismatch (status '%s')\n", state.status.c_str());
+            return 1;
+        }
+        fs::remove_all(ov, ec);
+        state.workspace = original_workspace;
+        scan_mods(state);
+        if (chosen >= 0 && chosen < static_cast<int>(state.mods.size())) {
+            state.selected = chosen;
+            load_manifest(state);
+        }
+    }
+
     fs::remove_all(selftest_dir, ec);
     const std::string ports_suffix = state.bridge.ports.empty()
         ? std::string()
         : (" ports=" + std::to_string(ports_count) + " ports_check=ok ports_render=ok ports_cmd=ok");
     std::printf(
-        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok builder=ok api_matches=%zu explain=ok locale=ok %s %s %s%s %s\n",
+        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok builder=ok api_matches=%zu explain=ok locale=ok %s %s %s%s %s builder_fields=ok coexist=ok overview=ok\n",
         state.mods.size(),
         relative_label(state, state.mods[chosen]).c_str(),
         state.catalog["hooks"].size(),
@@ -4470,7 +5686,7 @@ ImVec4 status_color(const std::string& status) {
     if (has("fail") || has("error") || has("invalid") || has("reject") || has("required") || has("not found") || has("not set") ||
         has("unavailable") || has("missing") || has("parse error") || has("no mod selected") || has("nothing to copy") || has("unmatched"))
         return ui::g_pal.err;
-    if (has("issue") || has("warning") || has("pending") || has("cancelled") || has("empty"))
+    if (has("issue") || has("warning") || has("pending") || has("cancelled") || has("empty") || has("partial"))
         return ui::g_pal.warn;
     if (has("ok") || has("ready") || has("complete") || has("loaded") || has("saved") || has("scanned") || has("copied") || has("inserted") ||
         has("filled") || has("written") || has("launched") || has("opened") || has("refreshed") || has("selected") || has("modules") ||
@@ -4523,6 +5739,16 @@ std::string status_label(const std::string& status) {
         {"locale report found issues", "本地化报告发现问题"},
         {"ports command OK", "移植命令执行成功"},
         {"ports command failed", "移植命令执行失败"},
+        {"coexist scan OK", "共存扫描完成"},
+        {"coexist scan failed", "共存扫描失败"},
+        {"coexist unavailable", "共存命令不可用"},
+        {"overview refreshed", "总览已刷新"},
+        {"overview partial", "总览部分完成"},
+        {"overview failed", "总览失败"},
+        {"builder fields invalid", "构建字段无效"},
+        {"builder fields missing", "构建字段缺失"},
+        {"content builder OK", "内容构建成功"},
+        {"content builder failed", "内容构建失败"},
     };
     for (const auto& [en, zh] : kExact) {
         if (status == en) return zh;
@@ -4540,6 +5766,8 @@ std::string status_label(const std::string& status) {
     if (status.rfind("build command filled", 0) == 0) return "已生成构建命令";
     if (status.rfind("menu command filled", 0) == 0) return "已生成菜单命令";
     if (status.rfind("map-port command filled", 0) == 0) return "已生成地图移植命令";
+    if (status.rfind("coexist ", 0) == 0) return "共存扫描：" + status.substr(8);
+    if (status.rfind("overview ", 0) == 0) return "总览：" + status.substr(9);
     return status;
 }
 
@@ -4582,6 +5810,100 @@ void ascii_code_box(const char* id, const std::string& text, float height) {
     ui::box_begin(id, height, text_is_ascii(text));
     ImGui::TextUnformatted(text.c_str());
     ui::box_end();
+}
+
+// --------------------------------------------------------------------------- overview / coexist shared widgets
+
+// Select the sidebar mod whose path matches `path` (workspace scan paths).  Used
+// by the overview table; returns false for list-only rows that the bounded scan
+// did not include (the caller logs that instead of pretending it selected).
+bool select_mod_by_path(AppState& state, const std::string& path) {
+    for (size_t i = 0; i < state.mods.size(); ++i) {
+        if (same_path(state.mods[i], path)) {
+            if (state.selected != static_cast<int>(i)) {
+                state.selected = static_cast<int>(i);
+                load_manifest(state);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+// True when `path` is one of the RM mod directories (or below one).  Only used
+// to flag Forge-looking artifacts located inside an RM mod directory (the CLI
+// already warns about these scoped companions/bundled assets).
+bool path_inside_any(const std::string& path, const json& directories) {
+    const std::string target = comparison_path(path);
+    if (target.empty() || !directories.is_array()) return false;
+    for (const auto& item : directories) {
+        if (!item.is_string()) continue;
+        const std::string dir = comparison_path(item.get<std::string>());
+        if (dir.empty()) continue;
+        if (target == dir) return true;
+        if (target.size() > dir.size() && target.compare(0, dir.size(), dir) == 0 && target[dir.size()] == '/') return true;
+    }
+    return false;
+}
+
+// Small muted table cell with optional tooltip; elides long text to the column
+// width while the tooltip keeps the full value.
+void table_text_cell(const std::string& text, const char* tooltip = nullptr, bool mono = false) {
+    if (!ImGui::TableNextColumn()) return;
+    ImFont* font = mono ? ui::mono_font() : ui::small_font();
+    const float avail = std::max(24.0f, ImGui::GetContentRegionAvail().x);
+    const std::string shown = ui::elide_tail(text.empty() ? "-" : text, avail, font);
+    ui::push_font(font);
+    ImGui::TextUnformatted(shown.c_str());
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tooltip && *tooltip ? tooltip : (text.empty() ? "-" : text.c_str()));
+    ui::pop_font(font);
+}
+
+// Pill + inline muted detail inside a table cell.  `detail` is elided to the
+// remaining cell width; tooltip keeps the full detail / counts.
+void table_pill_cell(const char* pill, const ImVec4& color, const std::string& detail = std::string(), const char* tooltip = nullptr) {
+    if (!ImGui::TableNextColumn()) return;
+    ui::pill(pill, color, true, tooltip && *tooltip ? tooltip : nullptr);
+    if (detail.empty()) return;
+    ImGui::SameLine(0.0f, 6.0f);
+    const float avail = std::max(20.0f, ImGui::GetContentRegionAvail().x);
+    const std::string shown = ui::elide_tail(detail, avail, ui::small_font());
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 3.0f);
+    ui::push_font(ui::small_font());
+    ImGui::TextDisabled("%s", shown.c_str());
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", detail.c_str());
+    ui::pop_font(ui::small_font());
+}
+
+// Compact stat card: label, bold colored value and muted sub-line.  Fixed height
+// so a row of cards lines up; long values/sub-lines are elided with tooltips.
+void stat_card(const char* id, const char* label, const std::string& value, const ImVec4& value_color, const std::string& sub,
+               float width) {
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ui::g_pal.panel_alt);
+    ImGui::PushStyleColor(ImGuiCol_Border, ui::g_pal.border);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 10.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12, 6));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6, 1));
+    ImGui::BeginChild(id, ImVec2(std::max(96.0f, width), 68.0f), ImGuiChildFlags_Borders);
+    const float avail = std::max(40.0f, ImGui::GetContentRegionAvail().x);
+    ui::push_font(ui::small_font());
+    ImGui::TextDisabled("%s", label);
+    ui::pop_font(ui::small_font());
+    ui::push_font(ui::bold_font());
+    const std::string shown = ui::elide_tail(value, avail, ui::bold_font());
+    ImGui::TextColored(value_color, "%s", shown.c_str());
+    if (ImGui::IsItemHovered() && shown != value) ImGui::SetTooltip("%s", value.c_str());
+    ui::pop_font(ui::bold_font());
+    if (!sub.empty()) {
+        ui::push_font(ui::small_font());
+        const std::string sub_shown = ui::elide_tail(sub, avail, ui::small_font());
+        ImGui::TextDisabled("%s", sub_shown.c_str());
+        if (ImGui::IsItemHovered() && sub_shown != sub) ImGui::SetTooltip("%s", sub.c_str());
+        ui::pop_font(ui::small_font());
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar(3);
+    ImGui::PopStyleColor(2);
 }
 
 void draw_catalog_items(AppState& state) {
@@ -5915,8 +7237,8 @@ void draw_run_tab(AppState& state) {
 }
 
 void draw_builder_tab(AppState& state) {
-    small_hint(tr("M3 content builder: generate a Lua content mod (item/armor/weapon) via rmtool content new + rmod_check.",
-                  "M3 内容构建器：通过 rmtool content new 生成 Lua 内容模组（item/armor/weapon）并自动 rmod_check。"));
+    small_hint(tr("M3 content builder: generate a Lua content mod (item/armor/weapon/style) via rmtool content new + rmod_check.",
+                  "M3 内容构建器：通过 rmtool content new 生成 Lua 内容模组（item/armor/weapon/style）并自动 rmod_check。"));
     ImGui::Dummy(ImVec2(0.0f, 1.0f));
     auto small_label = [](const char* text) {
         ui::push_font(ui::small_font());
@@ -5925,13 +7247,14 @@ void draw_builder_tab(AppState& state) {
         ui::pop_font(ui::small_font());
     };
     const float row_w = ImGui::GetContentRegionAvail().x;
-    const char* types[] = {"item", "armor", "weapon"};
+    const bool is_style = state.builder_type == "style";
+    const char* types[] = {"item", "armor", "weapon", "style"};
     int type_index = 0;
-    for (int i = 0; i < 3; ++i) if (state.builder_type == types[i]) type_index = i;
+    for (int i = 0; i < 4; ++i) if (state.builder_type == types[i]) type_index = i;
     small_label(tr("Type", "类型"));
     ImGui::SameLine(0.0f, 6.0f);
     ImGui::SetNextItemWidth(110);
-    if (ImGui::Combo("##builder-type", &type_index, types, 3)) {
+    if (ImGui::Combo("##builder-type", &type_index, types, 4)) {
         state.builder_type = types[type_index];
         if (state.builder_type == "item") {
             state.builder_native_id = "5301";
@@ -5939,9 +7262,11 @@ void draw_builder_tab(AppState& state) {
         } else if (state.builder_type == "armor") {
             state.builder_native_id = "1401";
             state.builder_name = "My Armor";
-        } else {
+        } else if (state.builder_type == "weapon") {
             state.builder_native_id = "31001";
             state.builder_name = "My Weapon";
+        } else {
+            state.builder_name = "My Style";
         }
     }
     ImGui::SameLine(0.0f, 10.0f);
@@ -5953,7 +7278,13 @@ void draw_builder_tab(AppState& state) {
     small_label(tr("Native ID", "游戏原生 ID"));
     ImGui::SameLine(0.0f, 6.0f);
     ImGui::SetNextItemWidth(130);
+    ImGui::BeginDisabled(is_style);
     ImGui::InputText("##builder-native-id", &state.builder_native_id);
+    ImGui::EndDisabled();
+    if (is_style && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("%s", tr("Style content has no native game-row ID; --id is omitted (the CLI ignores --id for style).",
+                                   "风格内容没有游戏原生行 ID；将省略 --id（CLI 对 style 会忽略 --id）。"));
+    }
     ImGui::SameLine(0.0f, 10.0f);
     small_label(tr("Display name", "显示名称"));
     ImGui::SameLine(0.0f, 6.0f);
@@ -5979,12 +7310,32 @@ void draw_builder_tab(AppState& state) {
     ImGui::SetNextItemWidth(std::max(120.0f, ImGui::GetContentRegionAvail().x - 4.0f));
     ImGui::InputTextWithHint("##builder-dest", tr("Destination root", "输出目录"), &state.builder_dest);
 
+    // Row 3: localization (`LANG=TEXT` entries separated by ';').  The CLI validates
+    // language keys/text and merges the plain Name/Description as en when absent.
+    const char* name_loc_label = tr("Name locales", "名称多语言");
+    const char* desc_loc_label = tr("Description locales", "描述多语言");
+    const float loc_fields_w = std::max(240.0f, row_w - ui::small_width(name_loc_label) - ui::small_width(desc_loc_label) - 24.0f);
+    const float name_loc_w = std::max(150.0f, loc_fields_w * 0.48f);
+    const float desc_loc_w = std::max(130.0f, loc_fields_w - name_loc_w);
+    small_label(name_loc_label);
+    ImGui::SameLine(0.0f, 6.0f);
+    ImGui::SetNextItemWidth(name_loc_w);
+    ImGui::InputTextWithHint("##builder-name-locales", "en=Iron Sword; zh=铁剑", &state.builder_name_locales);
+    ImGui::SameLine(0.0f, 10.0f);
+    small_label(desc_loc_label);
+    ImGui::SameLine(0.0f, 6.0f);
+    ImGui::SetNextItemWidth(desc_loc_w);
+    ImGui::InputTextWithHint("##builder-desc-locales", "zh=描述; ja=説明", &state.builder_description_locales);
+    small_hint(tr("Locales: 'LANG=TEXT' entries separated by ';' (en/es/zh/ko/ja/fr/de/ru); multi-level values are comma lists (e.g. 82,100).",
+                  "多语言：'LANG=TEXT' 用分号分隔（en/es/zh/ko/ja/fr/de/ru）；多级数值用逗号分隔（例如 82,100）。"));
+
     ui::section(tr("Per-type fields", "按类型参数"));
-    auto field = [&](const char* label, const char* id, std::string* value, float width) {
+    auto field = [&](const char* label, const char* id, std::string* value, float width, const char* hint = nullptr) {
         small_label(label);
         ImGui::SameLine(0.0f, 6.0f);
         ImGui::SetNextItemWidth(width);
-        ImGui::InputText(id, value);
+        if (hint && *hint) ImGui::InputTextWithHint(id, hint, value);
+        else ImGui::InputText(id, value);
     };
     if (state.builder_type == "item") {
         field(tr("Icon type", "图标类型"), "##builder-icon", &state.builder_icon_type, 110.0f);
@@ -6001,25 +7352,47 @@ void draw_builder_tab(AppState& state) {
         ImGui::SameLine(0.0f, 12.0f);
         field(tr("Price", "价格"), "##builder-price-armor", &state.builder_price, 100.0f);
         ImGui::SameLine(0.0f, 12.0f);
-        field(tr("Defense (0..255)", "防御 (0..255)"), "##builder-defense", &state.builder_defense, 100.0f);
-    } else {
+        field(tr("Defense (N,N,…)", "防御（N,N,…）"), "##builder-defense", &state.builder_defense, 110.0f, "12,20");
+    } else if (state.builder_type == "weapon") {
         static const char* weapon_kinds[] = {"gs", "ls", "sns", "db", "hammer", "hh", "lance", "gl", "sa", "cb", "ig", "lbg", "hbg", "bow"};
         int kind_index = 0;
         for (int i = 0; i < 14; ++i) if (state.builder_weapon_kind == weapon_kinds[i]) kind_index = i;
         small_label(tr("Weapon kind", "武器种类"));
         ImGui::SameLine(0.0f, 6.0f);
-        ImGui::SetNextItemWidth(100);
+        ImGui::SetNextItemWidth(96);
         if (ImGui::Combo("##builder-weapon-kind", &kind_index, weapon_kinds, 14)) state.builder_weapon_kind = weapon_kinds[kind_index];
         ImGui::SameLine(0.0f, 10.0f);
-        field(tr("Attack", "攻击"), "##builder-attack", &state.builder_attack, 80.0f);
+        field(tr("Attack (N,N,…)", "攻击（N,N,…）"), "##builder-attack", &state.builder_attack, 72.0f, "82,100");
         ImGui::SameLine(0.0f, 10.0f);
-        field(tr("Kire type (0..163)", "斩味类型 (0..163)"), "##builder-kire", &state.builder_kire_type, 95.0f);
+        field(tr("Kire type (0..163)", "斩味类型 (0..163)"), "##builder-kire", &state.builder_kire_type, 72.0f, "1,2");
         ImGui::SameLine(0.0f, 10.0f);
-        field(tr("Model ID", "模型 ID"), "##builder-model-weapon", &state.builder_model_id, 80.0f);
+        field(tr("Kire level (0..12)", "斩味等级 (0..12)"), "##builder-kire-level", &state.builder_kire_level, 64.0f, tr("opt: 0,1", "可选: 0,1"));
         ImGui::SameLine(0.0f, 10.0f);
-        field(tr("Price", "价格"), "##builder-price-weapon", &state.builder_price, 80.0f);
+        field(tr("Slots", "孔位"), "##builder-slots", &state.builder_slots, 60.0f, tr("opt: 1,2", "可选: 1,2"));
+        // Row B: affinity / weapon-level defense / model / price / rarity.
+        field(tr("Affinity (-100..100)", "会心 (-100..100)"), "##builder-affinity", &state.builder_affinity, 72.0f, tr("opt: 0,10", "可选: 0,10"));
         ImGui::SameLine(0.0f, 10.0f);
-        field(tr("Rarity (1..11)", "稀有度 (1..11)"), "##builder-rarity-weapon", &state.builder_rarity, 80.0f);
+        field(tr("Defense (levels)", "防御（多级）"), "##builder-defense-weapon", &state.builder_defense, 72.0f, "12,20");
+        ImGui::SameLine(0.0f, 10.0f);
+        field(tr("Model ID", "模型 ID"), "##builder-model-weapon", &state.builder_model_id, 64.0f);
+        ImGui::SameLine(0.0f, 10.0f);
+        field(tr("Price", "价格"), "##builder-price-weapon", &state.builder_price, 64.0f);
+        ImGui::SameLine(0.0f, 10.0f);
+        field(tr("Rarity (1..11)", "稀有度 (1..11)"), "##builder-rarity-weapon", &state.builder_rarity, 64.0f);
+    } else {
+        // Style fields (mhgu.style): base/kinds accept CLI values; an empty base
+        // omits base and empty kinds means all 14 kinds, so both are always sent.
+        field(tr("Base", "基础风格"), "##builder-style-base", &state.builder_style_base, 96.0f, "guild|striker|…|0..5");
+        ImGui::SameLine(0.0f, 10.0f);
+        field(tr("Kinds", "适用武器"), "##builder-style-kinds", &state.builder_style_kinds, 150.0f, tr("gs,ls,… or 7..21", "gs,ls,… 或 7..21"));
+        ImGui::SameLine(0.0f, 10.0f);
+        field(tr("Art slots", "狩技槽"), "##builder-style-art-slots", &state.builder_style_art_slots, 56.0f, "0..3");
+        ImGui::SameLine(0.0f, 10.0f);
+        field(tr("Arts", "狩技 ID"), "##builder-style-arts", &state.builder_style_arts, 100.0f, "1,2");
+        ImGui::SameLine(0.0f, 10.0f);
+        field(tr("Style ID", "风格 ID"), "##builder-style-id", &state.builder_style_id, 84.0f, "10..65535");
+        small_hint(tr("Style: no native ID; empty Base = omit base, empty Kinds = all 14 kinds. A static style still needs a non-native weapon bound with style = \"<content-key>\".",
+                      "风格：无原生 ID；基础风格留空=省略 base，适用武器留空=全部 14 种。静态风格仍需在同模组的非 native 武器上绑定 style = \"<内容键>\"。"));
     }
     ImGui::Dummy(ImVec2(0.0f, 1.0f));
     const char* generate_label = tr("Generate content mod", "生成内容模组");
@@ -6106,7 +7479,315 @@ void draw_explain_message(AppState& state, const char* kind, const json& entry) 
     ImGui::Unindent(14.0f);
 }
 
-void draw_diagnostics_tab(AppState& state) {
+// Diagnostics > Workspace overview: one batch run of read-only workspace
+// diagnostics (list/check/audit/deps/coexist, one subprocess per command) and a
+// per-mod summary table.  Every cell is tied to its own command result: a
+// failed command is shown as failed and unchecked rows show "—" — nothing is
+// reported as OK without a result (truthful partial state).
+void draw_overview_section(AppState& state) {
+    ImGuiStyle& style = ImGui::GetStyle();
+    const OverviewState& ov = state.overview;
+    const float row_x = ImGui::GetCursorScreenPos().x;
+    const float row_y = ImGui::GetCursorScreenPos().y;
+    const float row_h = ImGui::GetFrameHeight();
+    const char* refresh_label = tr("Refresh workspace overview", "刷新工作区总览");
+    if (ui::primary_button(refresh_label, ImVec2(ui::button_width(refresh_label), row_h))) run_workspace_overview(state);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", tr("Batch run read-only `rmtool list/check/audit/deps/coexist --json` for the workspace (one subprocess per command; check/audit capped at 250 mods). No mod code runs.",
+                                   "批量运行只读 `rmtool list/check/audit/deps/coexist --json`（每个命令一个子进程；check/audit 最多 250 个模组）。不运行模组代码。"));
+    }
+    ui::toolbar_hint(tr("read-only · list + check + audit + deps + coexist", "只读 · list + check + audit + deps + coexist"));
+    ImGui::SetCursorScreenPos(ImVec2(row_x, row_y + row_h + style.ItemSpacing.y));
+    ui::path_caption(trim_copy(ov.root.empty() ? state.workspace : ov.root), tr("Workspace: ", "工作区: "));
+    if (!ov.ran) {
+        ui::empty_state(tr("Overview not run yet", "尚未运行总览"),
+                        tr("Press Refresh workspace overview to batch-check every mod: list (id/kind), check, audit, deps (edges/conflicts/advisories/issues) and a coexist summary. Read-only; no mod code runs.",
+                           "点击「刷新工作区总览」批量检查全部模组：list（id/kind）、check、audit、deps（依赖边/冲突/advisory/问题）以及 coexist 摘要。只读，不运行模组代码。"));
+        return;
+    }
+    const float gap = 8.0f;
+    const float avail_w = std::max(640.0f, ImGui::GetContentRegionAvail().x);
+    const float card_w = std::max(118.0f, (avail_w - gap * 4.0f) / 5.0f);
+
+    // ---- stat cards (each reflects its own command state truthfully)
+    {
+        std::string sub = tr("checked ", "已检查 ") + std::to_string(ov.mods_checked) + "/" + std::to_string(ov.mods_total);
+        if (ov.truncated) sub += tr(" · cap ", " · 上限 ") + std::to_string(kOverviewMaxMods);
+        if (!ov.list_ok) sub = tr("list failed (scan fallback)", "list 失败（用扫描结果）");
+        stat_card("ov-card-mods", tr("Mods", "模组"), std::to_string(ov.mods_total),
+                  ov.list_ok || !ov.rows.empty() ? ui::g_pal.info : ui::g_pal.err, sub, card_w);
+    }
+    ImGui::SameLine(0.0f, gap);
+    {
+        std::string value;
+        std::string sub;
+        ImVec4 color = ui::g_pal.ok;
+        if (ov.check_skipped) {
+            value = "—";
+            color = ui::g_pal.muted;
+            sub = tr("no mods to check", "没有可检查的模组");
+        } else if (!ov.check_ok) {
+            value = tr("failed", "失败");
+            color = ui::g_pal.err;
+            sub = ov.check_error.empty() ? tr("check command failed", "check 命令失败") : ov.check_error;
+        } else if (ov.check_errors > 0 || ov.check_warnings > 0) {
+            value = std::to_string(ov.check_errors) + tr(" err · ", " 错误 · ") + std::to_string(ov.check_warnings) + tr(" warn", " 警告");
+            color = ov.check_errors > 0 ? ui::g_pal.err : ui::g_pal.warn;
+            sub = std::to_string(ov.check_mod_errors) + tr(" mod(s) with errors · ", " 个模组有错误 · ") + std::to_string(ov.check_mod_warnings) +
+                  tr(" with warnings", " 个有警告");
+        } else {
+            value = "OK";
+            sub = std::to_string(ov.mods_checked) + tr(" mod(s) checked · 0 errors / 0 warnings", " 个模组已检查 · 0 错误/0 警告");
+        }
+        stat_card("ov-card-check", tr("Check", "检查"), value, color, sub, card_w);
+    }
+    ImGui::SameLine(0.0f, gap);
+    {
+        std::string value;
+        std::string sub;
+        ImVec4 color = ui::g_pal.ok;
+        if (ov.audit_skipped) {
+            value = "—";
+            color = ui::g_pal.muted;
+            sub = tr("no mods to audit", "没有可审计的模组");
+        } else if (!ov.audit_ok) {
+            value = tr("failed", "失败");
+            color = ui::g_pal.err;
+            sub = ov.audit_error.empty() ? tr("audit command failed", "audit 命令失败") : ov.audit_error;
+        } else {
+            value = "H " + std::to_string(ov.audit_high) + " · M " + std::to_string(ov.audit_medium) + " · L " + std::to_string(ov.audit_low);
+            color = ov.audit_high > 0 ? ui::g_pal.err : (ov.audit_medium > 0 ? ui::g_pal.warn : ui::g_pal.ok);
+            sub = tr("hits ", "命中 ") + std::to_string(ov.audit_hits) + tr(" · high/medium/low risk", " · 高/中/低风险");
+            if (ov.audit_errors + ov.audit_warnings > 0) {
+                sub += tr(" · errors/warnings ", " · 错误/警告 ") + std::to_string(ov.audit_errors) + "/" + std::to_string(ov.audit_warnings);
+            }
+        }
+        stat_card("ov-card-audit", tr("Audit", "审计"), value, color, sub, card_w);
+    }
+    ImGui::SameLine(0.0f, gap);
+    {
+        std::string value;
+        std::string sub;
+        ImVec4 color = ui::g_pal.ok;
+        if (ov.deps_skipped) {
+            value = "—";
+            color = ui::g_pal.muted;
+            sub = tr("no mods to analyze", "没有可分析的模组");
+        } else if (!ov.deps_ok) {
+            value = tr("failed", "失败");
+            color = ui::g_pal.err;
+            sub = ov.deps_error.empty() ? tr("deps command failed", "deps 命令失败") : ov.deps_error;
+        } else {
+            const int conflicts = ov.deps_conflicts + ov.deps_soft_conflicts;
+            const bool hard = ov.deps_errors > 0 || ov.deps_conflicts > 0;
+            const bool advisory = ov.deps_issues > 0 || ov.deps_soft_conflicts > 0;
+            value = (hard || advisory) ? (std::to_string(ov.deps_issues) + tr(" issues", " 个问题")) : "OK";
+            color = hard ? ui::g_pal.err : (advisory ? ui::g_pal.warn : ui::g_pal.ok);
+            sub = tr("edges ", "边 ") + std::to_string(ov.deps_edges) + tr(" · conflicts ", " · 冲突 ") + std::to_string(conflicts) +
+                  tr(" · advisories ", " · 建议 ") + std::to_string(ov.deps_advisories);
+            if (ov.deps_unattributed > 0) sub += tr(" · unattributed ", " · 未归属 ") + std::to_string(ov.deps_unattributed);
+        }
+        stat_card("ov-card-deps", tr("Deps", "依赖"), value, color, sub, card_w);
+    }
+    ImGui::SameLine(0.0f, gap);
+    {
+        std::string value;
+        std::string sub;
+        ImVec4 color = ui::g_pal.ok;
+        if (!ov.coexist_ok) {
+            value = tr("failed", "失败");
+            color = ui::g_pal.err;
+            sub = ov.coexist_error.empty() ? tr("coexist command failed", "coexist 命令失败") : ov.coexist_error;
+        } else {
+            value = "RM " + std::to_string(ov.coexist_rm) + " · Forge " + std::to_string(ov.coexist_forge);
+            color = ov.coexist_both_present || ov.coexist_legacy > 0 ? ui::g_pal.warn : ui::g_pal.ok;
+            sub = ov.coexist_both_present ? tr("both present", "同时存在") : tr("not both present", "未同时存在");
+            sub += tr(" · legacy ", " · 旧 SDK ") + std::to_string(ov.coexist_legacy);
+            sub += tr(" · warnings ", " · 警告 ") + std::to_string(ov.coexist_warnings);
+        }
+        stat_card("ov-card-coexist", tr("Coexist", "共存"), value, color, sub, card_w);
+    }
+    ImGui::Dummy(ImVec2(0.0f, 1.0f));
+
+    if (ov.partial) {
+        std::string failed;
+        auto add_fail = [&](const char* name, bool ok, bool skipped, const std::string& err) {
+            if (ok || skipped) return;
+            if (!failed.empty()) failed += " | ";
+            failed += name;
+            if (!err.empty()) failed += ": " + ui::elide_tail(err, 90.0f, ui::small_font());
+        };
+        add_fail("list", ov.list_ok, false, ov.list_error);
+        add_fail("check", ov.check_ok, ov.check_skipped, ov.check_error);
+        add_fail("audit", ov.audit_ok, ov.audit_skipped, ov.audit_error);
+        add_fail("deps", ov.deps_ok, ov.deps_skipped, ov.deps_error);
+        add_fail("coexist", ov.coexist_ok, false, ov.coexist_error);
+        if (ov.truncated) {
+            if (!failed.empty()) failed += " | ";
+            failed += tr("check/audit cap ", "check/audit 上限 ") + std::to_string(kOverviewMaxMods);
+        }
+        if (failed.empty()) failed = tr("some rows are missing results", "部分行缺少结果");
+        ui::card_begin("overview-partial");
+        ImGui::PushStyleColor(ImGuiCol_Text, ui::g_pal.warn);
+        ImGui::TextWrapped("%s: %s", tr("Partial overview", "总览部分完成"), failed.c_str());
+        ImGui::PopStyleColor();
+        ui::push_font(ui::small_font());
+        ImGui::TextDisabled("%s", tr("Successful sources still show their counts. Failed commands are marked failed and rows without a result are marked not checked — nothing is reported as OK without a result.",
+                                     "成功的来源仍显示计数；失败的命令标记为失败，没有结果的行标记为未检查——没有结果不会被当作 OK。"));
+        ui::pop_font(ui::small_font());
+        ui::card_end();
+        ImGui::Dummy(ImVec2(0.0f, 1.0f));
+    }
+    small_hint(tr("Click a mod id to select it in the sidebar. failed = command failed; — = not checked. Read-only; no mod code runs.",
+                  "点击模组 ID 可在左侧选中；失败 = 命令失败；— = 未检查。只读，不运行模组代码。"));
+    if (ov.rows.empty()) {
+        ui::empty_state(tr("No mods in the workspace", "工作区没有模组"),
+                        tr("No mod.ini files were found. Add a mod, change Workspace and press Reload, then refresh the overview.",
+                           "未找到 mod.ini。请添加模组、修改「工作区」并点击「重新加载」，然后刷新总览。"));
+        return;
+    }
+
+    // ---- per-mod table (scrolls inside the remaining height)
+    const ImGuiTableFlags table_flags = ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_BordersInnerH |
+                                        ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable;
+    const float table_h = std::max(120.0f, ImGui::GetContentRegionAvail().y - 2.0f);
+    if (!ImGui::BeginTable("overview-table", 5, table_flags, ImVec2(0.0f, table_h))) return;
+    ImGui::TableSetupScrollFreeze(0, 1);
+    ImGui::TableSetupColumn(tr("Mod", "模组"), ImGuiTableColumnFlags_WidthStretch, 1.55f);
+    ImGui::TableSetupColumn(tr("Kind", "类型"), ImGuiTableColumnFlags_WidthFixed, 64.0f);
+    ImGui::TableSetupColumn(tr("Check", "检查"), ImGuiTableColumnFlags_WidthFixed, 128.0f);
+    ImGui::TableSetupColumn(tr("Audit", "审计"), ImGuiTableColumnFlags_WidthFixed, 160.0f);
+    ImGui::TableSetupColumn(tr("Deps e/c/a/i", "依赖 边/冲突/建议/问题"), ImGuiTableColumnFlags_WidthStretch, 1.9f);
+    ImGui::TableHeadersRow();
+    for (size_t index = 0; index < ov.rows.size(); ++index) {
+        const OverviewRow& row = ov.rows[index];
+        ImGui::PushID(static_cast<int>(index));
+        ImGui::TableNextRow();
+        // --- Mod: id is a selectable that selects the mod in the sidebar; name follows muted.
+        if (ImGui::TableNextColumn()) {
+            const bool selected = state.selected >= 0 && state.selected < static_cast<int>(state.mods.size()) &&
+                                  same_path(state.mods[state.selected], row.path);
+            ui::push_font(ui::bold_font());
+            if (ImGui::Selectable(row.id.empty() ? "(unknown)" : row.id.c_str(), selected)) {
+                if (select_mod_by_path(state, row.path)) {
+                    state.status = "selected " + row.id;
+                    append_log(state, "[overview] selected " + row.id);
+                } else {
+                    append_log(state, "[overview] '" + row.id + "' is listed by rmtool list but not in the workspace scan; reload the workspace to select it");
+                }
+            }
+            ui::pop_font(ui::bold_font());
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s\n%s", row.path.c_str(), tr("Click to select this mod in the sidebar", "点击在左侧选中该模组"));
+            }
+            if (!row.name.empty() && row.name != row.id) {
+                ImGui::SameLine(0.0f, 6.0f);
+                const float avail = std::max(20.0f, ImGui::GetContentRegionAvail().x);
+                const std::string shown = ui::elide_tail(row.name, avail, ui::small_font());
+                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 4.0f);
+                ui::push_font(ui::small_font());
+                ImGui::TextDisabled("%s", shown.c_str());
+                if (ImGui::IsItemHovered() && shown != row.name) ImGui::SetTooltip("%s", row.name.c_str());
+                ui::pop_font(ui::small_font());
+            }
+        }
+        // --- Kind
+        if (ImGui::TableNextColumn()) ui::pill(row.kind.empty() ? "?" : row.kind.c_str(), ui::kind_color(row.kind.empty() ? "unknown" : row.kind), true);
+        // --- Check
+        {
+            std::string pill;
+            std::string detail;
+            std::string tip;
+            ImVec4 color = ui::g_pal.muted;
+            if (row.check_failed) {
+                pill = tr("failed", "失败");
+                color = ui::g_pal.err;
+                detail = tr("command failed", "命令失败");
+                tip = tr("check command failed; see the log", "check 命令失败；见日志");
+            } else if (!row.check_ran) {
+                pill = "—";
+                detail = tr("not checked", "未检查");
+                tip = tr("not checked (overview cap or missing result)", "未检查（总览上限或缺少结果）");
+            } else {
+                tip = "check: errors=" + std::to_string(row.check_errors) + " warnings=" + std::to_string(row.check_warnings);
+                if (row.check_errors > 0) {
+                    pill = std::to_string(row.check_errors) + tr(" err", " 错误");
+                    color = ui::g_pal.err;
+                    if (row.check_warnings > 0) detail = std::to_string(row.check_warnings) + tr(" warn", " 警告");
+                } else if (row.check_warnings > 0) {
+                    pill = std::to_string(row.check_warnings) + tr(" warn", " 警告");
+                    color = ui::g_pal.warn;
+                } else {
+                    pill = "OK";
+                    color = ui::g_pal.ok;
+                }
+            }
+            table_pill_cell(pill.c_str(), color, detail, tip.c_str());
+        }
+        // --- Audit
+        {
+            std::string pill;
+            std::string detail;
+            std::string tip;
+            ImVec4 color = ui::g_pal.muted;
+            if (row.audit_failed) {
+                pill = tr("failed", "失败");
+                color = ui::g_pal.err;
+                detail = tr("command failed", "命令失败");
+                tip = tr("audit command failed; see the log", "audit 命令失败；见日志");
+            } else if (!row.audit_ran) {
+                pill = "—";
+                detail = tr("not checked", "未检查");
+                tip = tr("not checked (overview cap or missing result)", "未检查（总览上限或缺少结果）");
+            } else {
+                const std::string risk = row.audit_risk;
+                pill = std::string(tr("risk", "风险")) + " " + risk_name(risk);
+                color = risk == "high" ? ui::g_pal.err : (risk == "medium" ? ui::g_pal.warn : (risk == "low" ? ui::g_pal.ok : ui::g_pal.muted));
+                detail = std::to_string(row.audit_hits) + tr(" hits", " 命中");
+                if (row.audit_errors + row.audit_warnings > 0) {
+                    detail += " · " + std::to_string(row.audit_errors) + tr(" err", " 错误") + " " + std::to_string(row.audit_warnings) + tr(" warn", " 警告");
+                }
+                tip = "audit: risk=" + risk + " hits=" + std::to_string(row.audit_hits) + " errors=" + std::to_string(row.audit_errors) +
+                      " warnings=" + std::to_string(row.audit_warnings);
+            }
+            table_pill_cell(pill.c_str(), color, detail, tip.c_str());
+        }
+        // --- Deps (edges / conflicts / advisories / issues; all attributed from the workspace deps report)
+        {
+            std::string pill;
+            std::string detail;
+            std::string tip;
+            ImVec4 color = ui::g_pal.muted;
+            if (row.deps_failed) {
+                pill = tr("failed", "失败");
+                color = ui::g_pal.err;
+                detail = tr("command failed", "命令失败");
+                tip = tr("deps command failed; see the log", "deps 命令失败；见日志");
+            } else if (!row.deps_ran) {
+                pill = "—";
+                detail = tr("not checked", "未检查");
+                tip = tr("not checked (overview cap or missing result)", "未检查（总览上限或缺少结果）");
+            } else {
+                const bool hard = row.deps_issue_errors > 0 || row.deps_conflicts > 0;
+                const bool advisory = row.deps_issue_warnings > 0 || row.deps_soft_conflicts > 0;
+                pill = hard ? tr("issues", "问题") : (advisory ? tr("advisory", "提示") : "OK");
+                color = hard ? ui::g_pal.err : (advisory ? ui::g_pal.warn : ui::g_pal.ok);
+                detail = tr("e ", "边 ") + std::to_string(row.deps_edges) + tr(" · c ", " · 冲突 ") +
+                         std::to_string(row.deps_conflicts + row.deps_soft_conflicts) + tr(" · a ", " · 建议 ") +
+                         std::to_string(row.deps_advisories) + tr(" · i ", " · 问题 ") + std::to_string(row.deps_issues);
+                tip = "deps: edges=" + std::to_string(row.deps_edges) + " conflicts=" + std::to_string(row.deps_conflicts) +
+                      " soft_conflicts=" + std::to_string(row.deps_soft_conflicts) + " advisories=" + std::to_string(row.deps_advisories) +
+                      " issues=" + std::to_string(row.deps_issues) + " (errors=" + std::to_string(row.deps_issue_errors) +
+                      ", warnings=" + std::to_string(row.deps_issue_warnings) + ")";
+            }
+            table_pill_cell(pill.c_str(), color, detail, tip.c_str());
+        }
+        ImGui::PopID();
+    }
+    ImGui::EndTable();
+}
+
+void draw_selected_mod_diagnostics(AppState& state) {
     if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) {
         ui::empty_state(tr("Select a mod first", "请先选择模组"), tr("Pick a mod in the left panel to run diagnostics for it.", "请先在左侧选择一个模组，再运行诊断。"));
         return;
@@ -6563,6 +8244,379 @@ void draw_diagnostics_tab(AppState& state) {
         show_messages("warnings", "warning", "警告", diag_warn_color(state));
     }
 
+    ImGui::EndChild();
+}
+
+// Diagnostics tab shell: two sub-pages — per-mod diagnostics (default when a mod
+// is selected, same auto-run behavior as before) and the workspace overview
+// (`--overview` forces it on the first frame).  No SetSelected is passed every
+// frame: the only forced selection is the one-shot `diag_overview_force` flag,
+// so clicking between sub-tabs works normally.
+void draw_diagnostics_tab(AppState& state) {
+    const bool has_mod = state.selected >= 0 && state.selected < static_cast<int>(state.mods.size());
+    if (!has_mod) state.diag_page = 0;
+    if (!ImGui::BeginTabBar("diagnostics-pages")) return;
+    if (has_mod && ImGui::BeginTabItem(tr("Mod diagnostics", "当前模组诊断"))) {
+        // While --overview forces the overview sub-tab on the first frame, do
+        // not auto-run the per-mod diagnostics for the initially selected mod.
+        if (!state.diag_overview_force) {
+            state.diag_page = 1;
+            draw_selected_mod_diagnostics(state);
+        }
+        ImGui::EndTabItem();
+    }
+    if (ImGui::BeginTabItem(tr("Workspace overview", "工作区总览"), nullptr,
+                            state.diag_overview_force ? ImGuiTabItemFlags_SetSelected : 0)) {
+        state.diag_overview_force = false;
+        state.diag_page = 0;
+        draw_overview_section(state);
+        ImGui::EndTabItem();
+    }
+    ImGui::EndTabBar();
+}
+
+// --------------------------------------------------------------------------- coexist tab UI (read-only Forge/RM scan)
+
+std::string coexist_forge_type_label(const std::string& type) {
+    if (type == "nro") return tr("NRO plugin", "NRO 插件");
+    if (type == "mods-dir") return tr("mods/ layout", "mods/ 布局");
+    if (type == "plugins-dir") return tr("plugins/ dir", "plugins/ 目录");
+    if (type == "forge-dir") return tr("forge/ dir", "forge/ 目录");
+    if (type == "launcher-metadata") return tr("launcher meta", "启动器元数据");
+    return type.empty() ? "?" : type;
+}
+
+// Legacy mhgu-sdk content plugin NROs from a coexist report (exact basenames
+// mhgu-sdk.nro / mhgu_sdk_runtime.nro; the CLI already emits the advisory
+// warning — this drives the legacy flag column and the advice card).
+std::vector<std::string> coexist_legacy_paths(const json& report) {
+    std::vector<std::string> out;
+    if (!report.is_object() || !report.contains("forge") || !report["forge"].is_object()) return out;
+    for (const auto& artifact : json_array_field(report["forge"], "artifacts")) {
+        if (!artifact.is_object()) continue;
+        const std::string path = json_string(artifact, "path");
+        if (is_legacy_sdk_nro(path)) out.push_back(path);
+    }
+    return out;
+}
+
+void draw_coexist_tab(AppState& state) {
+    // Lazy auto-scan on first visit and after a workspace reload (scan_mods
+    // resets coexist_ran): read-only, one fast CLI call.  The Scan button
+    // re-runs it on demand.
+    if (!state.coexist_ran) run_coexist_scan(state);
+    ImGuiStyle& style = ImGui::GetStyle();
+    const float row_x = ImGui::GetCursorScreenPos().x;
+    const float row_y = ImGui::GetCursorScreenPos().y;
+    const float row_h = ImGui::GetFrameHeight();
+    const char* scan_label = tr("Scan coexistence", "扫描共存");
+    if (ui::primary_button(scan_label, ImVec2(ui::button_width(scan_label), row_h))) run_coexist_scan(state);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", tr("Read-only scan of the workspace root: RM mods vs Forge artifacts (.nro / mods / plugins / forge* / recomplauncher.json) + legacy mhgu-sdk plugin flags. No writes, no loading, no execution, no Forge validation.",
+                                   "对工作区根目录做只读扫描：RM 模组 vs Forge 产物（.nro / mods / plugins / forge* / recomplauncher.json）以及旧 mhgu-sdk 插件标记。不写入、不加载、不执行、不验证 Forge。"));
+    }
+    ui::toolbar_hint(tr("read-only · never writes, loads, executes or validates Forge artifacts", "只读 · 不写入、不加载、不执行、不验证 Forge 产物"));
+    ImGui::SetCursorScreenPos(ImVec2(row_x, row_y + row_h + style.ItemSpacing.y));
+    ui::path_caption(trim_copy(state.coexist_root.empty() ? state.workspace : state.coexist_root), tr("Scan root: ", "扫描根目录: "));
+    if (!state.coexist_ran) {
+        ui::empty_state(tr("Coexistence scan not run yet", "尚未运行共存扫描"),
+                        tr("Press Scan coexistence to detect RM mods (mod.ini) and legacy Forge artifacts under the workspace root using `rmtool coexist --json`. Read-only advisory hints only; Forge and RM are independent loaders.",
+                           "点击「扫描共存」使用 `rmtool coexist --json` 检测工作区根目录下的 RM 模组（mod.ini）与旧 Forge 产物。仅提供只读提示；Forge 与 RM 是两套独立加载器。"));
+        return;
+    }
+    const json& report = state.coexist_result;
+    const bool ok = report.is_object() && json_bool(report, "ok", false);
+    if (!ok) {
+        ui::section(tr("Scan failed", "扫描失败"));
+        const std::string message =
+            state.coexist_error.empty()
+                ? (state.coexist_available ? tr("coexist scan failed; see log.", "共存扫描失败，见日志。")
+                                           : tr("coexist command unavailable (rmtool coexist is not wired in this CLI); see log.", "coexist 命令不可用（本 CLI 尚未接入 rmtool coexist）；见日志。"))
+                : state.coexist_error;
+        // The JSON error report repeats the CLI's "rmtool: error: ..." line in
+        // errors[]; print it once (errors first, fallback to the summary).
+        bool message_shown = false;
+        for (const auto& item : json_array_field(report, "errors")) {
+            if (!item.is_string()) continue;
+            const std::string entry = item.get<std::string>();
+            if (entry == message) message_shown = true;
+            ImGui::PushStyleColor(ImGuiCol_Text, ui::g_pal.err);
+            ImGui::TextWrapped("%s: %s", tr("error", "错误"), entry.c_str());
+            ImGui::PopStyleColor();
+        }
+        if (!message_shown && !message.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ui::g_pal.err);
+            ImGui::TextWrapped("%s", message.c_str());
+            ImGui::PopStyleColor();
+        }
+        if (!state.coexist_output.empty()) {
+            ui::section("rmtool coexist output");
+            ascii_code_box("coexist-raw", state.coexist_output, 140.0f);
+        }
+        return;
+    }
+    const json empty_obj = json::object();
+    const json& rm = report.contains("rm") && report["rm"].is_object() ? report["rm"] : empty_obj;
+    const json& forge = report.contains("forge") && report["forge"].is_object() ? report["forge"] : empty_obj;
+    const json& rm_mods = json_array_field(rm, "mods");
+    const json& artifacts = json_array_field(forge, "artifacts");
+    const json& warnings = json_array_field(report, "warnings");
+    const json& errors = json_array_field(report, "errors");
+    const int rm_count = rm.contains("count") && rm["count"].is_number_integer() ? rm["count"].get<int>() : static_cast<int>(rm_mods.size());
+    const int forge_count = forge.contains("count") && forge["count"].is_number_integer() ? forge["count"].get<int>() : static_cast<int>(artifacts.size());
+    const bool both = json_bool(report, "both_present", false);
+    const std::vector<std::string> legacy_paths = coexist_legacy_paths(report);
+    int launcher_count = 0;
+    int presence_count = 0;
+    for (const auto& artifact : artifacts) {
+        if (!artifact.is_object()) continue;
+        if (json_string(artifact, "type") == "launcher-metadata") ++launcher_count;
+        else ++presence_count;
+    }
+    int legacy_warnings = 0;
+    for (const auto& item : warnings) {
+        if (item.is_string() && coexist_warning_is_legacy(item.get<std::string>())) ++legacy_warnings;
+    }
+    const bool legacy = !legacy_paths.empty() || legacy_warnings > 0;
+    // Display paths relative to the scan root (full absolute path in tooltips)
+    // so the narrow artifact/path columns stay readable.
+    const std::string scan_root = comparison_path(state.coexist_root.empty() ? state.workspace : state.coexist_root);
+    auto rel_path = [&](const std::string& path) -> std::string {
+        const std::string p = comparison_path(path);
+        if (scan_root.empty() || p.empty() || p == scan_root) return path;
+        std::string prefix = scan_root;
+        if (prefix.back() != '/') prefix += '/';
+        if (p.size() > prefix.size() && p.compare(0, prefix.size(), prefix) == 0) return p.substr(prefix.size());
+        return path;
+    };
+
+    // ---- summary cards
+    const float gap = 8.0f;
+    const float avail_w = std::max(640.0f, ImGui::GetContentRegionAvail().x);
+    const float card_w = std::max(118.0f, (avail_w - gap * 4.0f) / 5.0f);
+    stat_card("coexist-stat-rm", tr("RM mods", "RM 模组"), std::to_string(rm_count), ui::g_pal.info, tr("folders with mod.ini", "带 mod.ini 的模组"), card_w);
+    ImGui::SameLine(0.0f, gap);
+    {
+        std::string sub = tr("layout/plugins ", "布局/插件 ") + std::to_string(presence_count);
+        if (launcher_count > 0) sub += tr(" + launcher ", " + 启动器 ") + std::to_string(launcher_count);
+        stat_card("coexist-stat-forge", tr("Forge artifacts", "Forge 产物"), std::to_string(forge_count), ui::g_pal.violet, sub, card_w);
+    }
+    ImGui::SameLine(0.0f, gap);
+    stat_card("coexist-stat-both", tr("Both present", "同时存在"), both ? tr("yes", "是") : tr("no", "否"), both ? ui::g_pal.warn : ui::g_pal.ok,
+              both ? tr("review conflicts manually", "请人工复核冲突") : tr("no dual-loader overlap", "未同时检测到两套加载器"), card_w);
+    ImGui::SameLine(0.0f, gap);
+    stat_card("coexist-stat-legacy", tr("Legacy mhgu-sdk", "旧 mhgu-sdk 插件"), std::to_string(legacy_paths.size()),
+              legacy ? ui::g_pal.warn : ui::g_pal.ok, legacy ? tr("see advice below", "见下方提示") : tr("none detected", "未检测到"), card_w);
+    ImGui::SameLine(0.0f, gap);
+    stat_card("coexist-stat-warnings", tr("Warnings", "警告"), std::to_string(warnings.size()), warnings.empty() ? ui::g_pal.ok : ui::g_pal.warn,
+              warnings.empty() ? tr("none", "无") : (both ? tr("both loaders + hints", "双加载器 + 提示") : tr("advisory only", "仅提示")), card_w);
+    ImGui::Dummy(ImVec2(0.0f, 1.0f));
+
+    // ---- both-present state (+ read-only note)
+    if (both) {
+        ui::card_begin("coexist-both");
+        ui::push_font(ui::bold_font());
+        ImGui::PushStyleColor(ImGuiCol_Text, ui::g_pal.warn);
+        ImGui::TextUnformatted(tr("RM and Forge artifacts are both present", "RM 与 Forge 产物同时存在"));
+        ImGui::PopStyleColor();
+        ui::pop_font(ui::bold_font());
+        ui::push_font(ui::small_font());
+        ImGui::TextWrapped("%s", tr("The two loaders coexist independently; the same hook point, UI/input, or content ID may be touched twice — review conflicts manually. RM rm.hook / REPLACE / AROUND / patch_* and Forge detours are not bridged; prefer one owner per feature.",
+                                    "两套加载器独立共存；同一 hook 点、UI/输入或内容 ID 可能被触碰两次 → 请人工复核冲突。rm.hook / REPLACE / AROUND / patch_* 与 Forge detours 不桥接；优先单一功能归属。"));
+        ImGui::TextDisabled("%s", tr("Read-only presence scan only: Forge artifacts are detected, not validated, loaded or modified; no Forge code is included.",
+                                    "仅只读存在性扫描：不验证、不加载、不修改 Forge 产物；不包含任何 Forge 代码。"));
+        ui::pop_font(ui::small_font());
+        ui::card_end();
+    } else {
+        const bool no_rm = rm_count == 0;
+        const bool no_forge = artifacts.empty();
+        const std::string status =
+            no_rm && no_forge
+                ? tr("No Runtime Mods (mod.ini) or Forge plugin/mod artifacts detected under the scan root.", "扫描根目录下未检测到 RM 模组（mod.ini）或 Forge 插件/模组产物。")
+                : (no_forge ? tr("RM-only workspace: no Forge artifacts detected (RM and Forge are independent loaders).", "仅检测到 RM 模组：未检测到 Forge 产物（RM 与 Forge 是两套独立加载器）。")
+                            : tr("Forge-only workspace: no RM mods (mod.ini) detected.", "仅检测到 Forge 产物：未检测到 RM 模组（mod.ini）。"));
+        ui::card_begin("coexist-both");
+        ui::push_font(ui::small_font());
+        ImGui::PushStyleColor(ImGuiCol_Text, no_rm && no_forge ? ui::g_pal.warn : ui::g_pal.ok);
+        ImGui::TextWrapped("%s", status.c_str());
+        ImGui::PopStyleColor();
+        ImGui::TextDisabled("%s", tr("Read-only: detects presence only; never writes, loads, executes or validates Forge artifacts.",
+                                    "只读：仅检测存在，不写入、不加载、不执行、不验证 Forge 产物。"));
+        ui::pop_font(ui::small_font());
+        ui::card_end();
+    }
+    ImGui::Dummy(ImVec2(0.0f, 1.0f));
+
+    // ---- two-column body: RM mods + legacy/advice | Forge artifacts + warnings
+    const ImGuiTableFlags table_flags = ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_BordersInnerH |
+                                        ImGuiTableFlags_ScrollY | ImGuiTableFlags_Resizable;
+    const float col_gap = 10.0f;
+    const float total_w = std::max(640.0f, ImGui::GetContentRegionAvail().x);
+    const float col_h = std::max(200.0f, ImGui::GetContentRegionAvail().y - 2.0f);
+    const float left_w = std::max(300.0f, (total_w - col_gap) * 0.42f);
+    const float right_w = std::max(280.0f, total_w - left_w - col_gap);
+
+    ImGui::BeginChild("coexist-col-left", ImVec2(left_w, col_h), false);
+    {
+        ui::section(tr("RM mods", "RM 模组"), "mod.ini");
+        if (rm_mods.empty()) {
+            ui::push_font(ui::small_font());
+            ImGui::TextDisabled("%s", tr("No RM mods (mod.ini) found.", "未找到 RM 模组（mod.ini）。"));
+            ui::pop_font(ui::small_font());
+        } else {
+            const float table_h = std::max(64.0f, std::min(140.0f, 38.0f + static_cast<float>(rm_mods.size()) * 26.0f));
+            if (ImGui::BeginTable("coexist-rm-table", 3, table_flags, ImVec2(0.0f, table_h))) {
+                ImGui::TableSetupScrollFreeze(0, 1);
+                ImGui::TableSetupColumn(tr("ID", "ID"), ImGuiTableColumnFlags_WidthFixed, 120.0f);
+                ImGui::TableSetupColumn(tr("Kind", "类型"), ImGuiTableColumnFlags_WidthFixed, 62.0f);
+                ImGui::TableSetupColumn(tr("Path", "路径"), ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableHeadersRow();
+                for (const auto& mod : rm_mods) {
+                    if (!mod.is_object()) continue;
+                    ImGui::TableNextRow();
+                    if (ImGui::TableNextColumn()) {
+                        const std::string id = json_string(mod, "id");
+                        const std::string shown = ui::elide_tail(id.empty() ? "?" : id, std::max(20.0f, ImGui::GetContentRegionAvail().x), ui::small_font());
+                        ui::push_font(ui::small_font());
+                        ImGui::TextUnformatted(shown.c_str());
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", id.c_str());
+                        ui::pop_font(ui::small_font());
+                    }
+                    if (ImGui::TableNextColumn()) {
+                        const std::string kind = json_string(mod, "kind", "?");
+                        ui::pill(kind.c_str(), ui::kind_color(kind), true);
+                    }
+                    if (ImGui::TableNextColumn()) {
+                        const std::string path = json_string(mod, "path");
+                        const std::string shown = ui::elide_head(rel_path(path), std::max(60.0f, ImGui::GetContentRegionAvail().x), ui::mono_font());
+                        ui::push_font(ui::mono_font());
+                        ImGui::TextUnformatted(shown.c_str());
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", path.c_str());
+                        ui::pop_font(ui::mono_font());
+                    }
+                }
+                ImGui::EndTable();
+            }
+        }
+        ImGui::Dummy(ImVec2(0.0f, 1.0f));
+
+        ui::section(tr("Legacy mhgu-sdk content plugins", "旧 mhgu-sdk 内容插件"), tr("advisory only", "仅提示"));
+        ui::card_begin("coexist-legacy");
+        if (legacy) {
+            ui::push_font(ui::small_font());
+            ImGui::PushStyleColor(ImGuiCol_Text, ui::g_pal.warn);
+            ImGui::TextWrapped("%s (%d)", tr("Legacy mhgu-sdk content plugin detected", "检测到旧 mhgu-sdk 内容插件"), static_cast<int>(legacy_paths.size()));
+            ImGui::PopStyleColor();
+            ui::pop_font(ui::small_font());
+            ui::push_font(ui::mono_font());
+            for (const auto& path : legacy_paths) {
+                const std::string shown = ui::elide_head(rel_path(path), std::max(80.0f, ImGui::GetContentRegionAvail().x - 6.0f), ui::mono_font());
+                ImGui::TextUnformatted(shown.c_str());
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", path.c_str());
+            }
+            ui::pop_font(ui::mono_font());
+            ui::push_font(ui::small_font());
+            ImGui::PushStyleColor(ImGuiCol_Text, ui::g_pal.warn);
+            ImGui::TextWrapped("%s", tr("Legacy mhgu-sdk content and RM registrations share the same GU tables; a later conflicting ID in the same table is rejected.",
+                                        "旧 mhgu-sdk 内容与 RM 注册共享同一批 GU 表；同表后写入的冲突 ID 会被拒绝。"));
+            ImGui::PopStyleColor();
+            ImGui::TextWrapped("%s", tr("Use distinct content IDs, and back up the entire save directory before switching or mixing modes.",
+                                        "请使用不同的内容 ID，并在切换/混用模式前备份整个存档目录。"));
+            ImGui::TextDisabled("%s", "docs/FORGE-COEXISTENCE.md §2 · docs/RUNTIME-MODS-API.md §5.3.8");
+            ui::pop_font(ui::small_font());
+        } else {
+            ui::push_font(ui::small_font());
+            ImGui::PushStyleColor(ImGuiCol_Text, ui::g_pal.ok);
+            ImGui::TextWrapped("%s", tr("No legacy mhgu-sdk content plugin (mhgu-sdk.nro / mhgu_sdk_runtime.nro) detected under the scan root.",
+                                        "扫描根目录下未检测到旧 mhgu-sdk 内容插件（mhgu-sdk.nro / mhgu_sdk_runtime.nro）。"));
+            ImGui::PopStyleColor();
+            ui::pop_font(ui::small_font());
+        }
+        ui::card_end();
+    }
+    ImGui::EndChild();
+    ImGui::SameLine(0.0f, col_gap);
+
+    ImGui::BeginChild("coexist-col-right", ImVec2(right_w, col_h), false);
+    {
+        ui::section(tr("Forge artifacts", "Forge 产物"), tr("presence only", "仅检测存在"));
+        if (artifacts.empty()) {
+            ui::push_font(ui::small_font());
+            ImGui::TextDisabled("%s", tr("No Forge artifacts found.", "未找到 Forge 产物。"));
+            ui::pop_font(ui::small_font());
+        } else {
+            const float table_h = std::max(80.0f, std::min(214.0f, 38.0f + static_cast<float>(artifacts.size()) * 25.0f));
+            if (ImGui::BeginTable("coexist-forge-table", 3, table_flags, ImVec2(0.0f, table_h))) {
+                ImGui::TableSetupScrollFreeze(0, 1);
+                ImGui::TableSetupColumn(tr("Type", "类型"), ImGuiTableColumnFlags_WidthFixed, 104.0f);
+                ImGui::TableSetupColumn(tr("Flag", "标记"), ImGuiTableColumnFlags_WidthFixed, 128.0f);
+                ImGui::TableSetupColumn(tr("Path", "路径"), ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableHeadersRow();
+                for (const auto& artifact : artifacts) {
+                    if (!artifact.is_object()) continue;
+                    const std::string type = json_string(artifact, "type");
+                    const std::string path = json_string(artifact, "path");
+                    ImGui::TableNextRow();
+                    table_text_cell(coexist_forge_type_label(type), type.c_str());
+                    if (ImGui::TableNextColumn()) {
+                        if (is_legacy_sdk_nro(path)) {
+                            ui::pill(tr("legacy mhgu-sdk", "旧 mhgu-sdk"), ui::g_pal.warn, true,
+                                     tr("Known legacy mhgu-sdk content plugin NRO (mhgu-sdk.nro / mhgu_sdk_runtime.nro); see the legacy advice",
+                                        "已知旧 mhgu-sdk 内容插件 NRO（mhgu-sdk.nro / mhgu_sdk_runtime.nro）；见旧 SDK 提示"));
+                        } else if (type == "launcher-metadata") {
+                            ui::push_font(ui::small_font());
+                            ImGui::TextDisabled("%s", tr("metadata", "元数据"));
+                            ui::pop_font(ui::small_font());
+                        } else if (path_inside_any(path, rm_mods)) {
+                            ui::pill(tr("in RM mod", "位于 RM 模组"), ui::g_pal.info, true,
+                                     tr("Artifact is inside an RM mod directory (possibly a scoped companion or bundled asset); still counted for both_present",
+                                        "产物位于 RM 模组目录内（可能是 scoped 伴随或打包资源）；仍计入 both_present"));
+                        } else {
+                            ui::push_font(ui::small_font());
+                            ImGui::TextDisabled("—");
+                            ui::pop_font(ui::small_font());
+                        }
+                    }
+                    if (ImGui::TableNextColumn()) {
+                        const std::string shown = ui::elide_head(rel_path(path), std::max(60.0f, ImGui::GetContentRegionAvail().x), ui::mono_font());
+                        ui::push_font(ui::mono_font());
+                        ImGui::TextUnformatted(shown.c_str());
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", path.c_str());
+                        ui::pop_font(ui::mono_font());
+                    }
+                }
+                ImGui::EndTable();
+            }
+        }
+        ImGui::Dummy(ImVec2(0.0f, 1.0f));
+
+        ui::section(tr("Warnings", "警告"), "warnings[]");
+        const float warn_h = std::max(64.0f, ImGui::GetContentRegionAvail().y - 4.0f);
+        ImGui::BeginChild("coexist-warnings", ImVec2(0.0f, warn_h), false);
+        if (errors.empty() && warnings.empty()) {
+            ui::push_font(ui::small_font());
+            ImGui::PushStyleColor(ImGuiCol_Text, ui::g_pal.ok);
+            ImGui::TextUnformatted(tr("No warnings.", "无警告。"));
+            ImGui::PopStyleColor();
+            ui::pop_font(ui::small_font());
+        } else {
+            ui::push_font(ui::small_font());
+            for (const auto& item : errors) {
+                if (!item.is_string()) continue;
+                ImGui::PushStyleColor(ImGuiCol_Text, ui::g_pal.err);
+                ImGui::TextWrapped("%s: %s", tr("error", "错误"), item.get<std::string>().c_str());
+                ImGui::PopStyleColor();
+            }
+            for (const auto& item : warnings) {
+                if (!item.is_string()) continue;
+                ImGui::PushStyleColor(ImGuiCol_Text, ui::g_pal.warn);
+                ImGui::TextWrapped("%s: %s", tr("warning", "警告"), item.get<std::string>().c_str());
+                ImGui::PopStyleColor();
+            }
+            ui::pop_font(ui::small_font());
+        }
+        ImGui::EndChild();
+    }
     ImGui::EndChild();
 }
 
@@ -7931,14 +9985,19 @@ void compute_tab_badges(const AppState& state, TabBadge out[kTabCount]) {
         out[TabPorts].color = ui::g_pal.info;
         out[TabPorts].text = std::to_string(state.ports_result["modules"].size());
     }
-    // Diagnostics: count of failing sections (explain / locale / deps).
-    if (state.explain_ran || state.locale_ran || state.deps_ran) {
+    // Diagnostics: count of failing sections (explain / locale / deps) plus the
+    // workspace overview when its batch run found failures/findings.
+    if (state.explain_ran || state.locale_ran || state.deps_ran || state.overview.ran) {
         const bool explain_bad = state.explain_ran && (!state.explain_result.is_object() || !state.explain_result.value("ok", false));
         const bool locale_bad = state.locale_ran && (!state.locale_report.is_object() || !state.locale_report.value("ok", false));
         const bool deps_bad = state.deps_ran && (!state.deps_result.is_object() || !state.deps_result.value("ok", false));
-        const int bad = static_cast<int>(explain_bad) + static_cast<int>(locale_bad) + static_cast<int>(deps_bad);
+        const OverviewState& ov = state.overview;
+        const bool overview_err = ov.ran && (ov.partial || ov.check_mod_errors > 0 || ov.deps_errors > 0 || ov.audit_high > 0);
+        const bool overview_bad = overview_err || (ov.ran && (ov.deps_issues > 0 || ov.deps_soft_conflicts > 0 || ov.check_mod_warnings > 0));
+        const int bad = static_cast<int>(explain_bad) + static_cast<int>(locale_bad) + static_cast<int>(deps_bad) +
+                        static_cast<int>(overview_bad);
         out[TabDiagnostics].show = true;
-        out[TabDiagnostics].color = explain_bad ? ui::g_pal.err : (bad ? ui::g_pal.warn : ui::g_pal.ok);
+        out[TabDiagnostics].color = (explain_bad || overview_err) ? ui::g_pal.err : (bad ? ui::g_pal.warn : ui::g_pal.ok);
         out[TabDiagnostics].text = bad ? std::to_string(bad) : "OK";
     }
     // Release: readiness; failing report shows error+warning count (or "!").
@@ -7956,9 +10015,22 @@ void compute_tab_badges(const AppState& state, TabBadge out[kTabCount]) {
             out[TabRelease].text = (errors + warnings) ? std::to_string(errors + warnings) : "!";
         }
     }
+    // Coexist: warnings count (both-present/legacy/launcher/scoped hints);
+    // "OK" when clean, "!" when the scan failed or the report is unusable.
+    if (state.coexist_ran) {
+        out[TabCoexist].show = true;
+        if (!state.coexist_result.is_object() || !state.coexist_result.value("ok", false)) {
+            out[TabCoexist].color = ui::g_pal.err;
+            out[TabCoexist].text = "!";
+        } else {
+            const size_t warnings = json_array_size(state.coexist_result, "warnings");
+            out[TabCoexist].color = warnings ? ui::g_pal.warn : ui::g_pal.ok;
+            out[TabCoexist].text = warnings ? std::to_string(warnings) : "OK";
+        }
+    }
 }
 
-// Custom pill tab strip: 14 tabs in visual order (== TabId == `--tab N`), with
+// Custom pill tab strip: 15 tabs in visual order (== TabId == `--tab N`), with
 // badges, hover/selected styling and automatic wrapping on narrow windows.
 // Returns the clicked tab index, or -1.  Layout advances below the bar.
 int draw_tab_strip(AppState& state) {
@@ -7966,7 +10038,7 @@ int draw_tab_strip(AppState& state) {
         tr("Manifest", "清单"), tr("Check", "检查"), tr("Load plan", "加载计划"), tr("Audit", "审计"),
         tr("Inspect", "体检"), tr("Files", "源码"), tr("Locales", "本地化"), tr("Builder", "构建"),
         tr("Pack", "打包"), tr("API Catalog", "API 目录"), tr("Ports", "移植工具"), tr("Run", "运行"),
-        tr("Diagnostics", "诊断"), tr("Release", "发布")};
+        tr("Diagnostics", "诊断"), tr("Release", "发布"), tr("Coexist", "共存")};
     TabBadge badges[kTabCount];
     compute_tab_badges(state, badges);
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -7997,7 +10069,7 @@ int draw_tab_strip(AppState& state) {
         items[i] = {start.x + x, start.y + y, w};
         x += w + gap;
         // Breathing room between logical groups: authoring | build/pack |
-        // catalogs/ports/run | diagnostics/release.
+        // catalogs/ports/run | diagnostics/release/coexist.
         if (i == 5 || i == 8 || i == 11) x += 7.0f;
     }
     const float total_h = y + row_h + bar_pad;
@@ -8102,6 +10174,9 @@ void draw_detail_content(AppState& state) {
         case TabRelease:
             draw_release_tab(state);
             break;
+        case TabCoexist:
+            draw_coexist_tab(state);
+            break;
         default:
             state.active_tab = TabManifest;
             draw_manifest_tab(state);
@@ -8186,17 +10261,19 @@ void print_usage() {
         "  --cjk-font PATH      TTF/OTF font for CJK glyphs (default: auto-detect Noto CJK / MS YaHei)\n"
         "  --no-cjk-font        keep the default ASCII font (English UI labels)\n"
         "  --select MOD|N       start with the given mod (directory name or 0-based index)\n"
-        "  --tab NAME|N         start on a detail tab; N is the visual position 0..13 (0 manifest, 1 check, 2 load-plan, 3 audit, 4 inspect, 5 files, 6 locales, 7 builder, 8 pack, 9 catalog, 10 ports, 11 run, 12 diagnostics, 13 release)\n"
-        "                       NAME: manifest check load-plan audit inspect files locales builder pack catalog ports run diagnostics release\n"
+        "  --tab NAME|N         start on a detail tab; N is the visual position 0..14 (0 manifest, 1 check, 2 load-plan, 3 audit, 4 inspect, 5 files, 6 locales, 7 builder, 8 pack, 9 catalog, 10 ports, 11 run, 12 diagnostics, 13 release, 14 coexist)\n"
+        "                       NAME: manifest check load-plan audit inspect files locales builder pack catalog ports run diagnostics release coexist\n"
         "  --self-test          headless check of catalog + snippet insertion + checks/audit/diagnostics + release review + pack/install/launch/builder + ports forms (no window; for CI)\n"
         "  --self-test-authoring  read-only template and dependency checks; prints `authoring self-test OK: mods=... ready=... templates=... available=... edges=... problems=...`\n"
         "  --load-plan          check all scanned mods (alias: --deps-report)\n"
         "  --check-report       open Check and validate the selected mod\n"
         "  --templates          open the template gallery\n"
         "  --batch SPEC         preview a batch specification without writing a mod\n"
+        "  --builder-demo TYPE  open Builder with a demo entry prefilled (item|armor|weapon|style; locales / multi-level / style fields; writes nothing until Generate)\n"
         "  --self-test-locale   headless read-only locale report + preview (requires locales/en.ini)\n"
         "  --self-test-install  exercise install guards and rollback in an isolated .work fixture\n"
         "  --locale-report      open Locales and run a read-only report on startup\n"
+        "  --overview           open Diagnostics > Workspace overview and batch-run list/check/audit/deps/coexist (read-only; no mod code)\n"
         "  --frames N           render N frames then exit (0 = until closed)\n"
         "  --screenshot PATH    save the last rendered frame as BMP (implies --frames 3 unless set)\n"
         "  --help               show this help\n");
@@ -8235,6 +10312,7 @@ int main(int argc, char** argv) {
     bool test_install = false;
     bool test_authoring = false;
     bool no_cjk_font = false;
+    bool open_overview = false;
     int frames = 0;
     std::string screenshot_path;
     std::string initial_select;
@@ -8268,6 +10346,13 @@ int main(int argc, char** argv) {
             if (!next(state.create.spec)) return 2;
             state.pending_tab = TabBuilder;
             state.open_builder = "batch";
+        } else if (arg == "--builder-demo") {
+            std::string value;
+            if (!next(value)) return 2;
+            if (!apply_builder_demo(state, lower(value))) {
+                std::fprintf(stderr, "rmworkbench: --builder-demo must be item, armor, weapon or style\n");
+                return 2;
+            }
         } else if (arg == "--self-test-locale") {
             test_locale = true;
         } else if (arg == "--self-test-install") {
@@ -8275,6 +10360,12 @@ int main(int argc, char** argv) {
         } else if (arg == "--locale-report") {
             state.open_locale = true;
             state.pending_tab = TabLocales;
+        } else if (arg == "--overview") {
+            open_overview = true;
+            state.diag_page = 0;
+            state.diag_overview_force = true;
+            state.pending_tab = TabDiagnostics;
+            state.active_tab = TabDiagnostics;
         } else if (arg == "--relink") {
             if (!next(state.bridge.relink)) return 2;
         } else if (arg == "--ports") {
@@ -8325,15 +10416,16 @@ int main(int argc, char** argv) {
             else if (key == "run" || key == "运行") index = TabRun;
             else if (key == "diagnostics" || key == "diag" || key == "诊断") index = TabDiagnostics;
             else if (key == "release" || key == "发布") index = TabRelease;
+            else if (key == "coexist" || key == "共存") index = TabCoexist;
             else if (!key.empty() && std::all_of(key.begin(), key.end(), [](unsigned char c) { return std::isdigit(c); })) {
                 const int parsed = std::atoi(key.c_str());
-                // Numeric indices are visual positions (0..13), identical to the
+                // Numeric indices are visual positions (0..14), identical to the
                 // TabId values and the rendered tab order.
                 if (parsed >= 0 && parsed < kTabCount) index = parsed;
             }
             if (index < 0) {
                 std::fprintf(stderr,
-                             "rmworkbench: --tab expects 0..13 (visual order) or manifest/check/load-plan/audit/inspect/files/locales/builder/pack/catalog/ports/run/diagnostics/release\n");
+                             "rmworkbench: --tab expects 0..14 (visual order) or manifest/check/load-plan/audit/inspect/files/locales/builder/pack/catalog/ports/run/diagnostics/release/coexist\n");
                 return 2;
             }
             state.active_tab = index;
@@ -8454,6 +10546,7 @@ int main(int argc, char** argv) {
         if (initial_select.empty()) select_locale_mod(state);
         state.locale.report(state.bridge, state.mods[state.selected]);
     }
+    if (open_overview) run_workspace_overview(state);
     if (!state.bridge.ports.empty()) {
         std::error_code ec;
         if (fs::is_directory(fs::u8path(state.bridge.ports), ec)) run_ports_list(state);
