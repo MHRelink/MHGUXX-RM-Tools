@@ -411,6 +411,11 @@ struct AppState {
     std::string release_archive_name;
     std::string release_archive_out;
     bool release_archive_force = false;
+    // Optional `--siblings DIR` passed to `rmtool release` for the read-only
+    // review, the archive action and the pack-only action (dependency
+    // analysis; empty = CLI default parent of MOD_DIR).  Editable option kept
+    // across mod/workspace switches; CLI warnings/errors pass through.
+    std::string release_siblings;
     // `--with-index` (generate <out>/index.json; also signed when --key is
     // set) and the Ed25519 key paths for the archive action.  The key files
     // are only passed to the CLI by path: their contents are never read,
@@ -425,6 +430,30 @@ struct AppState {
     std::string release_archive_error;
     int release_archive_exit_code = -1;
     std::string release_archive_log;
+    // Explicit pack-only release (`运行发布（不归档）`): `rmtool release MOD
+    // [--out DIR] [--siblings DIR] [--force] --json` (no `--archive`) writes
+    // the .rmod + release.json + RELEASE.md only (no release ZIP).  The
+    // archive-only options (`--with-index`/`--key`/`--pub`/`--archive-name`)
+    // stay in the form (retained) but are never passed in pack-only mode.
+    // `release_pack_only` is the editable checkbox; the rest is transient
+    // result state cleared like the archive action on review/switch.
+    bool release_pack_only = false;
+    bool release_pack_ran = false;
+    bool release_pack_ok = false;
+    std::string release_pack_error;
+    int release_pack_exit_code = -1;
+    std::string release_pack_log;
+    // Release archive keygen (`生成密钥（pack keygen）`) + `Use Pack key`:
+    // writes a throwaway/workspace Ed25519 pair via `rmtool pack keygen --out
+    // DIR` into a workspace-local `.work/keys/release` directory by default,
+    // refuses existing key files unless Overwrite existing keys is ticked and
+    // refuses the Relink checkout; fills `--key`/`--pub` with the generated
+    // paths.  Only paths are filled/logged; key contents are never read here.
+    // `release_key_note_kind`: 0 none, 1 ok, 2 warning, 3 error.
+    std::string release_archive_keygen_dir;
+    bool release_archive_keygen_overwrite = false;
+    std::string release_key_note;
+    int release_key_note_kind = 0;
     std::string release_verify_path;
     bool release_verify_ran = false;
     bool release_verify_ok = false;
@@ -433,6 +462,21 @@ struct AppState {
     std::string release_verify_log;
     int release_verify_exit_code = -1;
     bool release_verify_open = false;  // one-shot: auto-open section after a run/startup flag
+    // Independent `rmtool index-verify` panel (read-only detached Ed25519
+    // index signature verification; no Relink checkout, no MOD_DIR, no
+    // writes).  The three path inputs are retained options; results are
+    // cleared by reset_release() on a mod/workspace switch while the typed
+    // paths stay.
+    std::string release_index_verify_index;
+    std::string release_index_verify_sig;
+    std::string release_index_verify_pub;
+    bool release_index_verify_ran = false;
+    bool release_index_verify_ok = false;
+    json release_index_verify_result;
+    std::string release_index_verify_error;
+    std::string release_index_verify_log;
+    int release_index_verify_exit_code = -1;
+    bool release_index_verify_open = false;  // one-shot: auto-open after a run/startup flag
     std::map<std::string, json> explain_topic_cache;
     std::string diag_mod;
     std::string relink_exe;
@@ -586,6 +630,11 @@ enum class DialogTarget {
     VerifyArchive,
     ReleaseArchiveKey,
     ReleaseArchivePub,
+    ReleaseSiblings,
+    ReleaseKeygenDir,
+    IndexVerifyIndex,
+    IndexVerifySig,
+    IndexVerifyPub,
 };
 SDL_Window* g_window = nullptr;
 
@@ -626,6 +675,11 @@ void apply_selection(AppState& state, DialogTarget target, const std::string& ch
     else if (target == DialogTarget::VerifyArchive) state.release_verify_path = chosen;
     else if (target == DialogTarget::ReleaseArchiveKey) state.release_archive_key = chosen;
     else if (target == DialogTarget::ReleaseArchivePub) state.release_archive_pub = chosen;
+    else if (target == DialogTarget::ReleaseSiblings) state.release_siblings = chosen;
+    else if (target == DialogTarget::ReleaseKeygenDir) state.release_archive_keygen_dir = chosen;
+    else if (target == DialogTarget::IndexVerifyIndex) state.release_index_verify_index = chosen;
+    else if (target == DialogTarget::IndexVerifySig) state.release_index_verify_sig = chosen;
+    else if (target == DialogTarget::IndexVerifyPub) state.release_index_verify_pub = chosen;
     state.status = "path selected";
 }
 
@@ -638,6 +692,8 @@ void pick_folder(AppState& state, DialogTarget target) {
     else if (target == DialogTarget::GameDir) initial = state.game_dir;
     else if (target == DialogTarget::BuilderDest) initial = state.builder_dest;
     else if (target == DialogTarget::CiRepo) initial = state.release_ci_repo;
+    else if (target == DialogTarget::ReleaseSiblings) initial = state.release_siblings.empty() ? state.workspace : state.release_siblings;
+    else if (target == DialogTarget::ReleaseKeygenDir) initial = state.release_archive_keygen_dir.empty() ? state.workspace : state.release_archive_keygen_dir;
     SDL_ShowOpenFolderDialog(folder_dialog_cb, reinterpret_cast<void*>(static_cast<intptr_t>(target)), g_window,
                              initial.empty() ? nullptr : initial.c_str(), false);
 }
@@ -2090,6 +2146,25 @@ void reset_release(AppState& state) {
     state.release_archive_error.clear();
     state.release_archive_exit_code = -1;
     state.release_archive_log.clear();
+    // Pack-only release result + keygen/Use Pack key notice: transient like the
+    // archive result.  Editable options (pack-only checkbox, --siblings, key
+    // dir/overwrite, key paths) stay so typed input is not lost.
+    state.release_pack_ran = false;
+    state.release_pack_ok = false;
+    state.release_pack_error.clear();
+    state.release_pack_exit_code = -1;
+    state.release_pack_log.clear();
+    state.release_key_note.clear();
+    state.release_key_note_kind = 0;
+    // Independent index signature verification: results cleared on a
+    // mod/workspace switch; the three path inputs stay.
+    state.release_index_verify_ran = false;
+    state.release_index_verify_ok = false;
+    state.release_index_verify_result = json();
+    state.release_index_verify_error.clear();
+    state.release_index_verify_log.clear();
+    state.release_index_verify_exit_code = -1;
+    state.release_index_verify_open = false;
     state.release_verify_ran = false;
     state.release_verify_ok = false;
     state.release_verify_result = json();
@@ -2482,12 +2557,15 @@ ReleaseSignCheck release_sign_options_check(bool report_only, bool archive, bool
 // --json`); `archive` switches to pack mode and adds `--archive` plus the
 // optional `--archive-name`, `--out` and `--force` only when set.  `--with-
 // index`, `--key` and `--pub` are appended only when requested/non-empty, in
-// that order (before `--force`); the existing report-only argv is byte-for-
-// byte unchanged because the new defaults are false/empty.  `--json` always
-// stays last so logs/self-test assertions match the CLI contract.
+// that order (before `--force`); `--siblings DIR` is appended after `--out`
+// and before `--key` only when non-empty.  The existing report-only/archive
+// argv (and the 2026-12-31 `--with-index`/`--key`/`--pub` vectors) are byte-
+// for-byte unchanged because the new defaults are false/empty.  `--json`
+// always stays last so logs/self-test assertions match the CLI contract.
 std::vector<std::string> build_release_args(const std::string& mod, bool report_only, bool archive, const std::string& archive_name,
                                             const std::string& out_dir, bool force, bool with_index = false,
-                                            const std::string& key = {}, const std::string& pub = {}) {
+                                            const std::string& key = {}, const std::string& pub = {},
+                                            const std::string& siblings = {}) {
     std::vector<std::string> args = {"release", mod};
     if (report_only) args.push_back("--report-only");
     if (archive) args.push_back("--archive");
@@ -2502,6 +2580,11 @@ std::vector<std::string> build_release_args(const std::string& mod, bool report_
         args.push_back("--out");
         args.push_back(clean_out);
     }
+    const std::string clean_siblings = trim_copy(siblings);
+    if (!clean_siblings.empty()) {
+        args.push_back("--siblings");
+        args.push_back(clean_siblings);
+    }
     const std::string clean_key = trim_copy(key);
     if (!clean_key.empty()) {
         args.push_back("--key");
@@ -2511,6 +2594,28 @@ std::vector<std::string> build_release_args(const std::string& mod, bool report_
     if (!clean_pub.empty()) {
         args.push_back("--pub");
         args.push_back(clean_pub);
+    }
+    if (force) args.push_back("--force");
+    args.push_back("--json");
+    return args;
+}
+
+// Compose the explicit pack-only `rmtool release` argv (write release without
+// `--archive`): `release MOD [--out DIR] [--siblings DIR] [--force] --json`.
+// `--with-index`/`--key`/`--pub`/`--archive-name` are archive-only and are
+// never emitted here; the form values stay for a later archive run.
+std::vector<std::string> build_release_pack_args(const std::string& mod, const std::string& out_dir, bool force,
+                                                 const std::string& siblings = {}) {
+    std::vector<std::string> args = {"release", mod};
+    const std::string clean_out = trim_copy(out_dir);
+    if (!clean_out.empty()) {
+        args.push_back("--out");
+        args.push_back(clean_out);
+    }
+    const std::string clean_siblings = trim_copy(siblings);
+    if (!clean_siblings.empty()) {
+        args.push_back("--siblings");
+        args.push_back(clean_siblings);
     }
     if (force) args.push_back("--force");
     args.push_back("--json");
@@ -2717,6 +2822,242 @@ std::string release_archive_ok_log_line(const BundleSummary& bundle, const Relea
     return out;
 }
 
+// --------------------------------------------------------------------------- pack-only release (`运行发布（不归档）`)
+//
+// `release MOD [--out DIR] [--siblings DIR] [--force] --json` writes the
+// `.rmod` + release.json + RELEASE.md only (no `--archive`, no release ZIP).
+// The additive `archive` record is the `.rmod`; `bundle`/`index` are absent.
+struct ReleasePackSummary {
+    bool valid = false;
+    std::string path;
+    std::string sha256;
+    long long size = -1;
+    bool signed_flag = false;
+    bool verified = false;
+};
+
+ReleasePackSummary parse_release_pack_summary(const json& report) {
+    ReleasePackSummary out;
+    if (!report.is_object() || json_string(report, "mode") != "pack") return out;
+    const json& archive = json_field(report, "archive");
+    if (!archive.is_object()) return out;
+    out.path = json_string(archive, "path");
+    out.sha256 = json_string(archive, "sha256");
+    if (archive.contains("size") && archive["size"].is_number_integer()) out.size = archive["size"].get<long long>();
+    out.signed_flag = json_bool(archive, "signed", false);
+    out.verified = json_bool(archive, "verified", false);
+    out.valid = !out.path.empty() && !out.sha256.empty() && out.size >= 0;
+    return out;
+}
+
+// `archive: <rmod> (sha256 <sha>, <size> bytes, signed=…, verified=…)` — the
+// log detail and Copy-summary line for a pack-only release.
+std::string release_pack_summary_line(const ReleasePackSummary& pack) {
+    if (!pack.valid) return "archive: not built";
+    return "archive: " + pack.path + " (sha256 " + pack.sha256 + ", " + std::to_string(pack.size) + " bytes, signed=" +
+           (pack.signed_flag ? "true" : "false") + ", verified=" + (pack.verified ? "true" : "false") + ")";
+}
+
+// Inline/summary line for a successful pack-only release (`运行发布（不归档）`).
+std::string release_pack_ok_log_line(const ReleasePackSummary& pack) {
+    if (!pack.valid) return "release pack OK";
+    return "release pack OK: " + pack.path + " (" + std::to_string(pack.size) + " bytes, sha256 " + pack.sha256 + ") · signed=" +
+           (pack.signed_flag ? "true" : "false") + " verified=" + (pack.verified ? "true" : "false") + " · no release ZIP (pack only)";
+}
+
+// Resolve the Release keygen output directory: an explicit field wins
+// (relative to `cwd` when relative); empty = `<workspace>/.work/keys/release`
+// (plain `<cwd>/.work/keys/release` when no workspace is set).  Keys are
+// workspace/cwd-local, outside the release outputs and never committed.
+std::string resolve_release_keygen_dir(const std::string& field, const std::string& workspace, const std::string& cwd) {
+    const fs::path base = fs::u8path(cwd);
+    const std::string raw = trim_copy(field);
+    if (!raw.empty()) {
+        fs::path p = fs::u8path(raw);
+        if (p.is_relative()) p = base / p;
+        return p.lexically_normal().u8string();
+    }
+    const std::string ws = trim_copy(workspace);
+    fs::path root = ws.empty() ? base : fs::u8path(ws);
+    if (root.is_relative()) root = base / root;
+    return (root / ".work" / "keys" / "release").lexically_normal().u8string();
+}
+
+// True when `path` is `root` itself or below it (component-prefix compare, so
+// `/a/bc` is not inside `/a/b`).  Used to refuse writing generated keys into
+// the Relink checkout.
+bool path_is_within(const std::string& path, const std::string& root) {
+    if (trim_copy(path).empty() || trim_copy(root).empty()) return false;
+    const fs::path p = fs::u8path(path).lexically_normal();
+    const fs::path r = fs::u8path(root).lexically_normal();
+    auto pit = p.begin();
+    for (auto rit = r.begin(); rit != r.end(); ++rit, ++pit) {
+        if (rit->empty()) continue;
+        if (pit == p.end() || *pit != *rit) return false;
+    }
+    return true;
+}
+
+struct ReleaseKeygenCheck {
+    std::string error;
+    std::string key_path;
+    std::string pub_path;
+    bool key_exists = false;
+    bool pub_exists = false;
+};
+
+// Pre-flight guard for the Release keygen action (`pack keygen --out DIR`):
+// upstream keygen overwrites existing ed25519.key/.pub silently, so the
+// Workbench refuses before spawning unless Overwrite existing keys is ticked;
+// it also refuses to write inside the Relink checkout.  `dir` is resolved.
+ReleaseKeygenCheck release_keygen_options_check(const std::string& dir, bool overwrite, const std::string& relink) {
+    ReleaseKeygenCheck out;
+    const std::string clean = trim_copy(dir);
+    if (clean.empty()) {
+        out.error = "key directory required";
+        return out;
+    }
+    const fs::path root = fs::u8path(clean);
+    out.key_path = (root / "ed25519.key").lexically_normal().u8string();
+    out.pub_path = (root / "ed25519.pub").lexically_normal().u8string();
+    if (!trim_copy(relink).empty() && path_is_within(clean, relink)) {
+        out.error = "refusing to write keys inside the Relink checkout: " + root.lexically_normal().u8string() +
+                    " (choose a workspace/cwd key directory)";
+        return out;
+    }
+    std::error_code ec;
+    out.key_exists = fs::exists(fs::u8path(out.key_path), ec);
+    ec.clear();
+    out.pub_exists = fs::exists(fs::u8path(out.pub_path), ec);
+    if (!overwrite && (out.key_exists || out.pub_exists)) {
+        out.error = "key file already exists: " + (out.key_exists ? out.key_path : out.pub_path) +
+                    " (enable Overwrite existing keys or choose another key directory; existing files were not touched)";
+    }
+    return out;
+}
+
+// --------------------------------------------------------------------------- independent index signature verification (`rmtool index-verify`)
+//
+// Read-only detached Ed25519 verification of `index.json` (+ default
+// `<index>.sig`) against a pinned public key.  Needs no Relink checkout and no
+// MOD_DIR (the Workbench calls it without the bridge's `--relink`/`--ports`
+// prefix) and writes nothing.  It checks the signature over the exact index
+// bytes and the index structure only; the CLI always adds the boundary warning
+// that archive signatures, SHA-256 entries and mod contents are not verified.
+struct IndexVerifySummary {
+    bool valid = false;   // usable index-verify report (mode/index/signature/errors[])
+    bool ok = false;      // valid + ok=true + exit 0 + no errors + signature.verified
+    int exit_code = -1;
+    std::string index_path;
+    std::string index_sha256;
+    long long index_size = -1;
+    int index_count = 0;
+    std::string signature_path;
+    std::string signature_algorithm;
+    bool signature_verified = false;
+    std::string public_key;
+    std::vector<std::string> errors;
+    std::vector<std::string> warnings;
+};
+
+// Resolve a user path field to an absolute path against `cwd` (empty stays
+// empty).  Used by the index-verify panel so the command echo/card show the
+// concrete files being verified (same resolution as the CLI).
+std::string resolve_abs_path_field(const std::string& raw, const std::string& cwd) {
+    const std::string clean = trim_copy(raw);
+    if (clean.empty()) return {};
+    fs::path p = fs::u8path(clean);
+    if (p.is_relative()) p = fs::u8path(cwd) / p;
+    return p.lexically_normal().u8string();
+}
+
+// Default detached signature path for an index file: `<index>.sig` (what the
+// CLI derives when `--sig` is omitted).  Empty index -> empty.
+std::string derived_index_verify_sig(const std::string& index_abs) {
+    const std::string clean = trim_copy(index_abs);
+    return clean.empty() ? std::string() : fs::u8path(clean + ".sig").lexically_normal().u8string();
+}
+
+// Pre-validation mirroring the CLI fatal contract: INDEX is required and
+// `--pub` is required to verify an index signature (CLI exits 2 otherwise).
+std::string index_verify_options_error(const std::string& index_field, const std::string& pub_field) {
+    if (trim_copy(index_field).empty()) return "index path required";
+    if (trim_copy(pub_field).empty()) return "--pub PUBLIC.pem is required to verify an index signature";
+    return {};
+}
+
+// `rmtool index-verify <index> [--sig SIG] --pub PUB --json`: no --relink, no
+// MOD_DIR, no --force/output flags (read-only); `--sig` is omitted when empty
+// so the CLI verifies the default `<index>.sig`.
+std::vector<std::string> build_index_verify_args(const std::string& index_abs, const std::string& sig_abs = {},
+                                                 const std::string& pub_abs = {}) {
+    std::vector<std::string> args = {"index-verify", trim_copy(index_abs)};
+    const std::string sig = trim_copy(sig_abs);
+    if (!sig.empty()) {
+        args.push_back("--sig");
+        args.push_back(sig);
+    }
+    const std::string pub = trim_copy(pub_abs);
+    if (!pub.empty()) {
+        args.push_back("--pub");
+        args.push_back(pub);
+    }
+    args.push_back("--json");
+    return args;
+}
+
+// Parse `rmtool index-verify ... --json`.  `exit_code` is the CLI exit code
+// (0 verified, 1 verification failure with JSON, 2 fatal with no JSON).
+// `valid` means the payload is a usable report; `ok` additionally requires
+// ok=true, exit 0, an empty errors list and signature.verified=true.
+IndexVerifySummary parse_index_verify_report(const json& report, int exit_code) {
+    IndexVerifySummary out;
+    out.exit_code = exit_code;
+    if (!report.is_object() || json_string(report, "mode") != "index-verify") return out;
+    const json& index = json_field(report, "index");
+    const json& signature = json_field(report, "signature");
+    // json_field() returns a shared empty object for missing keys, so require
+    // the keys explicitly (a missing `signature`/`index` must not parse).
+    if (!report.contains("index") || !index.is_object() || !report.contains("signature") || !signature.is_object() ||
+        !report.contains("errors") || !report["errors"].is_array())
+        return out;
+    out.valid = true;
+    out.index_path = json_string(index, "path");
+    out.index_sha256 = json_string(index, "sha256");
+    if (index.contains("size") && index["size"].is_number_integer()) out.index_size = index["size"].get<long long>();
+    if (index.contains("count") && index["count"].is_number_integer()) out.index_count = index["count"].get<int>();
+    out.signature_path = json_string(signature, "path");
+    out.signature_algorithm = json_string(signature, "algorithm", "ed25519");
+    if (out.signature_algorithm.empty()) out.signature_algorithm = "ed25519";
+    out.signature_verified = json_bool(signature, "verified", false);
+    out.public_key = json_string(report, "public_key");
+    for (const auto& item : report["errors"]) {
+        if (item.is_string()) out.errors.push_back(item.get<std::string>());
+    }
+    for (const auto& item : json_field(report, "warnings")) {
+        if (item.is_string()) out.warnings.push_back(item.get<std::string>());
+    }
+    out.ok = json_bool(report, "ok", false) && exit_code == 0 && out.errors.empty() && out.signature_verified;
+    return out;
+}
+
+// Inline/log summary line for `run_index_verify` (mirrors verify_archive_log_line).
+std::string index_verify_log_line(const std::string& path, const IndexVerifySummary& summary, const std::string& error = {}) {
+    const std::string shown = summary.valid && !summary.index_path.empty() ? summary.index_path : path;
+    if (summary.valid) {
+        if (summary.ok) {
+            return "index-verify OK: " + shown + " (sha256 " + summary.index_sha256 + ", " + std::to_string(summary.index_size) +
+                   " bytes, " + std::to_string(summary.index_count) + " mods, " + summary.signature_algorithm + " verified, signature " +
+                   (summary.signature_path.empty() ? std::string("(default)") : summary.signature_path) + ")";
+        }
+        const std::string first = summary.errors.empty() ? std::string("verification failed") : summary.errors.front();
+        return "index-verify FAILED (" + std::to_string(summary.errors.size()) + " error(s), rc=" + std::to_string(summary.exit_code) +
+               "): " + shown + " · " + first;
+    }
+    const std::string reason = error.empty() ? "no JSON report" : error;
+    return "index-verify failed (rc=" + std::to_string(summary.exit_code) + "): " + reason;
+}
+
 // Inline/summary line for the verify-archive action.  `path` is the verified
 // bundle path (or the user input for fatal errors), `summary` is the parsed
 // report (invalid when the CLI exited 2 / produced no JSON) and `error` is the
@@ -2744,7 +3085,7 @@ bool fetch_release_report(AppState& state, const std::string& mod, json& result,
     result = json();
     error.clear();
     exit_code = 0;
-    const std::vector<std::string> args = build_release_args(mod, true, false, {}, {}, false);
+    const std::vector<std::string> args = build_release_args(mod, true, false, {}, {}, false, false, {}, {}, state.release_siblings);
     if (!rmwb::run_rmtool_json(state.bridge, args, result, exit_code, error)) {
         result = json();
         return false;
@@ -2767,6 +3108,13 @@ bool run_release_review(AppState& state) {
     state.release_archive_error.clear();
     state.release_archive_exit_code = -1;
     state.release_archive_log.clear();
+    // The pack-only action is the other write action; drop its inline result
+    // too so only the read-only review remains in `release_result`.
+    state.release_pack_ran = false;
+    state.release_pack_ok = false;
+    state.release_pack_error.clear();
+    state.release_pack_exit_code = -1;
+    state.release_pack_log.clear();
     if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) {
         state.release_error = "no mod selected";
         state.release_available = false;
@@ -3009,6 +3357,12 @@ bool run_release_archive(AppState& state) {
     state.release_archive_error.clear();
     state.release_archive_exit_code = -1;
     state.release_archive_log.clear();
+    // The pack-only action is the other write action; drop its inline result.
+    state.release_pack_ran = false;
+    state.release_pack_ok = false;
+    state.release_pack_error.clear();
+    state.release_pack_exit_code = -1;
+    state.release_pack_log.clear();
     if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) {
         state.release_archive_error = "no mod selected";
         state.release_archive_log = "release archive failed: no mod selected";
@@ -3031,8 +3385,8 @@ bool run_release_archive(AppState& state) {
         append_log(state, "[release] " + state.release_archive_log);
         return false;
     }
-    const std::vector<std::string> args =
-        build_release_args(mod, false, true, name, out, state.release_archive_force, with_index, key, pub);
+    const std::vector<std::string> args = build_release_args(mod, false, true, name, out, state.release_archive_force, with_index, key, pub,
+                                                              trim_copy(state.release_siblings));
     json result;
     int code = 0;
     std::string error;
@@ -3072,6 +3426,81 @@ bool run_release_archive(AppState& state) {
     if (index.requested) log += "\n[release] " + release_index_log_line(index);
     // Surface CLI warnings (audit risk, key-without-pub unverified signature,
     // multi-archive index/bundle mismatch) in the log as well as the card.
+    for (const auto& item : json_field(result, "warnings")) {
+        if (item.is_string()) log += "\n[release] warning: " + item.get<std::string>();
+    }
+    if (!ok) {
+        for (const auto& item : json_field(result, "errors")) {
+            if (item.is_string()) log += "\n[release] error: " + item.get<std::string>();
+        }
+    }
+    append_log(state, log + "\n[release] command: " + format_command_line(args));
+    return ok;
+}
+
+// Explicit pack-only release action (`运行发布（不归档）`): `rmtool release
+// MOD [--out DIR] [--siblings DIR] [--force] --json` with no `--archive` (and
+// never `--with-index`/`--key`/`--pub`/`--archive-name`, which stay
+// archive-only).  Writes the `.rmod` + release.json + RELEASE.md under --out
+// (CLI default: `dist` relative to the Workbench working directory) and no
+// release ZIP/index.  The pack-mode report is stored in `release_result` so
+// the review summary renders `.rmod`/checks/warnings; fatal CLI errors (exit 2
+// / no JSON) keep the previous report and surface the CLI's error line.
+bool run_release_pack(AppState& state) {
+    state.release_pack_ran = true;
+    state.release_pack_ok = false;
+    state.release_pack_error.clear();
+    state.release_pack_exit_code = -1;
+    state.release_pack_log.clear();
+    // Only one write action owns the inline result / stored report.
+    state.release_archive_ran = false;
+    state.release_archive_ok = false;
+    state.release_archive_error.clear();
+    state.release_archive_exit_code = -1;
+    state.release_archive_log.clear();
+    if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) {
+        state.release_pack_error = "no mod selected";
+        state.release_pack_log = "release pack failed: no mod selected";
+        state.status = "release pack failed";
+        append_log(state, "[release] " + state.release_pack_log);
+        return false;
+    }
+    const std::string mod = state.mods[state.selected];
+    const std::string mod_label = fs::u8path(mod).filename().u8string();
+    const std::string out = trim_copy(state.release_archive_out);
+    const std::string siblings = trim_copy(state.release_siblings);
+    const std::vector<std::string> args = build_release_pack_args(mod, out, state.release_archive_force, siblings);
+    json result;
+    int code = 0;
+    std::string error;
+    if (!rmwb::run_rmtool_json(state.bridge, args, result, code, error)) {
+        state.release_pack_error = cli_error_summary(error);
+        state.release_pack_exit_code = code;
+        state.release_pack_log = "release pack failed (rc=" + std::to_string(code) + "): " + state.release_pack_error;
+        state.status = "release pack failed";
+        append_log(state, "[release] " + mod_label + ": NOT READY (pack-only, rc=" + std::to_string(code) + ")\n[release] " +
+                               state.release_pack_error + "\n[release] command: " + format_command_line(args));
+        return false;
+    }
+    state.release_pack_exit_code = code;
+    state.release_result = result;
+    state.release_exit_code = code;
+    state.release_mod = mod;
+    state.release_ran = true;
+    state.release_available = true;
+    state.release_error.clear();
+    const ReleasePackSummary pack = parse_release_pack_summary(result);
+    const bool ok = json_bool(result, "ok", false) && code == 0 && pack.valid;
+    state.release_pack_ok = ok;
+    if (ok) {
+        state.release_pack_log = release_pack_ok_log_line(pack);
+    } else {
+        const std::string fallback = pack.valid ? "release did not succeed" : "archive (.rmod) record missing from report";
+        state.release_pack_log = "release pack failed (rc=" + std::to_string(code) + "): " + cli_json_error(result, "", fallback);
+    }
+    state.status = ok ? "release pack OK" : "release pack failed";
+    std::string log = "[release] " + mod_label + (ok ? ": READY" : ": NOT READY") + " (pack-only, rc=" + std::to_string(code) + ")";
+    if (pack.valid) log += "\n[release] " + release_pack_summary_line(pack);
     for (const auto& item : json_field(result, "warnings")) {
         if (item.is_string()) log += "\n[release] warning: " + item.get<std::string>();
     }
@@ -3137,6 +3566,89 @@ bool run_release_verify(AppState& state) {
     for (const std::string& item : summary.errors) log += "\n[verify-archive] error: " + item;
     append_log(state, log + "\n[verify-archive] command: " + format_command_line(args));
     return state.release_verify_ok;
+}
+
+// Read-only `rmtool index-verify <index> [--sig SIG] --pub PUB --json` action.
+// Independent of any Relink checkout, MOD_DIR or workspace selection: the
+// bridge's `--relink`/`--ports` prefix is cleared for this call, so the
+// command echo is exactly `index-verify ...` and the CLI needs no Relink
+// checkout.  Nothing is written.  Exit 0 = signature verified + valid index,
+// exit 1 = verification failure with a JSON report, exit 2 = fatal (no JSON)
+// shown as an error line.  Empty INDEX/--pub are rejected before spawning
+// (mirroring the CLI fatal); an empty signature field omits `--sig` so the CLI
+// verifies the default `<index>.sig`.
+bool run_index_verify(AppState& state) {
+    state.release_index_verify_ran = true;
+    state.release_index_verify_ok = false;
+    state.release_index_verify_result = json();
+    state.release_index_verify_error.clear();
+    state.release_index_verify_log.clear();
+    state.release_index_verify_exit_code = -1;
+    state.release_index_verify_open = true;
+    const std::string index_raw = trim_copy(state.release_index_verify_index);
+    const std::string sig_raw = trim_copy(state.release_index_verify_sig);
+    const std::string pub_raw = trim_copy(state.release_index_verify_pub);
+    const std::string options_error = index_verify_options_error(index_raw, pub_raw);
+    if (!options_error.empty()) {
+        state.release_index_verify_error = options_error;
+        state.release_index_verify_log = "index-verify failed: " + options_error;
+        state.status = "index-verify failed";
+        append_log(state, "[index-verify] " + state.release_index_verify_log);
+        return false;
+    }
+    const std::string index_abs = resolve_abs_path_field(index_raw, current_cwd());
+    const std::string sig_abs = resolve_abs_path_field(sig_raw, current_cwd());
+    const std::string pub_abs = resolve_abs_path_field(pub_raw, current_cwd());
+    const std::vector<std::string> args = build_index_verify_args(index_abs, sig_abs, pub_abs);
+    // index-verify needs no Relink checkout/ports: strip the bridge prefix so
+    // the echo is exactly `index-verify ...` (read-only; no MOD_DIR, no
+    // --relink, no writes).
+    rmwb::BridgeOptions bridge = state.bridge;
+    bridge.relink.clear();
+    bridge.ports.clear();
+    json result;
+    int code = 0;
+    std::string error;
+    if (!rmwb::run_rmtool_json(bridge, args, result, code, error)) {
+        state.release_index_verify_exit_code = code;
+        state.release_index_verify_error = cli_error_summary(error);
+        IndexVerifySummary fatal;
+        fatal.exit_code = code;
+        state.release_index_verify_log = index_verify_log_line(index_abs, fatal, state.release_index_verify_error);
+        state.status = "index-verify failed";
+        append_log(state, "[index-verify] " + state.release_index_verify_log + "\n[index-verify] command: " + format_command_line(args));
+        return false;
+    }
+    state.release_index_verify_exit_code = code;
+    state.release_index_verify_result = result;
+    const IndexVerifySummary summary = parse_index_verify_report(result, code);
+    state.release_index_verify_ok = summary.valid && summary.ok;
+    if (summary.valid && !summary.ok) {
+        state.release_index_verify_error = summary.errors.empty() ? std::string("index signature not verified") : summary.errors.front();
+    } else if (!summary.valid) {
+        state.release_index_verify_error = "invalid index-verify report (missing mode=index-verify/index/signature/errors)";
+    }
+    state.release_index_verify_log = index_verify_log_line(index_abs, summary, state.release_index_verify_error);
+    state.status = state.release_index_verify_ok ? "index-verify OK" : "index-verify failed";
+    std::string log = "[index-verify] " + state.release_index_verify_log;
+    for (const std::string& item : summary.errors) log += "\n[index-verify] error: " + item;
+    append_log(state, log + "\n[index-verify] command: " + format_command_line(args));
+    return state.release_index_verify_ok;
+}
+
+// `使用打包页公钥`: copy the Pack tab public key path into the index-verify
+// `--pub` field (path only; key contents are never read/logged).
+bool apply_index_verify_use_pack_pub(AppState& state) {
+    const std::string pub = trim_copy(state.pack_pub);
+    if (pub.empty()) {
+        state.status = "index verify pub copy failed";
+        append_log(state, "[index-verify] public key copy failed: the Pack tab public key is empty; set it in the Pack tab or browse");
+        return false;
+    }
+    state.release_index_verify_pub = pub;
+    state.status = "index verify public key copied from Pack tab";
+    append_log(state, "[index-verify] public key set from Pack tab: " + pub + " (path only; key contents never read or logged)");
+    return true;
 }
 
 // Default detached Ed25519 index signature path for an index file: <index>.sig
@@ -3602,6 +4114,109 @@ void run_keygen(AppState& state) {
         }
         append_log(state, "[keygen] rc=" + std::to_string(code) + "\n" + clip_output(output, 800) + hint);
     }
+}
+
+// Release archive keygen (`生成密钥（pack keygen）`): writes an Ed25519 pair
+// via `rmtool pack keygen --out DIR` into the resolved key directory (default
+// `<workspace>/.work/keys/release`), refusing existing key files unless
+// Overwrite existing keys is ticked and refusing the Relink checkout.  Fills
+// `--key`/`--pub` with the generated paths and shows an inline notice; only
+// paths are filled/logged (key contents are never read or printed here; the
+// pair lives outside the release outputs and must never be committed).
+bool run_release_keygen(AppState& state) {
+    state.release_key_note.clear();
+    state.release_key_note_kind = 0;
+    const std::string dir = resolve_release_keygen_dir(state.release_archive_keygen_dir, state.workspace, current_cwd());
+    const ReleaseKeygenCheck check = release_keygen_options_check(dir, state.release_archive_keygen_overwrite, state.bridge.relink);
+    if (!check.error.empty()) {
+        state.release_key_note = "release keygen refused: " + check.error;
+        state.release_key_note_kind = 3;
+        state.status = "release keygen refused";
+        append_log(state, "[release-keygen] refused: " + check.error);
+        return false;
+    }
+    std::error_code ec;
+    fs::create_directories(fs::u8path(dir), ec);
+    std::vector<std::string> args;
+    if (!state.bridge.relink.empty()) {
+        args.push_back("--relink");
+        args.push_back(state.bridge.relink);
+    }
+    args.push_back("pack");
+    args.push_back("keygen");
+    args.push_back("--out");
+    args.push_back(dir);
+    std::string output;
+    int code = -1;
+    std::string error;
+    if (!rmwb::run_rmtool(state.bridge, args, output, code, error)) {
+        state.release_key_note = "release keygen failed to start: " + error;
+        state.release_key_note_kind = 3;
+        state.status = "release keygen failed";
+        append_log(state, "[release-keygen] failed to start: " + error + "\n[release-keygen] command: " + format_command_line(args));
+        return false;
+    }
+    if (code == 0 && fs::is_regular_file(fs::u8path(check.key_path), ec) && fs::is_regular_file(fs::u8path(check.pub_path), ec)) {
+        state.release_archive_key = check.key_path;
+        state.release_archive_pub = check.pub_path;
+        state.release_key_note = "keys generated: " + check.key_path + " (private) + " + check.pub_path +
+                                 " (public; back up the private key and never commit it)";
+        state.release_key_note_kind = 1;
+        state.status = "release keygen OK";
+        append_log(state, "[release-keygen] keys generated in " + dir + "\n[release-keygen] private key: " + check.key_path +
+                              " (back it up; never commit or share)\n[release-keygen] public key: " + check.pub_path +
+                              "\n[release-keygen] --key/--pub filled; key contents never read or logged; keys are outside the release archive and must not be committed");
+        return true;
+    }
+    const std::string detail = cli_error_summary(output.empty() ? error : output);
+    const std::string hint = ed25519_crypto_hint(output + "\n" + error);
+    state.release_key_note = "release keygen failed (rc=" + std::to_string(code) + "): " + detail + hint;
+    state.release_key_note_kind = 3;
+    state.status = "release keygen failed";
+    append_log(state, "[release-keygen] failed (rc=" + std::to_string(code) + "): " + detail + hint + "\n[release-keygen] command: " +
+                          format_command_line(args));
+    return false;
+}
+
+// `使用打包页密钥（Use Pack key）`: copy the Pack tab's private/public key
+// paths into the archive signing fields (`--key`/`--pub`).  Nothing is read
+// from the key files; only paths are copied/logged.  An empty Pack field
+// clears the matching archive field (e.g. Pack has no public key -> sign-only,
+// unverified; Pack has no private key -> `--pub` without `--key`, which the
+// archive action then rejects before spawning).
+bool apply_release_use_pack_key(AppState& state) {
+    const std::string key = trim_copy(state.pack_key);
+    const std::string pub = trim_copy(state.pack_pub);
+    state.release_key_note.clear();
+    state.release_key_note_kind = 0;
+    if (key.empty() && pub.empty()) {
+        state.release_key_note = "release key copy failed: set the Pack tab private/public key first";
+        state.release_key_note_kind = 3;
+        state.status = "release key copy failed";
+        append_log(state, "[release] signing key copy failed: the Pack tab private/public key is empty; set it in the Pack tab first");
+        return false;
+    }
+    state.release_archive_key = key;
+    state.release_archive_pub = pub;
+    if (!key.empty() && !pub.empty()) {
+        state.release_key_note = "signing key copied from Pack tab: --key " + key + ", --pub " + pub;
+        state.release_key_note_kind = 1;
+        state.status = "release signing keys copied from Pack tab";
+        append_log(state, "[release] signing keys set from Pack tab: " + key + ", " + pub + " (paths only; key contents never read or logged)");
+    } else if (!key.empty()) {
+        state.release_key_note = "private key copied from Pack tab; Pack public key is empty, --pub cleared (unverified signature): --key " + key;
+        state.release_key_note_kind = 2;
+        state.status = "release signing key copied from Pack tab";
+        append_log(state, "[release] signing key set from Pack tab: " + key +
+                              "; Pack public key is empty, --pub cleared (--key without --pub signs unverified; paths only)");
+    } else {
+        state.release_key_note = "public key copied from Pack tab but Pack private key is empty: --pub " + pub + " requires --key";
+        state.release_key_note_kind = 2;
+        state.status = "release signing public key copied from Pack tab";
+        append_log(state, "[release] signing public key set from Pack tab: " + pub +
+                              "; Pack private key is empty, --key cleared (--pub requires --key; paths only)");
+    }
+    return !key.empty();
 }
 
 void run_ports_action(AppState& state, const std::string& action) {
@@ -6908,6 +7523,843 @@ bool self_test_release_archive_sign(AppState& state, const fs::path& selftest_di
     return true;
 }
 
+// Pure helpers for the release completion batch: `--siblings`, pack-only
+// release (`运行发布（不归档）`), Release keygen / Use Pack key path logic,
+// and the independent `rmtool index-verify` argv/JSON/log helpers.
+bool self_test_release_complete_pure() {
+#define RC_PURE(cond, msg)                                                                 \
+    do {                                                                                   \
+        if (!(cond)) {                                                                     \
+            std::fprintf(stderr, "self-test: release_complete: %s\n", msg);                \
+            return false;                                                                  \
+        }                                                                                  \
+    } while (0)
+    using Args = std::vector<std::string>;
+    // `--siblings DIR`: report-only + archive argv (old vectors stay byte-for-
+    // byte unchanged when empty; --siblings sits after --out and before --key).
+    RC_PURE(build_release_args("hello-f1", true, false, {}, {}, false, false, {}, {}, "/sib") ==
+                Args({"release", "hello-f1", "--report-only", "--siblings", "/sib", "--json"}),
+            "report-only --siblings argv mismatch");
+    RC_PURE(build_release_args("hello-f1", false, true, "demo.zip", "dist", true, true, "/keys/ed25519.key", "/keys/ed25519.pub", " /sib ") ==
+                Args({"release", "hello-f1", "--archive", "--with-index", "--archive-name", "demo.zip", "--out", "dist", "--siblings", "/sib",
+                      "--key", "/keys/ed25519.key", "--pub", "/keys/ed25519.pub", "--force", "--json"}),
+            "archive --siblings/signing argv mismatch");
+    RC_PURE(build_release_args("hello-f1", false, true, "", "", false, false, {}, {}, "  ") == Args({"release", "hello-f1", "--archive", "--json"}),
+            "blank --siblings must be omitted");
+    RC_PURE(build_release_args("hello-f1", true, false, {}, {}, false) == Args({"release", "hello-f1", "--report-only", "--json"}),
+            "report-only argv changed");
+    // Pack-only argv: `release MOD [--out] [--siblings] [--force] --json`; never
+    // archive/report-only/index/key/pub/archive-name.
+    RC_PURE(build_release_pack_args("hello-f1", {}, false) == Args({"release", "hello-f1", "--json"}), "pack-only default argv mismatch");
+    RC_PURE(build_release_pack_args("hello-f1", "dist", false) == Args({"release", "hello-f1", "--out", "dist", "--json"}),
+            "pack-only --out argv mismatch");
+    RC_PURE(build_release_pack_args("hello-f1", " dist ", true, " /sib ") ==
+                Args({"release", "hello-f1", "--out", "dist", "--siblings", "/sib", "--force", "--json"}),
+            "pack-only --out/--siblings/--force argv mismatch");
+    {
+        const Args pack_args = build_release_pack_args("hello-f1", "dist", true, "/sib");
+        for (const char* forbidden : {"--report-only", "--archive", "--with-index", "--archive-name", "--key", "--pub", "--verify-archive"}) {
+            RC_PURE(std::find(pack_args.begin(), pack_args.end(), forbidden) == pack_args.end(),
+                    "pack-only argv must never contain archive/index/signing flags");
+        }
+        RC_PURE(pack_args.back() == "--json", "pack-only argv must end with --json");
+    }
+    // Pack-only report summary/log lines.
+    {
+        const json report = json::parse(
+            R"JSON({"ok":true,"mode":"pack","archive":{"path":"/out/demo-1.0.0.rmod","sha256":"rmodsha","size":100,"signed":false,"verified":false}})JSON");
+        const ReleasePackSummary pack = parse_release_pack_summary(report);
+        RC_PURE(pack.valid && pack.path == "/out/demo-1.0.0.rmod" && pack.sha256 == "rmodsha" && pack.size == 100 && !pack.signed_flag && !pack.verified,
+                "pack summary parse mismatch");
+        RC_PURE(release_pack_summary_line(pack) == "archive: /out/demo-1.0.0.rmod (sha256 rmodsha, 100 bytes, signed=false, verified=false)",
+                "pack summary line mismatch");
+        RC_PURE(release_pack_ok_log_line(pack) ==
+                    "release pack OK: /out/demo-1.0.0.rmod (100 bytes, sha256 rmodsha) · signed=false verified=false · no release ZIP (pack only)",
+                "pack OK inline line mismatch");
+        json signed_report = report;
+        signed_report["archive"]["signed"] = true;
+        signed_report["archive"]["verified"] = true;
+        const ReleasePackSummary signed_pack = parse_release_pack_summary(signed_report);
+        RC_PURE(signed_pack.valid && signed_pack.signed_flag && signed_pack.verified &&
+                    release_pack_ok_log_line(signed_pack).find("signed=true verified=true") != std::string::npos,
+                "signed pack summary mismatch");
+        json bad = report;
+        bad["archive"] = nullptr;
+        RC_PURE(!parse_release_pack_summary(bad).valid && release_pack_summary_line(ReleasePackSummary{}) == "archive: not built",
+                "pack report without archive must be invalid");
+        RC_PURE(!parse_release_pack_summary(json::parse(R"({"ok":true,"mode":"report","archive":{"path":"p","sha256":"s","size":1}})")).valid,
+                "report-only report must not parse as pack summary");
+        RC_PURE(!parse_release_pack_summary(json::parse(R"({"ok":true,"mode":"pack","archive":{"path":"p","sha256":"s"}})")).valid,
+                "pack archive record without size must be invalid");
+    }
+    // Keygen dir resolution / Relink guard / overwrite refusal.
+    {
+        RC_PURE(resolve_release_keygen_dir({}, "/ws", "/cwd") == "/ws/.work/keys/release", "default keygen dir from workspace mismatch");
+        RC_PURE(resolve_release_keygen_dir("", "", "/cwd") == "/cwd/.work/keys/release", "default keygen dir from cwd mismatch");
+        RC_PURE(resolve_release_keygen_dir("/keys/x", "/ws", "/cwd") == "/keys/x", "explicit absolute keygen dir mismatch");
+        RC_PURE(resolve_release_keygen_dir(" rel/keys ", "/ws", "/cwd") == "/cwd/rel/keys", "relative keygen dir must resolve against cwd");
+        RC_PURE(resolve_release_keygen_dir("", "relws", "/cwd") == "/cwd/relws/.work/keys/release", "relative workspace keygen dir mismatch");
+        RC_PURE(path_is_within("/relink/sdk/x", "/relink") && path_is_within("/relink", "/relink"), "path_is_within prefix/equal mismatch");
+        RC_PURE(!path_is_within("/relink2/x", "/relink") && !path_is_within("/other", "/relink"), "path_is_within sibling must not match");
+        RC_PURE(!path_is_within("", "/relink") && !path_is_within("/x", ""), "path_is_within empty must be false");
+        // Existence checks query a scratch path under cwd; only the test's own
+        // dummy file is created/removed (never the Relink checkout or /tmp).
+        const std::string scratch = (fs::current_path() / ".work" / "release-complete-pure-check").lexically_normal().u8string();
+        std::error_code ec;
+        fs::remove_all(fs::u8path(scratch), ec);
+        const ReleaseKeygenCheck fresh = release_keygen_options_check(scratch, false, "/relink");
+        RC_PURE(fresh.error.empty() && fresh.key_path == scratch + "/ed25519.key" && fresh.pub_path == scratch + "/ed25519.pub" && !fresh.key_exists &&
+                    !fresh.pub_exists,
+                "fresh keygen dir must be allowed");
+        RC_PURE(release_keygen_options_check("/relink/sdk/keys", false, "/relink").error.find("Relink checkout") != std::string::npos,
+                "keygen inside Relink must be refused");
+        RC_PURE(release_keygen_options_check("  ", false, "/relink").error == "key directory required", "empty keygen dir must be rejected");
+        fs::create_directories(fs::u8path(scratch), ec);
+        {
+            std::ofstream out(fs::u8path(scratch) / "ed25519.key", std::ios::binary);
+            out << "dummy";
+        }
+        const ReleaseKeygenCheck existing_key = release_keygen_options_check(scratch, false, "/relink");
+        RC_PURE(existing_key.error.find("already exists") != std::string::npos && existing_key.error.find("Overwrite existing keys") != std::string::npos &&
+                    existing_key.error.find("ed25519.key") != std::string::npos && existing_key.key_exists,
+                "existing key must be refused without overwrite");
+        RC_PURE(release_keygen_options_check(scratch, true, "/relink").error.empty(), "existing key must be allowed with overwrite");
+        fs::remove_all(fs::u8path(scratch), ec);
+    }
+    // `index-verify` argv + pre-validation + report parsing/log lines.
+    RC_PURE(index_verify_options_error("", "/pub") == "index path required", "missing index pre-validation mismatch");
+    RC_PURE(index_verify_options_error("/idx/index.json", "  ") == "--pub PUBLIC.pem is required to verify an index signature",
+            "missing pub pre-validation mismatch");
+    RC_PURE(index_verify_options_error("/idx/index.json", "/pub").empty(), "index+pub must be allowed");
+    RC_PURE(resolve_abs_path_field("  ", "/cwd").empty() && resolve_abs_path_field("out/index.json", "/cwd") == "/cwd/out/index.json" &&
+                resolve_abs_path_field("/abs/index.json", "/cwd") == "/abs/index.json",
+            "index-verify path resolution mismatch");
+    RC_PURE(derived_index_verify_sig("/out/index.json") == "/out/index.json.sig" && derived_index_verify_sig("").empty(),
+            "derived index-verify signature path mismatch");
+    RC_PURE(build_index_verify_args("/out/index.json", {}, "/keys/ed25519.pub") ==
+                Args({"index-verify", "/out/index.json", "--pub", "/keys/ed25519.pub", "--json"}),
+            "index-verify argv with default sig mismatch");
+    RC_PURE(build_index_verify_args("/out/index.json", "/out/custom.sig", "/keys/ed25519.pub") ==
+                Args({"index-verify", "/out/index.json", "--sig", "/out/custom.sig", "--pub", "/keys/ed25519.pub", "--json"}),
+            "index-verify argv with explicit sig mismatch");
+    {
+        const Args iv = build_index_verify_args("/out/index.json", {}, "/keys/ed25519.pub");
+        for (const char* forbidden : {"--relink", "--ports", "--report-only", "--archive", "--force", "--out", "--index-sig"}) {
+            RC_PURE(std::find(iv.begin(), iv.end(), forbidden) == iv.end(), "index-verify argv must not contain relink/output flags");
+        }
+        RC_PURE(iv.back() == "--json", "index-verify argv must end with --json");
+        RC_PURE(std::find(iv.begin(), iv.end(), "--sig") == iv.end(), "empty --sig must be omitted");
+    }
+    {
+        const json ok_report = json::parse(R"JSON({
+          "tool":"rmtool 0.1.0","command":"index-verify","tool_version":"0.1.0","ok":true,"mode":"index-verify",
+          "index":{"path":"/out/index.json","sha256":"abc123","size":383,"count":1},
+          "signature":{"path":"/out/index.json.sig","algorithm":"ed25519","verified":true},
+          "public_key":"/keys/ed25519.pub","errors":[],
+          "warnings":["index-verify only checks the detached Ed25519 signature over the exact index bytes and the index structure; it does not verify archive signatures, SHA-256 entries or mod contents"]
+        })JSON");
+        const IndexVerifySummary ok = parse_index_verify_report(ok_report, 0);
+        RC_PURE(ok.valid && ok.ok && ok.exit_code == 0 && ok.index_path == "/out/index.json" && ok.index_sha256 == "abc123" && ok.index_size == 383 &&
+                    ok.index_count == 1 && ok.signature_path == "/out/index.json.sig" && ok.signature_algorithm == "ed25519" &&
+                    ok.signature_verified && ok.public_key == "/keys/ed25519.pub" && ok.errors.empty() && ok.warnings.size() == 1,
+                "index-verify OK parse mismatch");
+        RC_PURE(index_verify_log_line("/out/index.json", ok) ==
+                    "index-verify OK: /out/index.json (sha256 abc123, 383 bytes, 1 mods, ed25519 verified, signature /out/index.json.sig)",
+                "index-verify OK log line mismatch");
+        // ok requires exit 0 + verified + no errors: never trust a single field.
+        RC_PURE(!parse_index_verify_report(ok_report, 1).ok, "index-verify report at rc!=0 must not be ok");
+        json unverified = ok_report;
+        unverified["signature"]["verified"] = false;
+        RC_PURE(parse_index_verify_report(unverified, 0).valid && !parse_index_verify_report(unverified, 0).ok,
+                "index-verify report with verified=false must not be ok");
+        json with_error = ok_report;
+        with_error["errors"] = json::array({"boom"});
+        RC_PURE(parse_index_verify_report(with_error, 0).valid && !parse_index_verify_report(with_error, 0).ok,
+                "index-verify report with errors must not be ok");
+        const json mismatch = json::parse(R"JSON({
+          "ok":false,"mode":"index-verify",
+          "index":{"path":"/out/index.json","sha256":"abc123","size":383,"count":1},
+          "signature":{"path":"/out/index.json.sig","algorithm":"ed25519","verified":false},
+          "public_key":"/keys/ed25519.pub",
+          "errors":["index signature mismatch: ed25519 signature mismatch for /keys/ed25519.pub"],
+          "warnings":["index-verify only checks ..."]
+        })JSON");
+        const IndexVerifySummary bad = parse_index_verify_report(mismatch, 1);
+        RC_PURE(bad.valid && !bad.ok && bad.exit_code == 1 && !bad.signature_verified && bad.errors.size() == 1 &&
+                    bad.errors.front().find("index signature mismatch") != std::string::npos && bad.index_count == 1,
+                "index-verify mismatch parse mismatch");
+        RC_PURE(index_verify_log_line("/fallback/index.json", bad) ==
+                    "index-verify FAILED (1 error(s), rc=1): /out/index.json · index signature mismatch: ed25519 signature mismatch for /keys/ed25519.pub",
+                "index-verify failure log line mismatch");
+        const IndexVerifySummary fatal = parse_index_verify_report(json(), 2);
+        RC_PURE(!fatal.valid && !fatal.ok && fatal.exit_code == 2 &&
+                    index_verify_log_line("/out/index.json", fatal, "index not found: /out/index.json") ==
+                        "index-verify failed (rc=2): index not found: /out/index.json",
+                "index-verify fatal log line mismatch");
+        RC_PURE(!parse_index_verify_report(json::parse(R"({"ok":true,"mode":"pack","index":{},"signature":{},"errors":[]})"), 0).valid,
+                "non index-verify mode must not parse");
+        RC_PURE(!parse_index_verify_report(json::parse(R"({"ok":true,"mode":"index-verify","index":{},"errors":[]})"), 0).valid,
+                "index-verify report without signature must not parse");
+        RC_PURE(!parse_index_verify_report(json::parse(R"({"ok":true,"mode":"index-verify","index":{},"signature":{}})"), 0).valid,
+                "index-verify report without errors[] must not parse");
+        const json no_alg = json::parse(
+            R"({"ok":true,"mode":"index-verify","index":{"path":"p","sha256":"s","size":1,"count":0},"signature":{"path":"p.sig","verified":true},"errors":[]})");
+        RC_PURE(parse_index_verify_report(no_alg, 0).signature_algorithm == "ed25519", "index-verify signature algorithm must default to ed25519");
+    }
+#undef RC_PURE
+    return true;
+}
+
+// Real CLI/state flow for the release completion batch under
+// `.work/workbench-selftest/` (all fixtures/keys cleaned up; no /tmp, no
+// writes outside it; Relink stays read-only):
+//   * pack-only release with `--siblings` (sibling fixture `sib-peer` with
+//     `load_order before = hello-f1` => deps order becomes sib-peer -> hello-f1;
+//     archive-only fields set but never passed; .rmod/release.json/RELEASE.md
+//     only, no ZIP/index; existing-output fatal keeps the previous report;
+//     --force overwrite; summary/log/command echo);
+//   * report-only review with `--siblings` (deps order effect) and a missing
+//     `--siblings` fatal (CLI exit 2, error line, no report overwrite);
+//   * Release keygen (`pack keygen --out`): writes pair to a `.work` dir, fills
+//     --key/--pub, refuses existing files without overwrite (bytes untouched),
+//     overwrites only when ticked, paths only logged (never key contents);
+//   * `Use Pack key`: copies Pack key/pub paths (both / key-only / pub-only /
+//     empty -> error; empty Pack field clears the matching archive field);
+//   * signed `--archive --with-index --key --pub` with `--siblings`: 6-entry
+//     bundle, signed/verified archive + index, deps order, command echo;
+//   * `index-verify`: OK on the signed index/sig/pub (no Relink, no MOD_DIR,
+//     default + explicit --sig, read-only: no files changed), tampered
+//     signature / tampered index mismatch (rc1), missing signature (rc1),
+//     invalid index (rc1), missing --pub pre-validation + real CLI exit 2,
+//     missing index fatal exit 2, Use Pack pub; and workspace-rescan clearing
+//     of transient results while editable options are retained.
+// Signed/keygen cases need Python `cryptography`; when keygen reports it
+// unavailable they are skipped with an explicit note (pack-only/review/Use
+// Pack key dummy-path checks still run).
+bool self_test_release_complete(AppState& state, const fs::path& selftest_dir) {
+    if (!self_test_release_complete_pure()) return false;
+#define RC_CHECK(cond, msg)                                                                            \
+    do {                                                                                               \
+        if (!(cond)) {                                                                                 \
+            std::fprintf(stderr, "self-test: release_complete: %s\n", msg);                            \
+            return false;                                                                              \
+        }                                                                                              \
+    } while (0)
+    std::error_code ec;
+    const fs::path siblings_dir = selftest_dir / "release-complete-siblings";
+    const fs::path pack_out = selftest_dir / "release-complete-pack-out";
+    const fs::path signed_out = selftest_dir / "release-complete-out";
+    const fs::path keys_dir = selftest_dir / "release-complete-keys";
+    const fs::path iv_bad_dir = selftest_dir / "release-complete-iv-bad";
+    for (const fs::path& dir : {siblings_dir, pack_out, signed_out, keys_dir, iv_bad_dir}) fs::remove_all(dir, ec);
+    if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) {
+        std::fprintf(stderr, "self-test: release_complete: no mod selected\n");
+        return false;
+    }
+    // Sibling fixture: `sib-peer` must load before hello-f1, so passing
+    // `--siblings <fixture>` is observable in the release deps order
+    // (`sib-peer -> hello-f1` instead of `hello-f1`).
+    {
+        const fs::path peer = siblings_dir / "sib-peer";
+        fs::create_directories(peer, ec);
+        RC_CHECK(write_text_file(peer / "mod.ini",
+                                 "[mod]\nid = sib-peer\nname = Sibling Peer\nversion = 1.0.1\nkind = lua\napi = 1\ngame = 1.4.0\nlua = main.lua\n"
+                                 "engine = auto\n\n[load_order]\nbefore = hello-f1\n"),
+                 "sibling fixture mod.ini not written");
+    }
+    const std::string saved_status = state.status;
+    const std::string saved_relink = state.bridge.relink;
+    const int saved_selected = state.selected;
+    const bool saved_archive_opt = state.release_archive;
+    const std::string saved_archive_name = state.release_archive_name;
+    const std::string saved_archive_out = state.release_archive_out;
+    const bool saved_archive_force = state.release_archive_force;
+    const bool saved_with_index = state.release_archive_with_index;
+    const std::string saved_key = state.release_archive_key;
+    const std::string saved_pub = state.release_archive_pub;
+    const bool saved_pack_only = state.release_pack_only;
+    const std::string saved_siblings = state.release_siblings;
+    const std::string saved_keygen_dir = state.release_archive_keygen_dir;
+    const bool saved_keygen_overwrite = state.release_archive_keygen_overwrite;
+    const std::string saved_iv_index = state.release_index_verify_index;
+    const std::string saved_iv_sig = state.release_index_verify_sig;
+    const std::string saved_iv_pub = state.release_index_verify_pub;
+    const std::string saved_pack_key = state.pack_key;
+    const std::string saved_pack_pub = state.pack_pub;
+    const std::string mod = state.mods[state.selected];
+    auto pack_order = [](const json& report) {
+        std::vector<std::string> order;
+        const json& list = json_field(json_field(json_field(report, "checks"), "deps"), "order");
+        if (list.is_array()) {
+            for (const auto& item : list) {
+                if (item.is_string()) order.push_back(item.get<std::string>());
+            }
+        }
+        return order;
+    };
+
+    // 1) Explicit pack-only release with `--siblings`: archive-only values are
+    // set in the form but must never be passed (dummy paths / archive-name
+    // would fail if sent); output has .rmod + release.json + RELEASE.md only.
+    state.release_siblings = siblings_dir.u8string();
+    state.release_pack_only = true;
+    state.release_archive = false;
+    state.release_archive_out = pack_out.u8string();
+    state.release_archive_force = false;
+    state.release_archive_name = "ignored-in-pack-only.zip";
+    state.release_archive_with_index = true;
+    state.release_archive_key = "/dummy/pack-only-key.pem";
+    state.release_archive_pub = "/dummy/pack-only-pub.pem";
+    state.release_verify_open = false;
+    if (!run_release_pack(state)) {
+        std::fprintf(stderr, "self-test: release_complete: pack-only release failed: %s\n", state.release_pack_log.c_str());
+        return false;
+    }
+    RC_CHECK(state.release_pack_ran && state.release_pack_ok && state.release_pack_exit_code == 0 && state.status == "release pack OK",
+             "pack-only state mismatch");
+    RC_CHECK(!state.release_archive_ran && !state.release_archive_ok && state.release_archive_log.empty(), "pack-only must clear archive result state");
+    {
+        const json& report = state.release_result;
+        const ReleasePackSummary pack = parse_release_pack_summary(report);
+        const std::string rmod = (pack_out / "hello-f1-1.0.0.rmod").u8string();
+        RC_CHECK(report.is_object() && json_string(report, "mode") == "pack" && json_bool(report, "ok", false), "pack-only report mismatch");
+        RC_CHECK(pack.valid && pack.path == rmod && pack.sha256.size() == 64 && pack.size > 0, "pack-only archive record mismatch");
+        RC_CHECK(!parse_bundle_summary(report).valid && !parse_release_index_summary(report).requested, "pack-only must not carry bundle/index");
+        RC_CHECK(fs::is_regular_file(rmod, ec) && fs::is_regular_file(pack_out / "release.json", ec) &&
+                     fs::is_regular_file(pack_out / "RELEASE.md", ec),
+                 "pack-only outputs missing");
+        int zip_count = 0;
+        int index_count = 0;
+        for (const auto& entry : fs::directory_iterator(pack_out, ec)) {
+            const std::string name = entry.path().filename().u8string();
+            if (name.size() > 4 && name.compare(name.size() - 4, 4, ".zip") == 0) ++zip_count;
+            if (name == "index.json" || name == "index.json.sig") ++index_count;
+        }
+        RC_CHECK(zip_count == 0 && index_count == 0, "pack-only wrote a ZIP or index");
+        const std::vector<std::string> order = pack_order(report);
+        RC_CHECK(order.size() == 2 && order[0] == "sib-peer" && order[1] == "hello-f1", "pack-only --siblings deps order mismatch");
+        RC_CHECK(state.release_pack_log ==
+                     "release pack OK: " + rmod + " (" + std::to_string(pack.size) + " bytes, sha256 " + pack.sha256 +
+                         ") · signed=false verified=false · no release ZIP (pack only)",
+                 "pack-only inline line mismatch");
+        const std::string cmd_prefix = "[release] command: release " + mod + " --out " + pack_out.u8string() + " --siblings " + siblings_dir.u8string();
+        RC_CHECK(state.log.find("[release] hello-f1: READY (pack-only, rc=0)") != std::string::npos &&
+                     state.log.find("[release] archive: " + rmod + " (sha256 " + pack.sha256 + ", " + std::to_string(pack.size) +
+                                    " bytes, signed=false, verified=false)") != std::string::npos,
+                 "pack-only log lines mismatch");
+        const size_t cmd_pos = state.log.rfind("[release] command: ");
+        const std::string last_cmd = cmd_pos == std::string::npos ? std::string() : state.log.substr(cmd_pos);
+        RC_CHECK(last_cmd.find(cmd_prefix) != std::string::npos && last_cmd.find(" --json") != std::string::npos &&
+                     last_cmd.find("--archive") == std::string::npos && last_cmd.find("--with-index") == std::string::npos &&
+                     last_cmd.find("--archive-name") == std::string::npos && last_cmd.find("--key") == std::string::npos &&
+                     last_cmd.find("--pub") == std::string::npos && last_cmd.find("ignored-in-pack-only.zip") == std::string::npos &&
+                     last_cmd.find("--report-only") == std::string::npos,
+                 "pack-only command echo must contain --out/--siblings/--json and no archive/index/signing flags");
+        const std::string summary = release_summary(state);
+        RC_CHECK(summary.find("mode=pack") != std::string::npos && summary.find("archive: " + rmod + " (sha256 " + pack.sha256) != std::string::npos &&
+                     summary.find("signed=false, verified=false") != std::string::npos && summary.find("bundle:") == std::string::npos &&
+                     summary.find("index:") == std::string::npos,
+                 "pack-only Copy summary mismatch");
+    }
+    // Existing outputs without --force: CLI exit 2, previous pack report kept.
+    {
+        const std::string log_before = state.log;
+        RC_CHECK(!run_release_pack(state), "pack-only without --force should fail on existing outputs");
+        RC_CHECK(state.release_pack_ran && !state.release_pack_ok && state.release_pack_exit_code == 2 && state.status == "release pack failed" &&
+                     state.release_pack_error.find("output already exists") != std::string::npos &&
+                     state.release_pack_log.find("release pack failed (rc=2)") != std::string::npos,
+                 "pack-only existing-output fatal state mismatch");
+        RC_CHECK(state.release_result.is_object() && json_string(state.release_result, "mode") == "pack" && json_bool(state.release_result, "ok", false),
+                 "pack-only fatal error must keep the previous pack report");
+        RC_CHECK(state.log != log_before && state.log.find("NOT READY (pack-only, rc=2)") != std::string::npos,
+                 "pack-only fatal error log mismatch");
+        state.release_archive_force = true;
+        RC_CHECK(run_release_pack(state) && state.release_pack_ok && state.release_pack_exit_code == 0, "pack-only --force overwrite failed");
+        state.release_archive_force = false;
+    }
+
+    // 2) Report-only review with `--siblings` (deps order) + missing siblings
+    // fatal (CLI exit 2, error line, no report stored); review clears the
+    // pack-only inline state.
+    {
+        state.release_pack_only = false;
+        state.release_siblings = siblings_dir.u8string();
+        if (!run_release_review(state)) {
+            std::fprintf(stderr, "self-test: release_complete: report-only --siblings review failed: %s\n", state.log.c_str());
+            return false;
+        }
+        RC_CHECK(state.release_result.is_object() && json_string(state.release_result, "mode") == "report" && state.release_exit_code == 0,
+                 "report-only --siblings report mismatch");
+        const std::vector<std::string> order = pack_order(state.release_result);
+        RC_CHECK(order.size() == 2 && order[0] == "sib-peer" && order[1] == "hello-f1", "report-only --siblings deps order mismatch");
+        RC_CHECK(!state.release_pack_ran && !state.release_pack_ok && state.release_pack_log.empty() && state.release_pack_error.empty() &&
+                     state.release_pack_exit_code == -1,
+                 "report-only review must clear pack-only result state");
+        RC_CHECK(state.log.find("(report-only, rc=0)") != std::string::npos, "report-only log line missing");
+        state.release_siblings = (selftest_dir / "release-complete-missing-siblings").u8string();
+        const std::string log_before = state.log;
+        RC_CHECK(!run_release_review(state), "review with missing --siblings must fail");
+        RC_CHECK(state.release_ran && !state.release_result.is_object() && state.release_available &&
+                     state.release_error.find("siblings directory not found") != std::string::npos &&
+                     state.log.find("siblings directory not found") != std::string::npos,
+                 "missing --siblings fatal review state mismatch");
+        RC_CHECK(state.log != log_before && state.log.find("[release] rmtool: error: siblings directory not found") != std::string::npos,
+                 "missing --siblings error line missing from log");
+        state.release_siblings = siblings_dir.u8string();
+    }
+
+    // 3) Use Pack key with dummy Pack paths (no cryptography needed).
+    {
+        state.pack_key = "/pack/ed25519.key";
+        state.pack_pub = "/pack/ed25519.pub";
+        state.release_archive_key = "/old/archive.key";
+        state.release_archive_pub = "/old/archive.pub";
+        state.release_key_note.clear();
+        state.release_key_note_kind = 0;
+        RC_CHECK(apply_release_use_pack_key(state), "Use Pack key copy failed");
+        RC_CHECK(state.release_archive_key == "/pack/ed25519.key" && state.release_archive_pub == "/pack/ed25519.pub" &&
+                     state.release_key_note_kind == 1 && state.status == "release signing keys copied from Pack tab",
+                 "Use Pack key copy state mismatch");
+        RC_CHECK(state.release_key_note.find("/pack/ed25519.key") != std::string::npos && state.release_key_note.find("/pack/ed25519.pub") != std::string::npos &&
+                     state.log.find("[release] signing keys set from Pack tab: /pack/ed25519.key, /pack/ed25519.pub") != std::string::npos &&
+                     state.log.find("(paths only; key contents never read or logged)") != std::string::npos,
+                 "Use Pack key path logging mismatch");
+        state.release_archive_key.clear();
+        state.release_archive_pub.clear();
+        state.pack_key.clear();
+        state.pack_pub.clear();
+    }
+
+    // 4) Real keygen + Use Pack key + signed archive with --siblings + the
+    // independent index-verify flow (needs Python `cryptography`).
+    bool signed_available = true;
+    state.release_archive = true;
+    state.release_pack_only = false;
+    state.release_archive_keygen_dir = keys_dir.u8string();
+    state.release_archive_keygen_overwrite = false;
+    state.release_archive_key.clear();
+    state.release_archive_pub.clear();
+    state.release_key_note.clear();
+    state.release_key_note_kind = 0;
+    if (!run_release_keygen(state)) {
+        const bool crypto_missing = state.release_key_note.find("cryptography") != std::string::npos ||
+                                    state.log.find("cryptography") != std::string::npos;
+        if (crypto_missing) {
+            std::fprintf(stderr,
+                         "self-test: release_complete: Python 'cryptography' unavailable; skipping keygen/Use Pack key signed archive + "
+                         "index-verify checks (pack-only/report-only --siblings checks still ran)\n");
+            signed_available = false;
+        } else {
+            std::fprintf(stderr, "self-test: release_complete: keygen failed: %s\n", state.release_key_note.c_str());
+            return false;
+        }
+    }
+    if (signed_available) {
+        const std::string key_path = (keys_dir / "ed25519.key").u8string();
+        const std::string pub_path = (keys_dir / "ed25519.pub").u8string();
+        RC_CHECK(state.release_key_note_kind == 1 && state.status == "release keygen OK", "keygen note/status mismatch");
+        RC_CHECK(state.release_archive_key == key_path && state.release_archive_pub == pub_path, "keygen must fill --key/--pub paths");
+        RC_CHECK(fs::is_regular_file(fs::u8path(key_path), ec) && fs::is_regular_file(fs::u8path(pub_path), ec), "keygen files missing");
+        RC_CHECK(state.release_key_note.find(key_path) != std::string::npos && state.release_key_note.find(pub_path) != std::string::npos &&
+                     state.release_key_note.find("never commit") != std::string::npos,
+                 "keygen note must show paths + never-commit warning");
+        const std::string private_pem = read_text_file(fs::u8path(key_path));
+        std::string private_body;
+        {
+            std::istringstream lines(private_pem);
+            std::string line;
+            while (std::getline(lines, line)) {
+                const std::string trimmed = trim_copy(line);
+                if (!trimmed.empty() && trimmed.find("-----") == std::string::npos) {
+                    private_body = trimmed;
+                    break;
+                }
+            }
+        }
+        RC_CHECK(private_pem.find("PRIVATE KEY") != std::string::npos && private_body.size() >= 32, "generated private key PEM unreadable");
+        auto leaks_key = [&](const std::string& text) {
+            return text.find("PRIVATE KEY") != std::string::npos || (!private_body.empty() && text.find(private_body) != std::string::npos);
+        };
+        RC_CHECK(!leaks_key(state.log) && !leaks_key(state.release_key_note), "keygen leaked key material into log/note");
+        RC_CHECK(state.log.find("[release-keygen] private key: " + key_path) != std::string::npos &&
+                     state.log.find("[release-keygen] public key: " + pub_path) != std::string::npos &&
+                     state.log.find("[release-keygen] keys generated in " + keys_dir.u8string()) != std::string::npos,
+                 "keygen log lines mismatch");
+        // Overwrite refusal: existing files refused without the checkbox, bytes untouched.
+        const std::string key_bytes_before = private_pem;
+        state.release_archive_keygen_overwrite = false;
+        RC_CHECK(!run_release_keygen(state), "keygen must refuse existing key files without overwrite");
+        RC_CHECK(state.release_key_note_kind == 3 && state.status == "release keygen refused" &&
+                     state.release_key_note.find("release keygen refused:") == 0 && state.release_key_note.find("already exists") != std::string::npos &&
+                     state.release_key_note.find("Overwrite existing keys") != std::string::npos && state.release_key_note.find("ed25519.key") != std::string::npos,
+                 "keygen overwrite refusal note mismatch");
+        RC_CHECK(state.log.find("[release-keygen] refused: key file already exists") != std::string::npos, "keygen refusal log mismatch");
+        RC_CHECK(read_text_file(fs::u8path(key_path)) == key_bytes_before, "keygen refusal must not touch existing key files");
+        // Overwrite ticked: regenerates a fresh pair and keeps --key/--pub paths.
+        state.release_archive_keygen_overwrite = true;
+        RC_CHECK(run_release_keygen(state), "keygen with overwrite ticked failed");
+        RC_CHECK(state.release_key_note_kind == 1 && state.release_archive_key == key_path && state.release_archive_pub == pub_path,
+                 "keygen overwrite state mismatch");
+        const std::string key_bytes_after = read_text_file(fs::u8path(key_path));
+        RC_CHECK(!key_bytes_after.empty() && key_bytes_after != key_bytes_before, "keygen overwrite did not regenerate the key pair");
+        state.release_archive_keygen_overwrite = false;
+        // Use Pack key with the generated paths (both / key-only / pub-only /
+        // empty), paths only in log/note, no key contents.
+        state.release_archive_key.clear();
+        state.release_archive_pub.clear();
+        state.pack_key = key_path;
+        state.pack_pub = pub_path;
+        RC_CHECK(apply_release_use_pack_key(state), "Use Pack key with generated paths failed");
+        RC_CHECK(state.release_archive_key == key_path && state.release_archive_pub == pub_path && state.release_key_note_kind == 1,
+                 "Use Pack key generated-paths state mismatch");
+        RC_CHECK(state.release_key_note.find("--key " + key_path) != std::string::npos && state.release_key_note.find("--pub " + pub_path) != std::string::npos &&
+                     state.log.find("[release] signing keys set from Pack tab: " + key_path + ", " + pub_path) != std::string::npos &&
+                     state.log.find("(paths only; key contents never read or logged)") != std::string::npos &&
+                     !leaks_key(state.log) && !leaks_key(state.release_key_note),
+                 "Use Pack key generated-paths log/note mismatch");
+        state.pack_pub.clear();
+        state.release_archive_pub = "/stale/archive.pub";
+        RC_CHECK(apply_release_use_pack_key(state), "Use Pack key with key-only Pack must succeed");
+        RC_CHECK(state.release_archive_key == key_path && state.release_archive_pub.empty() && state.release_key_note_kind == 2 &&
+                     state.release_key_note.find("Pack public key is empty") != std::string::npos &&
+                     state.log.find("[release] signing key set from Pack tab: " + key_path + "; Pack public key is empty, --pub cleared") != std::string::npos,
+                 "Use Pack key key-only state mismatch");
+        state.pack_key.clear();
+        state.pack_pub = pub_path;
+        state.release_archive_key = "/stale/archive.key";
+        RC_CHECK(!apply_release_use_pack_key(state), "Use Pack key with pub-only Pack must report missing key");
+        RC_CHECK(state.release_archive_key.empty() && state.release_archive_pub == pub_path && state.release_key_note_kind == 2 &&
+                     state.release_key_note.find("requires --key") != std::string::npos,
+                 "Use Pack key pub-only state mismatch");
+        state.pack_key.clear();
+        state.pack_pub.clear();
+        const std::string key_before_copy_fail = state.release_archive_key;
+        RC_CHECK(!apply_release_use_pack_key(state), "Use Pack key with empty Pack fields must fail");
+        RC_CHECK(state.release_key_note_kind == 3 && state.release_key_note.find("copy failed") != std::string::npos &&
+                     state.release_archive_key == key_before_copy_fail &&
+                     state.log.find("[release] signing key copy failed") != std::string::npos,
+                 "Use Pack key empty Pack state mismatch");
+        state.pack_key = key_path;
+        state.pack_pub = pub_path;
+        RC_CHECK(apply_release_use_pack_key(state), "Use Pack key final copy failed");
+        state.release_key_note.clear();
+        state.release_key_note_kind = 0;
+
+        // Signed archive with --with-index + --siblings using the copied keys.
+        state.release_archive = true;
+        state.release_pack_only = false;
+        state.release_archive_name = "selftest-complete.zip";
+        state.release_archive_out = signed_out.u8string();
+        state.release_archive_force = false;
+        state.release_archive_with_index = true;
+        state.release_archive_key = key_path;
+        state.release_archive_pub = pub_path;
+        state.release_siblings = siblings_dir.u8string();
+        if (!run_release_archive(state)) {
+            std::fprintf(stderr, "self-test: release_complete: signed archive failed: %s\n", state.release_archive_log.c_str());
+            return false;
+        }
+        RC_CHECK(state.release_archive_ran && state.release_archive_ok && state.release_archive_exit_code == 0 &&
+                     state.status == "release archive OK" && !state.release_pack_ran,
+                 "signed archive state mismatch");
+        const BundleSummary bundle = parse_bundle_summary(state.release_result);
+        const ReleaseIndexSummary index = parse_release_index_summary(state.release_result);
+        RC_CHECK(bundle.valid && bundle.name == "selftest-complete.zip" && bundle.entries.size() == 6 &&
+                     std::find(bundle.entries.begin(), bundle.entries.end(), "index.json") != bundle.entries.end() &&
+                     std::find(bundle.entries.begin(), bundle.entries.end(), "index.json.sig") != bundle.entries.end(),
+                 "signed archive bundle mismatch");
+        RC_CHECK(index.requested && index.present && index.is_signed && index.verified && index.count == 1 && index.signature_file == "index.json.sig",
+                 "signed archive index summary mismatch");
+        {
+            const std::vector<std::string> order = pack_order(state.release_result);
+            RC_CHECK(order.size() == 2 && order[0] == "sib-peer" && order[1] == "hello-f1", "archive --siblings deps order mismatch");
+        }
+        RC_CHECK(fs::is_regular_file(signed_out / "index.json", ec) && fs::is_regular_file(signed_out / "index.json.sig", ec) &&
+                     fs::is_regular_file(signed_out / "selftest-complete.zip", ec),
+                 "signed archive outputs missing");
+        const size_t cmd_pos = state.log.rfind("[release] command: ");
+        const std::string archive_cmd = cmd_pos == std::string::npos ? std::string() : state.log.substr(cmd_pos);
+        RC_CHECK(archive_cmd.find("release " + mod + " --archive --with-index --archive-name selftest-complete.zip --out " + signed_out.u8string() +
+                                  " --siblings " + siblings_dir.u8string() + " --key " + key_path + " --pub " + pub_path + " --force") == std::string::npos,
+                 "signed archive command unexpectedly passed --force");
+        RC_CHECK(archive_cmd.find("--archive") != std::string::npos && archive_cmd.find("--with-index") != std::string::npos &&
+                     archive_cmd.find("--archive-name selftest-complete.zip") != std::string::npos &&
+                     archive_cmd.find("--out " + signed_out.u8string()) != std::string::npos &&
+                     archive_cmd.find("--siblings " + siblings_dir.u8string()) != std::string::npos &&
+                     archive_cmd.find("--key " + key_path) != std::string::npos && archive_cmd.find("--pub " + pub_path) != std::string::npos,
+                 "signed archive command echo mismatch");
+        RC_CHECK(!leaks_key(state.log) && !leaks_key(state.release_archive_log) && !leaks_key(release_summary(state)),
+                 "signed archive leaked key material");
+
+        // index-verify: run without a Relink checkout (set bridge.relink empty;
+        // the action also strips the --relink/--ports prefix) and assert no
+        // files in the signed output directory are changed.
+        auto dir_snapshot = [](const fs::path& dir) {
+            std::vector<std::string> entries;
+            std::error_code sec;
+            for (const auto& entry : fs::directory_iterator(dir, sec)) {
+                std::error_code fec;
+                const auto size = fs::is_regular_file(entry.path(), fec) ? fs::file_size(entry.path(), fec) : 0;
+                entries.push_back(entry.path().filename().u8string() + ":" + std::to_string(size));
+            }
+            std::sort(entries.begin(), entries.end());
+            return entries;
+        };
+        const std::vector<std::string> out_before = dir_snapshot(signed_out);
+        std::string ok_index_sha;
+        const std::string idx = (signed_out / "index.json").u8string();
+        const std::string sig = (signed_out / "index.json.sig").u8string();
+        state.bridge.relink.clear();
+        state.release_index_verify_index = idx;
+        state.release_index_verify_sig.clear();
+        state.release_index_verify_pub = pub_path;
+        state.release_index_verify_open = false;
+        if (!run_index_verify(state)) {
+            std::fprintf(stderr, "self-test: release_complete: index-verify OK failed: %s\n", state.release_index_verify_log.c_str());
+            return false;
+        }
+        RC_CHECK(state.release_index_verify_ran && state.release_index_verify_ok && state.release_index_verify_exit_code == 0 &&
+                     state.status == "index-verify OK" && state.release_index_verify_open,
+                 "index-verify OK state mismatch");
+        {
+            const IndexVerifySummary iv = parse_index_verify_report(state.release_index_verify_result, state.release_index_verify_exit_code);
+            RC_CHECK(iv.valid && iv.ok && iv.index_path == idx && iv.index_size == static_cast<long long>(fs::file_size(signed_out / "index.json", ec)) &&
+                         iv.index_count == 1 && iv.signature_path == sig && iv.signature_algorithm == "ed25519" && iv.signature_verified &&
+                         iv.public_key == pub_path && iv.errors.empty() && iv.warnings.size() == 1 &&
+                         iv.warnings.front().find("index-verify only checks") != std::string::npos,
+                     "index-verify OK report parse mismatch");
+            RC_CHECK(iv.index_sha256.size() == 64 &&
+                         std::all_of(iv.index_sha256.begin(), iv.index_sha256.end(), [](unsigned char c) { return std::isxdigit(c) != 0; }),
+                     "index-verify OK sha256 mismatch");
+            ok_index_sha = iv.index_sha256;
+            RC_CHECK(state.release_index_verify_log == "index-verify OK: " + idx + " (sha256 " + iv.index_sha256 + ", " +
+                                                           std::to_string(iv.index_size) + " bytes, 1 mods, ed25519 verified, signature " + sig + ")",
+                     "index-verify OK log line mismatch");
+            RC_CHECK(state.log.find("[index-verify] index-verify OK: ") != std::string::npos &&
+                         state.log.find("[index-verify] command: index-verify " + idx + " --pub " + pub_path + " --json") != std::string::npos,
+                     "index-verify OK log/command echo mismatch");
+            RC_CHECK(state.log.rfind("[index-verify] command: ") != std::string::npos &&
+                         state.log.substr(state.log.rfind("[index-verify] command: ")).find("--relink") == std::string::npos &&
+                         state.log.substr(state.log.rfind("[index-verify] command: ")).find("--sig") == std::string::npos,
+                     "index-verify command echo must omit --relink and default --sig");
+        }
+        RC_CHECK(dir_snapshot(signed_out) == out_before, "index-verify OK wrote files");
+        // Explicit --sig: same result, command includes --sig <path>.
+        state.release_index_verify_sig = sig;
+        RC_CHECK(run_index_verify(state) && state.release_index_verify_ok, "index-verify explicit --sig failed");
+        RC_CHECK(state.log.rfind("[index-verify] command: ") != std::string::npos &&
+                     state.log.substr(state.log.rfind("[index-verify] command: ")).find("--sig " + sig) != std::string::npos,
+                 "index-verify explicit --sig command echo mismatch");
+
+        // Tampered signature payload: flip one base64 character -> rc1 mismatch.
+        fs::create_directories(iv_bad_dir, ec);
+        const std::string sig_text = read_text_file(fs::u8path(sig));
+        const size_t colon = sig_text.find(':');
+        RC_CHECK(colon != std::string::npos && sig_text.size() > colon + 12, "signature fixture unreadable");
+        std::string bad_sig_text = sig_text;
+        {
+            const size_t flip = colon + 10;
+            bad_sig_text[flip] = bad_sig_text[flip] == 'A' ? 'B' : 'A';
+        }
+        const fs::path tampered_sig = iv_bad_dir / "tampered.sig";
+        RC_CHECK(write_text_file(tampered_sig, bad_sig_text), "tampered signature fixture not written");
+        state.release_index_verify_index = idx;
+        state.release_index_verify_sig = tampered_sig.u8string();
+        state.release_index_verify_pub = pub_path;
+        RC_CHECK(!run_index_verify(state), "tampered index signature should fail");
+        RC_CHECK(state.release_index_verify_ran && !state.release_index_verify_ok && state.release_index_verify_exit_code == 1 &&
+                     state.status == "index-verify failed",
+                 "tampered signature state mismatch");
+        {
+            const IndexVerifySummary iv = parse_index_verify_report(state.release_index_verify_result, state.release_index_verify_exit_code);
+            RC_CHECK(iv.valid && !iv.ok && iv.exit_code == 1 && !iv.signature_verified && iv.errors.size() >= 1 &&
+                         iv.errors.front().find("index signature mismatch") != std::string::npos && iv.index_count == 1,
+                     "tampered signature report mismatch");
+            RC_CHECK(state.release_index_verify_log.find("index-verify FAILED (") == 0 &&
+                         state.release_index_verify_log.find("rc=1") != std::string::npos &&
+                         state.release_index_verify_log.find("index signature mismatch") != std::string::npos &&
+                         state.log.find("[index-verify] error: ") != std::string::npos,
+                     "tampered signature log mismatch");
+        }
+        // Tampered index bytes (trailing newline keeps it valid JSON): the
+        // original signature no longer matches the exact index bytes.
+        {
+            const fs::path bad_idx = iv_bad_dir / "index.json";
+            RC_CHECK(write_text_file(bad_idx, read_text_file(signed_out / "index.json") + "\n"), "tampered index fixture not written");
+            RC_CHECK(write_text_file(iv_bad_dir / "index.json.sig", sig_text), "tampered index signature fixture not written");
+            state.release_index_verify_index = bad_idx.u8string();
+            state.release_index_verify_sig.clear();
+            state.release_index_verify_pub = pub_path;
+            RC_CHECK(!run_index_verify(state), "tampered index should fail verification");
+            const IndexVerifySummary iv = parse_index_verify_report(state.release_index_verify_result, state.release_index_verify_exit_code);
+            RC_CHECK(state.release_index_verify_exit_code == 1 && iv.valid && !iv.ok && !iv.signature_verified && iv.index_count == 1 &&
+                         !iv.errors.empty() && iv.errors.front().find("index signature mismatch") != std::string::npos &&
+                         !ok_index_sha.empty() && iv.index_sha256 != ok_index_sha,
+                     "tampered index report mismatch");
+            RC_CHECK(state.release_index_verify_log.find("index-verify FAILED (") == 0, "tampered index log mismatch");
+        }
+        // Missing signature (default <index>.sig absent): rc1, clear error.
+        {
+            const fs::path missing_sig_idx = iv_bad_dir / "missing-sig.json";
+            RC_CHECK(write_text_file(missing_sig_idx, read_text_file(signed_out / "index.json")), "missing-sig index fixture not written");
+            state.release_index_verify_index = missing_sig_idx.u8string();
+            state.release_index_verify_sig.clear();
+            state.release_index_verify_pub = pub_path;
+            RC_CHECK(!run_index_verify(state), "missing index signature should fail");
+            const IndexVerifySummary iv = parse_index_verify_report(state.release_index_verify_result, state.release_index_verify_exit_code);
+            RC_CHECK(state.release_index_verify_exit_code == 1 && iv.valid && !iv.ok && !iv.signature_verified && !iv.errors.empty() &&
+                         iv.errors.front().find("index signature not found") != std::string::npos,
+                     "missing signature report mismatch");
+            RC_CHECK(state.release_index_verify_log.find("index-verify FAILED (") == 0 && state.log.find("[index-verify] error: ") != std::string::npos,
+                     "missing signature log mismatch");
+        }
+        // Invalid index structure (bad JSON): rc1 JSON report with invalid index.
+        {
+            const fs::path invalid_idx = iv_bad_dir / "invalid.json";
+            RC_CHECK(write_text_file(invalid_idx, "not json\n"), "invalid index fixture not written");
+            RC_CHECK(write_text_file(iv_bad_dir / "invalid.json.sig", sig_text), "invalid index sig fixture not written");
+            state.release_index_verify_index = invalid_idx.u8string();
+            state.release_index_verify_sig.clear();
+            state.release_index_verify_pub = pub_path;
+            RC_CHECK(!run_index_verify(state), "invalid index should fail verification");
+            const IndexVerifySummary iv = parse_index_verify_report(state.release_index_verify_result, state.release_index_verify_exit_code);
+            RC_CHECK(state.release_index_verify_exit_code == 1 && iv.valid && !iv.ok && !iv.signature_verified && iv.errors.size() >= 1 &&
+                         iv.errors.front().find("invalid index") != std::string::npos && iv.index_count == 0,
+                     "invalid index report mismatch");
+            RC_CHECK(state.release_index_verify_log.find("index-verify FAILED (") == 0, "invalid index log mismatch");
+        }
+        // Missing --pub: rejected before spawning (mirrors CLI exit 2); also
+        // assert the real CLI fatal with no --pub.
+        {
+            state.release_index_verify_index = idx;
+            state.release_index_verify_sig.clear();
+            state.release_index_verify_pub.clear();
+            const std::string log_before = state.log;
+            RC_CHECK(!run_index_verify(state), "index-verify without --pub must be rejected");
+            RC_CHECK(state.release_index_verify_ran && !state.release_index_verify_ok && state.release_index_verify_exit_code == -1 &&
+                         !state.release_index_verify_result.is_object() &&
+                         state.release_index_verify_error == "--pub PUBLIC.pem is required to verify an index signature" &&
+                         state.release_index_verify_log == "index-verify failed: --pub PUBLIC.pem is required to verify an index signature" &&
+                         state.status == "index-verify failed",
+                     "missing --pub pre-validation state mismatch");
+            RC_CHECK(state.log != log_before && state.log.find("[index-verify] index-verify failed: --pub PUBLIC.pem is required") != std::string::npos,
+                     "missing --pub log mismatch");
+            json cli_bad;
+            int cli_bad_code = 0;
+            std::string cli_bad_error;
+            rmwb::BridgeOptions no_relink = state.bridge;
+            no_relink.relink.clear();
+            no_relink.ports.clear();
+            const bool parsed = rmwb::run_rmtool_json(no_relink, {"index-verify", idx, "--json"}, cli_bad, cli_bad_code, cli_bad_error);
+            RC_CHECK(!parsed && cli_bad_code == 2 && cli_error_summary(cli_bad_error).find("--pub PUBLIC.pem is required") != std::string::npos,
+                     "CLI index-verify missing --pub fatal mismatch");
+        }
+        // Missing index file: real CLI exit 2 (no JSON) -> fatal error line.
+        {
+            state.release_index_verify_index = (selftest_dir / "release-complete-missing-index.json").u8string();
+            state.release_index_verify_sig.clear();
+            state.release_index_verify_pub = pub_path;
+            const std::string log_before = state.log;
+            RC_CHECK(!run_index_verify(state), "missing index file should fail verification");
+            RC_CHECK(state.release_index_verify_ran && !state.release_index_verify_ok && state.release_index_verify_exit_code == 2 &&
+                         !state.release_index_verify_result.is_object() && state.status == "index-verify failed" &&
+                         state.release_index_verify_error.find("index not found") != std::string::npos &&
+                         state.release_index_verify_log.find("index-verify failed (rc=2):") == 0 &&
+                         state.release_index_verify_log.find("index not found") != std::string::npos,
+                     "missing index fatal state mismatch");
+            RC_CHECK(state.log != log_before && state.log.find("[index-verify] index-verify failed (rc=2):") != std::string::npos &&
+                         state.log.find("[index-verify] command: index-verify ") != std::string::npos,
+                     "missing index fatal log mismatch");
+        }
+        RC_CHECK(dir_snapshot(signed_out) == out_before, "index-verify failure paths wrote files");
+        // Use Pack pub: copies the Pack public key path (path only).
+        {
+            state.pack_pub.clear();
+            state.release_index_verify_pub.clear();
+            RC_CHECK(!apply_index_verify_use_pack_pub(state), "Use Pack pub with empty Pack pub must fail");
+            state.pack_pub = pub_path;
+            RC_CHECK(apply_index_verify_use_pack_pub(state) && state.release_index_verify_pub == pub_path &&
+                         state.log.find("[index-verify] public key set from Pack tab: " + pub_path) != std::string::npos,
+                     "Use Pack pub copy failed");
+        }
+        state.bridge.relink = saved_relink;
+    }
+
+    // 5) Workspace rescan (switch) clears transient archive/pack/index-verify/
+    // keygen-note state while keeping the editable options (--siblings,
+    // pack-only mode, archive key/sign options, keygen dir/overwrite, index
+    // verify paths, Pack key fields).
+    state.release_archive = true;
+    state.release_pack_only = true;
+    state.release_archive_name = "keep-complete.zip";
+    state.release_archive_out = signed_out.u8string();
+    state.release_archive_force = false;
+    state.release_archive_with_index = true;
+    state.release_archive_key = signed_available ? (keys_dir / "ed25519.key").u8string() : std::string("/keep/ed25519.key");
+    state.release_archive_pub = signed_available ? (keys_dir / "ed25519.pub").u8string() : std::string("/keep/ed25519.pub");
+    state.release_siblings = siblings_dir.u8string();
+    state.release_archive_keygen_dir = keys_dir.u8string();
+    state.release_archive_keygen_overwrite = true;
+    state.release_index_verify_index = (signed_out / "index.json").u8string();
+    state.release_index_verify_sig = (signed_out / "index.json.sig").u8string();
+    state.release_index_verify_pub = signed_available ? (keys_dir / "ed25519.pub").u8string() : std::string("/keep/ed25519.pub");
+    const std::string scan_pack_key = signed_available ? (keys_dir / "ed25519.key").u8string() : std::string("/keep/pack.key");
+    const std::string scan_pack_pub = signed_available ? (keys_dir / "ed25519.pub").u8string() : std::string("/keep/pack.pub");
+    state.pack_key = scan_pack_key;
+    state.pack_pub = scan_pack_pub;
+    state.release_key_note = "keep-note";
+    state.release_key_note_kind = 1;
+    scan_mods(state);
+    RC_CHECK(!state.release_pack_ran && !state.release_pack_ok && state.release_pack_error.empty() && state.release_pack_log.empty() &&
+                 state.release_pack_exit_code == -1,
+             "workspace switch did not clear pack-only result state");
+    RC_CHECK(!state.release_archive_ran && !state.release_archive_ok && state.release_archive_error.empty() && state.release_archive_log.empty() &&
+                 state.release_archive_exit_code == -1,
+             "workspace switch did not clear archive result state");
+    RC_CHECK(!state.release_index_verify_ran && !state.release_index_verify_ok && !state.release_index_verify_result.is_object() &&
+                 state.release_index_verify_error.empty() && state.release_index_verify_log.empty() &&
+                 state.release_index_verify_exit_code == -1 && !state.release_index_verify_open,
+             "workspace switch did not clear index-verify result state");
+    RC_CHECK(state.release_key_note.empty() && state.release_key_note_kind == 0, "workspace switch did not clear keygen note");
+    RC_CHECK(state.release_archive && state.release_pack_only && state.release_archive_with_index && state.release_archive_name == "keep-complete.zip" &&
+                 state.release_archive_out == signed_out.u8string() && state.release_siblings == siblings_dir.u8string() &&
+                 state.release_archive_keygen_dir == keys_dir.u8string() && state.release_archive_keygen_overwrite &&
+                 state.release_archive_key == (signed_available ? (keys_dir / "ed25519.key").u8string() : std::string("/keep/ed25519.key")) &&
+                 state.release_archive_pub == (signed_available ? (keys_dir / "ed25519.pub").u8string() : std::string("/keep/ed25519.pub")) &&
+                 state.release_index_verify_index == (signed_out / "index.json").u8string() &&
+                 state.release_index_verify_sig == (signed_out / "index.json.sig").u8string() &&
+                 state.release_index_verify_pub == (signed_available ? (keys_dir / "ed25519.pub").u8string() : std::string("/keep/ed25519.pub")) &&
+                 state.pack_key == scan_pack_key && state.pack_pub == scan_pack_pub,
+             "workspace switch dropped editable release options");
+
+    // Cleanup fixtures/keys + restore the examples state for the remaining
+    // self-test and the final token line.
+    for (const fs::path& dir : {siblings_dir, pack_out, signed_out, keys_dir, iv_bad_dir}) fs::remove_all(dir, ec);
+    state.release_archive = saved_archive_opt;
+    state.release_pack_only = saved_pack_only;
+    state.release_archive_name = saved_archive_name;
+    state.release_archive_out = saved_archive_out;
+    state.release_archive_force = saved_archive_force;
+    state.release_archive_with_index = saved_with_index;
+    state.release_archive_key = saved_key;
+    state.release_archive_pub = saved_pub;
+    state.release_siblings = saved_siblings;
+    state.release_archive_keygen_dir = saved_keygen_dir;
+    state.release_archive_keygen_overwrite = saved_keygen_overwrite;
+    state.release_index_verify_index = saved_iv_index;
+    state.release_index_verify_sig = saved_iv_sig;
+    state.release_index_verify_pub = saved_iv_pub;
+    state.pack_key = saved_pack_key;
+    state.pack_pub = saved_pack_pub;
+    state.bridge.relink = saved_relink;
+    state.selected = saved_selected;
+    if (state.selected < 0 || state.selected >= static_cast<int>(state.mods.size())) state.selected = state.mods.empty() ? -1 : 0;
+    load_manifest(state);
+    state.status = saved_status;
+#undef RC_CHECK
+    return true;
+}
+
 int self_test(AppState& state) {
     if (state.bridge.relink.empty() || !fs::is_directory(fs::u8path(state.bridge.relink))) {
         std::fprintf(stderr, "self-test: --relink must point at a MHGUXX-Relink checkout\n");
@@ -9065,12 +10517,25 @@ int self_test(AppState& state) {
     // after `archive=ok`; older tokens/order stay unchanged.
     if (!self_test_release_archive_sign(state, selftest_dir)) return 1;
 
+    // Release completion (`--siblings`, pack-only release, Use Pack key /
+    // keygen, independent `index-verify` panel): pure argv/JSON/log helpers +
+    // a live flow under .work/workbench-selftest (pack-only with --siblings,
+    // report-only with --siblings + missing-siblings fatal, keygen + overwrite
+    // refusal/regeneration, Use Pack key copy cases, signed archive with
+    // --siblings, index-verify OK/tampered/missing-sig/invalid/missing-pub/
+    // missing-index, read-only, workspace-rescan clearing while options stay).
+    // Signed/keygen cases need Python `cryptography` and are skipped explicitly
+    // when unavailable (pack-only/report-only --siblings checks still run).
+    // The new tokens `release_pack=ok index_verify=ok` are appended after
+    // `archive_sign=ok`; older tokens/order stay unchanged.
+    if (!self_test_release_complete(state, selftest_dir)) return 1;
+
     fs::remove_all(selftest_dir, ec);
     const std::string ports_suffix = state.bridge.ports.empty()
         ? std::string()
         : (" ports=" + std::to_string(ports_count) + " ports_check=ok ports_render=ok ports_cmd=ok");
     std::printf(
-        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok builder=ok api_matches=%zu explain=ok locale=ok %s %s %s%s %s builder_fields=ok coexist=ok overview=ok editor=ok highlight=ok graph=ok find=ok archive=ok archive_sign=ok\n",
+        "workbench self-test OK: mods=%zu selected=%s hooks=%zu events=%zu exports=%zu wasm_imports=%zu lua_api=%zu manifest=%zu content_fields=%zu audit=%s pack=signed install=ok launch=ok builder=ok api_matches=%zu explain=ok locale=ok %s %s %s%s %s builder_fields=ok coexist=ok overview=ok editor=ok highlight=ok graph=ok find=ok archive=ok archive_sign=ok release_pack=ok index_verify=ok\n",
         state.mods.size(),
         relative_label(state, state.mods[chosen]).c_str(),
         state.catalog["hooks"].size(),
@@ -13873,6 +15338,13 @@ std::string release_summary(const AppState& state) {
         out += "bundle entries: " + join_strings(bundle.entries, ", ") + "\n";
         if (!bundle.manifest.empty()) out += "bundle manifest: " + bundle.manifest + " (sha256 " + bundle.manifest_sha256 + ")\n";
     }
+    // Pack-only release (`运行发布（不归档）`): no `bundle`/`index` in the
+    // report; append the produced `.rmod` record.  Archive runs with a bundle
+    // and report-only/verify-archive summaries are unchanged.
+    if (!bundle.valid && json_string(report, "mode") == "pack") {
+        const ReleasePackSummary pack = parse_release_pack_summary(report);
+        if (pack.valid) out += release_pack_summary_line(pack) + "\n";
+    }
     // `--with-index` index/signature info (only present for archive runs that
     // requested it; report-only reviews and plain --archive runs are unchanged).
     const ReleaseIndexSummary index = parse_release_index_summary(report);
@@ -14410,9 +15882,211 @@ void draw_release_verify_section(AppState& state) {
                   "只读校验：未写入任何文件。仅校验清单/条目/跨文件一致性，不认证 Ed25519 签名——归档签名与可选的索引签名（index.json.sig）均仅做格式检查（发布者身份请用 `pack verify --ed25519-pub` / `install --index-sig --pub`）。"));
 }
 
+// ---- Independent index signature verification: `rmtool index-verify ----
+//
+// Read-only detached Ed25519 verification of an index.json (+ default
+// <index>.sig) against a pinned public key.  Needs no Relink checkout and no
+// MOD_DIR; the command is run without the bridge's `--relink`/`--ports`
+// prefix and writes nothing.  The header row carries the section title + the
+// primary `验证索引签名` button (always clickable, like the Index/CI sections)
+// so the panel stays compact; the body holds the three path inputs/pickers and
+// the result card.  A run (or `--verify-index FILE`) opens the section.
+void draw_release_index_verify_section(AppState& state) {
+    const bool force_open = state.release_index_verify_open;
+    state.release_index_verify_open = false;
+    const bool open =
+        release_section_header("release-index-verify", tr("Verify index signature", "校验索引签名"), "rmtool index-verify", false, force_open);
+    const char* verify_label = tr("Verify index signature", "验证索引签名");
+    const char* labels[3] = {verify_label, nullptr, nullptr};
+    const char* tips[3] = {
+        tr("Run `rmtool index-verify <index> [--sig SIG] --pub PUBLIC.pem --json`: read-only verification of the detached Ed25519 signature over the exact index bytes + index structure. No Relink checkout, no MOD_DIR, nothing written. Empty Signature verifies the default <index>.sig.",
+           "运行 `rmtool index-verify <索引> [--sig 签名] --pub 公钥.pem --json`：只读校验索引原始字节上的分离式 Ed25519 签名与索引结构。无需 Relink 检出、不传 MOD_DIR、不写任何文件。签名文件留空时验证默认的 <索引>.sig。"),
+        nullptr, nullptr};
+    const int pressed = release_header_controls(labels, tips, nullptr, nullptr, nullptr);
+    if (pressed & 1) run_index_verify(state);
+    if (!open) return;
+    const float row_h = ImGui::GetFrameHeight();
+    const float picker_w = 28.0f;
+    const std::string cwd = current_cwd();
+    const std::string index_raw = trim_copy(state.release_index_verify_index);
+    const std::string sig_raw = trim_copy(state.release_index_verify_sig);
+    const std::string index_abs = resolve_abs_path_field(index_raw, cwd);
+    const std::string derived_sig = derived_index_verify_sig(index_abs);
+    const std::string pack_pub_now = trim_copy(state.pack_pub);
+    auto small_label = [](const char* text) {
+        ui::push_font(ui::small_font());
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (ImGui::GetFrameHeight() - ui::font_size(ui::small_font())) * 0.5f);
+        ImGui::TextDisabled("%s", text);
+        ui::pop_font(ui::small_font());
+    };
+    // Row 1: index file + picker, public key + picker, Use Pack pub.
+    small_label(tr("Index file (index.json)", "索引文件（index.json）"));
+    ImGui::SameLine(0.0f, 6.0f);
+    ImGui::SetNextItemWidth(275);
+    ImGui::InputTextWithHint("##release-index-verify-index", "dist/index.json", &state.release_index_verify_index);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s",
+                          tr("index.json to verify (relative paths resolve from the working directory; the Workbench passes it as an absolute path). Read-only: the CLI reads the exact bytes, checks the detached Ed25519 signature and the index structure; it does not verify archive signatures, SHA-256 entries or mod contents.",
+                             "要校验的 index.json（相对路径按当前工作目录解析；工作台以绝对路径传给 CLI）。只读：CLI 读取精确字节，校验分离式 Ed25519 签名与索引结构；不验证归档签名、条目 SHA-256 或模组内容。"));
+    }
+    ImGui::SameLine(0.0f, 4.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 5));
+    if (ImGui::Button("…##release-index-verify-index-pick", ImVec2(picker_w, row_h))) {
+        pick_file_target(state, DialogTarget::IndexVerifyIndex, state.release_index_verify_index);
+    }
+    ImGui::PopStyleVar();
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Choose the index.json to verify", "选择要校验的 index.json"));
+    ImGui::SameLine(0.0f, 10.0f);
+    small_label(tr("Public key (--pub, required)", "公钥（--pub，必需）"));
+    ImGui::SameLine(0.0f, 6.0f);
+    ImGui::SetNextItemWidth(190);
+    ImGui::InputTextWithHint("##release-index-verify-pub", "ed25519.pub PEM", &state.release_index_verify_pub);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s",
+                          tr("Pinned Ed25519 public key PEM passed as `--pub` (required; relative paths resolve from the working directory). Trust comes from the key you pin here — the CLI does not check certificates/key chains. Empty is rejected before spawning (the CLI also exits 2: `--pub PUBLIC.pem is required to verify an index signature`).",
+                             "固定信任的 Ed25519 公钥 PEM，作为 `--pub` 传入（必需；相对路径按当前工作目录解析）。信任来自你在这里 pin 的公钥——CLI 不检查证书链/密钥信任。留空会在启动 CLI 前被拒绝（CLI 同样以退出码 2 报 `--pub PUBLIC.pem is required to verify an index signature`）。"));
+    }
+    ImGui::SameLine(0.0f, 4.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 5));
+    if (ImGui::Button("…##release-index-verify-pub-pick", ImVec2(picker_w, row_h))) {
+        pick_file_target(state, DialogTarget::IndexVerifyPub, state.release_index_verify_pub);
+    }
+    ImGui::PopStyleVar();
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Choose the Ed25519 public key PEM for --pub", "选择用于 --pub 的 Ed25519 公钥 PEM"));
+    ImGui::SameLine(0.0f, 8.0f);
+    ImGui::BeginDisabled(pack_pub_now.empty());
+    const char* use_pack_pub_label = tr("Use Pack pub", "使用打包页公钥");
+    if (ui::secondary_button(use_pack_pub_label, ImVec2(ui::button_width(use_pack_pub_label), row_h))) apply_index_verify_use_pack_pub(state);
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("%s", pack_pub_now.empty()
+                                    ? tr("Set the Pack public key in the Pack tab (Keygen or Public key field) first; only the path is copied",
+                                         "请先在“打包”页设置公钥（生成密钥或填写公钥）；这里只复制路径")
+                                    : tr("Copy the Pack tab public key path into Public key (does not run anything; key contents are never read)",
+                                         "把“打包”页的公钥路径复制到公钥（不会执行校验；不读取公钥内容）"));
+    }
+    // Row 2: signature file (optional; default <index>.sig) + hint.
+    small_label(tr("Signature (--sig)", "签名文件（--sig）"));
+    ImGui::SameLine(0.0f, 6.0f);
+    ImGui::SetNextItemWidth(330);
+    ImGui::InputTextWithHint("##release-index-verify-sig", tr("<index>.sig (empty = default)", "<索引>.sig（留空 = 默认）"), &state.release_index_verify_sig);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s",
+                          tr("Optional detached signature file passed as `--sig`; empty = omit `--sig` so the CLI verifies the default `<index>.sig` (shown next to the field). Relative paths resolve from the working directory. Signature format: `ed25519:<base64(raw 64-byte sig)>` written by `rmtool index --sign-key` / `rmtool release --with-index --key`.",
+                             "可选的分离式签名文件，作为 `--sig` 传入；留空 = 不传 `--sig`，由 CLI 验证默认的 `<索引>.sig`（字段右侧显示派生路径）。相对路径按当前工作目录解析。签名格式：`ed25519:<base64(原始 64 字节签名)>`，由 `rmtool index --sign-key` / `rmtool release --with-index --key` 写入。"));
+    }
+    ImGui::SameLine(0.0f, 4.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 5));
+    if (ImGui::Button("…##release-index-verify-sig-pick", ImVec2(picker_w, row_h))) {
+        pick_file_target(state, DialogTarget::IndexVerifySig,
+                         sig_raw.empty() && !derived_sig.empty() ? derived_sig : state.release_index_verify_sig);
+    }
+    ImGui::PopStyleVar();
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Choose the detached index signature file (--sig)", "选择分离式索引签名文件（--sig）"));
+    ImGui::SameLine(0.0f, 10.0f);
+    {
+        std::string sig_hint;
+        if (!derived_sig.empty()) {
+            sig_hint = tr("default: ", "默认: ") + derived_sig;
+        } else {
+            sig_hint = tr("empty = default <index>.sig", "留空 = 默认 <索引>.sig");
+        }
+        ui::push_font(ui::small_font());
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (row_h - ui::font_size(ui::small_font())) * 0.5f);
+        const float avail_hint = ImGui::GetContentRegionAvail().x - 4.0f;
+        const std::string shown = avail_hint > 40.0f ? ui::elide_head(sig_hint, avail_hint, ui::small_font()) : sig_hint;
+        ImGui::TextDisabled("%s", shown.c_str());
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", sig_hint.c_str());
+        ui::pop_font(ui::small_font());
+    }
+    if (!state.release_index_verify_ran) {
+        small_hint(tr("Read-only: nothing is written. No Relink checkout, no MOD_DIR, no mod selection needed. Verifies only the detached Ed25519 signature over the exact index bytes and the index structure — never archive signatures, SHA-256 entries or mod contents.",
+                      "只读：不写入任何文件。无需 Relink 检出、不传 MOD_DIR、无需选择模组。仅校验索引原始字节的分离式 Ed25519 签名与索引结构——不验证归档签名、条目 SHA-256 或模组内容。"));
+        return;
+    }
+    if (!state.release_index_verify_result.is_object()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, diag_error_color(state));
+        ImGui::TextWrapped("%s", state.release_index_verify_log.c_str());
+        ImGui::PopStyleColor();
+        small_hint(tr("Fatal error: no JSON report (missing/unreadable index or public key, empty required field, or missing cryptography). Nothing was written.",
+                      "致命错误：没有 JSON 报告（索引/公钥文件缺失或不可读、必填字段为空或缺少 cryptography）。未写入任何文件。"));
+        return;
+    }
+    const json& report = state.release_index_verify_result;
+    const IndexVerifySummary summary = parse_index_verify_report(report, state.release_index_verify_exit_code);
+    if (!summary.valid) {
+        ImGui::PushStyleColor(ImGuiCol_Text, diag_error_color(state));
+        ImGui::TextWrapped("%s", state.release_index_verify_log.c_str());
+        ImGui::PopStyleColor();
+        small_hint(tr("Unexpected index-verify report (missing mode=index-verify/index/signature/errors); see the log for the raw output.",
+                      "索引校验报告格式异常（缺少 mode=index-verify/index/signature/errors）；原始输出见日志。"));
+        return;
+    }
+    ui::card_begin("release-index-verify-result");
+    {
+        const float row_x = ImGui::GetCursorScreenPos().x;
+        const float row_y = ImGui::GetCursorScreenPos().y;
+        const float row_w = ImGui::GetContentRegionAvail().x;
+        const float pill_h = ui::font_size(ui::small_font()) + 6.0f;
+        ui::pill(summary.ok ? tr("Index signature valid", "索引签名有效") : tr("Index signature failed", "索引签名校验失败"),
+                 summary.ok ? ui::g_pal.ok : ui::g_pal.err, true,
+                 summary.ok ? tr("index-verify ok=true: detached Ed25519 signature over the exact index bytes verified (read-only; nothing written)",
+                                 "index-verify ok=true：索引原始字节的分离式 Ed25519 签名验证通过（只读；未写入任何文件）")
+                            : tr("index-verify reported errors / signature not verified", "index-verify 报告错误/签名未通过验证"));
+        ImGui::SameLine(0.0f, 6.0f);
+        ui::pill((std::string("rc=") + std::to_string(summary.exit_code)).c_str(), summary.ok ? ui::g_pal.ok : ui::g_pal.err, false);
+        ImGui::SameLine(0.0f, 6.0f);
+        ui::pill((tr("Index ", "索引 ") + std::to_string(summary.index_count) + tr(" mods", " 模组")).c_str(),
+                 summary.ok && summary.index_count > 0 ? ui::g_pal.info : (summary.index_count > 0 ? ui::g_pal.info : ui::g_pal.err), false,
+                 tr("number of mods recorded in the index (index.count)", "索引中记录的模组数（index.count）"));
+        ImGui::SameLine(0.0f, 6.0f);
+        if (summary.signature_verified) {
+            ui::pill((std::string("ed25519 ") + tr("verified", "已验证")).c_str(), ui::g_pal.ok, true,
+                     tr("signature.verified=true: the pinned --pub verified the detached signature over the exact index bytes",
+                        "signature.verified=true：已用 pin 的 --pub 验证索引原始字节上的分离式签名"));
+        } else {
+            ui::pill((std::string("ed25519 ") + tr("not verified", "未验证")).c_str(), ui::g_pal.warn, true,
+                     tr("signature.verified=false: the signature did not verify (mismatch / missing / malformed) or the index is invalid",
+                        "signature.verified=false：签名未通过验证（不匹配/缺失/格式错误）或索引结构非法"));
+        }
+        if (!summary.errors.empty()) {
+            ImGui::SameLine(0.0f, 6.0f);
+            ui::pill((std::to_string(summary.errors.size()) + " " + tr("errors", "错误")).c_str(), ui::g_pal.err, true);
+        }
+        {
+            const char* meta = "mode=index-verify";
+            ImFont* mf = ui::mono_font();
+            const float mw = ui::text_width(meta, mf);
+            if (row_w > 620.0f) {
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                dl->AddText(mf, ui::font_size(mf), ImVec2(row_x + row_w - mw, row_y + (pill_h - ui::font_size(mf)) * 0.5f),
+                            ImGui::GetColorU32(ui::g_pal.muted), meta);
+            }
+        }
+        ui::push_font(ui::small_font());
+        ImGui::TextWrapped("%s: %s", tr("Index", "索引"), summary.index_path.c_str());
+        std::string meta_line = "sha256 " + summary.index_sha256 + "  ·  " + std::to_string(summary.index_size) + " " + tr("bytes", "字节") + "  ·  " +
+                                std::to_string(summary.index_count) + " " + tr("mods", "模组");
+        ImGui::TextDisabled("%s", meta_line.c_str());
+        ImGui::TextWrapped("%s: %s  ·  %s  ·  verified=%s", tr("Signature", "签名"),
+                           summary.signature_path.empty() ? tr("(default <index>.sig)", "（默认 <索引>.sig）") : summary.signature_path.c_str(),
+                           summary.signature_algorithm.c_str(), summary.signature_verified ? "true" : "false");
+        ImGui::TextWrapped("%s: %s", tr("Public key", "公钥"), summary.public_key.c_str());
+        ui::pop_font(ui::small_font());
+        // Compact inline error/warning lines (no separate title rows) so the
+        // OK/failure card fits the verification region at 1360x860.
+        draw_release_messages(state, "error", "错误", json_field(report, "errors"), true);
+        draw_release_messages(state, "warning", "警告", json_field(report, "warnings"), false);
+    }
+    ui::card_end();
+    small_hint(tr("Read-only: nothing was written. This authenticates only the detached Ed25519 signature over the exact index bytes against the pinned --pub and checks the index structure; it does not verify archive signatures, SHA-256 entries or mod contents (use `pack verify --ed25519-pub` / `release --verify-archive` + archive/install checks for those).",
+                  "只读校验：未写入任何文件。仅用 pin 的 --pub 认证索引原始字节上的分离式 Ed25519 签名并检查索引结构；不验证归档签名、条目 SHA-256 或模组内容（归档/内容请用 `pack verify --ed25519-pub` / `release --verify-archive` 与安装校验）。"));
+}
+
 void draw_release_tab(AppState& state) {
     const bool has_mod = state.selected >= 0 && state.selected < static_cast<int>(state.mods.size());
     const bool archive_mode = state.release_archive;
+    const bool pack_only_mode = !archive_mode && state.release_pack_only;
     std::string mod;
     ImGuiStyle& style = ImGui::GetStyle();
     if (!has_mod) {
@@ -14424,19 +16098,27 @@ void draw_release_tab(AppState& state) {
         // load_manifest()/save reset release_mod; opening or switching to this tab
         // for a mod runs the read-only review once (same lazy pattern as Diagnostics).
         // A startup archive attempt that failed before the CLI ran (e.g.
-        // `--release-archive-demo` with `--pub` but no `--key`) leaves its
-        // inline error/log for this first review; keep it visible instead of
-        // letting the initial read-only review wipe it (the review itself is
-        // still stored so the card shows the report-only baseline).
+        // `--release-archive-demo` with `--pub` but no `--key`) or a pack-only
+        // attempt with no mod selected leaves its inline error/log for this
+        // first review; keep it visible instead of letting the initial
+        // read-only review wipe it (the review itself is still stored so the
+        // card shows the report-only baseline).
         if (state.release_mod != mod) {
             const bool keep_archive_failure =
                 state.release_archive_ran && !state.release_archive_ok &&
                 !(state.release_result.is_object() && json_string(state.release_result, "mode") == "pack");
+            const bool keep_pack_failure = state.release_pack_ran && !state.release_pack_ok &&
+                                           !(state.release_result.is_object() && json_string(state.release_result, "mode") == "pack");
             const bool keep_ran = state.release_archive_ran;
             const bool keep_ok = state.release_archive_ok;
             const std::string keep_error = state.release_archive_error;
             const int keep_code = state.release_archive_exit_code;
             const std::string keep_log = state.release_archive_log;
+            const bool keep_pack_ran = state.release_pack_ran;
+            const bool keep_pack_ok = state.release_pack_ok;
+            const std::string keep_pack_error = state.release_pack_error;
+            const int keep_pack_code = state.release_pack_exit_code;
+            const std::string keep_pack_log = state.release_pack_log;
             run_release_review(state);
             if (keep_archive_failure) {
                 state.release_archive_ran = keep_ran;
@@ -14445,14 +16127,24 @@ void draw_release_tab(AppState& state) {
                 state.release_archive_exit_code = keep_code;
                 state.release_archive_log = keep_log;
             }
+            if (keep_pack_failure) {
+                state.release_pack_ran = keep_pack_ran;
+                state.release_pack_ok = keep_pack_ok;
+                state.release_pack_error = keep_pack_error;
+                state.release_pack_exit_code = keep_pack_code;
+                state.release_pack_log = keep_pack_log;
+            }
         }
 
         const float row_x = ImGui::GetCursorScreenPos().x;
         const float row_y = ImGui::GetCursorScreenPos().y;
         const float row_h = ImGui::GetFrameHeight();
-        const char* run_label = archive_mode ? tr("Run release archive", "运行发布归档") : tr("Run release review", "运行发布检查");
+        const char* run_label = archive_mode ? tr("Run release archive", "运行发布归档")
+                                             : (pack_only_mode ? tr("Run release (no archive)", "运行发布（不归档）")
+                                                               : tr("Run release review", "运行发布检查"));
         if (ui::primary_button(run_label, ImVec2(ui::button_width(run_label), row_h))) {
             if (archive_mode) run_release_archive(state);
+            else if (pack_only_mode) run_release_pack(state);
             else run_release_review(state);
         }
         if (ImGui::IsItemHovered()) {
@@ -14460,8 +16152,11 @@ void draw_release_tab(AppState& state) {
                               archive_mode
                                   ? tr("Run `rmtool release <mod> --archive [--archive-name FILE] [--out DIR] [--with-index] [--key PRIVATE.pem] [--pub PUBLIC.pem] [--force] --json`: packs/verifies the .rmod, writes release.json/RELEASE.md and the deterministic release ZIP + SHA256SUMS under --out (default dist); with --with-index also writes index.json (+ index.json.sig when --key is set). Writes files!",
                                        "对当前模组运行 `rmtool release <mod> --archive [--archive-name 文件名] [--out 目录] [--with-index] [--key 私钥.pem] [--pub 公钥.pem] [--force] --json`：打包/校验 .rmod，写入 release.json/RELEASE.md 与确定性发布 ZIP + SHA256SUMS（--out 默认 dist）；勾选 --with-index 时另写 index.json（设置 --key 时含 index.json.sig）。会写入文件！")
-                                  : tr("Run `rmtool release <mod> --report-only --json` for this mod (read-only; no archive or files are written)",
-                                       "对当前模组运行 `rmtool release <mod> --report-only --json`（只读；不生成归档或写入文件）"));
+                                  : (pack_only_mode
+                                         ? tr("Run `rmtool release <mod> [--out DIR] [--siblings DIR] [--force] --json` (no --archive): validates, writes the .rmod + release.json + RELEASE.md under --out (default dist) and no release ZIP. --with-index/--key/--pub/--archive-name stay archive-only and are not passed. Writes files!",
+                                              "对当前模组运行 `rmtool release <mod> [--out 目录] [--siblings 目录] [--force] --json`（不传 --archive）：校验后写入 .rmod + release.json + RELEASE.md（--out 默认 dist），不生成发布 ZIP。--with-index/--key/--pub/--archive-name 仍仅在归档模式使用，不会传入。会写入文件！")
+                                         : tr("Run `rmtool release <mod> --report-only --json` for this mod (read-only; no archive or files are written)",
+                                              "对当前模组运行 `rmtool release <mod> --report-only --json`（只读；不生成归档或写入文件）")));
         }
         ImGui::SameLine(0.0f, 8.0f);
         const bool has_report = state.release_result.is_object();
@@ -14478,60 +16173,105 @@ void draw_release_tab(AppState& state) {
             ImGui::SetTooltip("%s", tr("Copy the review result as plain text (English tokens)", "把检查结果复制为纯文本（英文固定字段）"));
         }
         ImGui::SameLine(0.0f, 8.0f);
-        ImGui::Checkbox(tr("Pack release archive (--archive)", "打包发布归档（--archive）"), &state.release_archive);
+        if (ImGui::Checkbox(tr("Pack release archive (--archive)", "打包发布归档（--archive）"), &state.release_archive) && state.release_archive) {
+            state.release_pack_only = false;
+        }
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("%s",
                               tr("When checked, the primary action runs `rmtool release <mod> --archive ...` (pack + verify + deterministic ZIP + SHA256SUMS) instead of the read-only `--report-only` review. The auto review when entering this tab / switching mods always stays read-only; archive outputs are only written by an explicit action click.",
                                  "勾选后主按钮运行 `rmtool release <mod> --archive ...`（打包 + 校验 + 确定性 ZIP + SHA256SUMS），而非只读 `--report-only` 评审。进入本页/切换模组时的自动检查始终只读；只有点击主按钮才写入归档产物。"));
         }
         ImGui::SameLine(0.0f, 8.0f);
+        if (ImGui::Checkbox(tr("Pack only (no archive)", "仅打包发布（不归档）"), &state.release_pack_only) && state.release_pack_only) {
+            state.release_archive = false;
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s",
+                              tr("Mutually exclusive with Pack release archive: the primary action becomes `运行发布（不归档）` = `rmtool release <mod> [--out DIR] [--siblings DIR] [--force] --json` without `--archive`. Writes the .rmod + release.json + RELEASE.md only (no release ZIP/index); `--with-index`/`--key`/`--pub`/`--archive-name` stay archive-only (values retained, never passed here). The auto review stays read-only.",
+                                 "与“打包发布归档”互斥：勾选后主按钮变为 `运行发布（不归档）` = `rmtool release <mod> [--out 目录] [--siblings 目录] [--force] --json`（不传 --archive）。只写 .rmod + release.json + RELEASE.md（不生成发布 ZIP/索引）；--with-index/--key/--pub/--archive-name 仍仅归档模式使用（值保留，此处不传）。自动评审仍为只读。"));
+        }
+        ImGui::SameLine(0.0f, 8.0f);
         ui::push_font(ui::small_font());
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (row_h - ui::font_size(ui::small_font())) * 0.5f);
-        ImGui::TextDisabled("%s", archive_mode ? tr("pack + verify + ZIP; optional --with-index + --key/--pub (writes --out)", "打包 + 校验 + ZIP；可选 --with-index + --key/--pub（写入 --out）")
-                                               : tr("report-only (read-only) · check to archive", "仅只读评审（--report-only）· 勾选后打包归档"));
+        const bool archive_only_values_set = state.release_archive_with_index || !trim_copy(state.release_archive_key).empty() ||
+                                             !trim_copy(state.release_archive_pub).empty() || !trim_copy(state.release_archive_name).empty();
+        ImGui::TextDisabled("%s", archive_mode
+                                      ? tr("pack + verify + ZIP; optional --with-index + --key/--pub (writes --out)",
+                                           "打包 + 校验 + ZIP；可选 --with-index + --key/--pub（写入 --out）")
+                                      : (pack_only_mode
+                                             ? (archive_only_values_set
+                                                    ? tr("pack only: index/sign options need archive (kept, not passed)",
+                                                         "仅打包：索引/签名选项需勾选“打包发布归档”（已保留，不传入）")
+                                                    : tr("pack only (no ZIP; optional --out / --siblings)", "仅打包（无 ZIP；可选 --out / --siblings）"))
+                                             : tr("report-only (read-only) · check to archive", "仅只读评审（--report-only）· 勾选后打包归档")));
         ui::pop_font(ui::small_font());
         float next_y = row_y + row_h + style.ItemSpacing.y;
-        ImGui::SetCursorScreenPos(ImVec2(row_x, next_y));
-        if (archive_mode) {
+        auto small_label = [](const char* text) {
+            ui::push_font(ui::small_font());
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (ImGui::GetFrameHeight() - ui::font_size(ui::small_font())) * 0.5f);
+            ImGui::TextDisabled("%s", text);
+            ui::pop_font(ui::small_font());
+        };
+
+        // Second row (all modes): `--siblings DIR` (passed to the read-only
+        // review and both write actions), followed in archive/pack-only mode
+        // by the output fields: archive name only when `--archive` is checked,
+        // `--out`/`--force` shared by archive and pack-only releases.
+        {
             const float row2_y = next_y;
             const float rh = row_h;
-            auto small_label = [](const char* text) {
-                ui::push_font(ui::small_font());
-                ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (ImGui::GetFrameHeight() - ui::font_size(ui::small_font())) * 0.5f);
-                ImGui::TextDisabled("%s", text);
-                ui::pop_font(ui::small_font());
-            };
-            small_label(tr("Archive name (--archive-name)", "归档名（--archive-name）"));
+            ImGui::SetCursorScreenPos(ImVec2(row_x, row2_y));
+            small_label(tr("Sibling mods dir (--siblings)", "兄弟模组目录（--siblings）"));
             ImGui::SameLine(0.0f, 6.0f);
-            ImGui::SetNextItemWidth(180);
-            ImGui::InputTextWithHint("##release-archive-name", "<id>-<version>-release.zip", &state.release_archive_name);
+            ImGui::SetNextItemWidth(170);
+            ImGui::InputTextWithHint("##release-siblings", tr("empty = parent of MOD_DIR", "空 = MOD_DIR 的父目录"), &state.release_siblings);
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("%s",
-                                  tr("Optional `--archive-name FILE`: a plain file name inside --out (no path separators/..; .rmod suffix rejected). Empty = CLI default <mod-id>-<version>-release.zip. Only passed while 打包发布归档 is checked.",
-                                     "可选 `--archive-name 文件名`：--out 内的纯文件名（不能含路径分隔符/..；拒绝 .rmod 后缀）。留空 = CLI 默认 <模组 ID>-<版本>-release.zip。仅在勾选“打包发布归档”时传入。"));
+                                  tr("Optional `--siblings DIR`: sibling mods root for dependency analysis, passed to `rmtool release` for the read-only review, the archive action and the pack-only action. Relative paths resolve from the Workbench working directory; empty = CLI default parent of MOD_DIR. A missing/not-a-directory value is reported by the CLI (exit 2) in the review/action error line; deps warnings/errors pass through the report.",
+                                     "可选 `--siblings 目录`：依赖分析用的同级模组根目录，在只读评审、归档与“仅打包”动作中都传给 `rmtool release`。相对路径按 Workbench 当前工作目录解析；留空 = CLI 默认 MOD_DIR 的父目录。目录不存在/不是目录时由 CLI 报错（退出码 2）并显示在评审/动作错误行；依赖分析的 warnings/errors 照常透传。"));
             }
-            ImGui::SameLine(0.0f, 10.0f);
-            small_label(tr("Output dir (--out)", "输出目录（--out）"));
-            ImGui::SameLine(0.0f, 6.0f);
-            ImGui::SetNextItemWidth(200);
-            ImGui::InputTextWithHint("##release-archive-out", tr("dist (working dir)", "dist（当前工作目录）"), &state.release_archive_out);
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("%s",
-                                  tr("Optional `--out DIR` for the release outputs (.rmod, release.json, RELEASE.md, release ZIP). Relative paths resolve from the Workbench working directory; empty = CLI default `dist`. Existing outputs are refused by the CLI unless Overwrite existing outputs (--force) is checked.",
-                                     "可选的 `--out 目录`，用于发布产物（.rmod、release.json、RELEASE.md、发布 ZIP）。相对路径按 Workbench 当前工作目录解析；留空 = CLI 默认 `dist`。已有产物时需勾选“覆盖已有产物（--force）”，否则由 CLI 拒绝。"));
+            ImGui::SameLine(0.0f, 4.0f);
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 5));
+            if (ImGui::Button("…##release-siblings-pick", ImVec2(28.0f, row_h))) pick_folder(state, DialogTarget::ReleaseSiblings);
+            ImGui::PopStyleVar();
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Choose the sibling mods root for --siblings", "选择 --siblings 的同级模组根目录"));
+            if (archive_mode) {
+                ImGui::SameLine(0.0f, 10.0f);
+                small_label(tr("Archive name (--archive-name)", "归档名（--archive-name）"));
+                ImGui::SameLine(0.0f, 6.0f);
+                ImGui::SetNextItemWidth(125);
+                ImGui::InputTextWithHint("##release-archive-name", "<id>-<version>-release.zip", &state.release_archive_name);
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("%s",
+                                      tr("Optional `--archive-name FILE`: a plain file name inside --out (no path separators/..; .rmod suffix rejected). Empty = CLI default <mod-id>-<version>-release.zip. Only passed while 打包发布归档 is checked (never in pack-only mode).",
+                                         "可选 `--archive-name 文件名`：--out 内的纯文件名（不能含路径分隔符/..；拒绝 .rmod 后缀）。留空 = CLI 默认 <模组 ID>-<版本>-release.zip。仅在勾选“打包发布归档”时传入（“仅打包”模式不传）。"));
+                }
             }
-            ImGui::SameLine(0.0f, 10.0f);
-            ImGui::Checkbox(tr("Overwrite existing outputs (--force)", "覆盖已有产物（--force）"), &state.release_archive_force);
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("%s",
-                                  tr("Pass `--force` to overwrite existing release outputs (.rmod, release.json, RELEASE.md, release ZIP) in --out. A different --archive-name does not remove a previously named ZIP; use --force for the current targets.",
-                                     "传 `--force` 覆盖 --out 中已有的发布产物（.rmod、release.json、RELEASE.md、发布 ZIP）。改 --archive-name 不会删除旧名字的 ZIP；只覆盖当前目标。"));
+            if (archive_mode || pack_only_mode) {
+                ImGui::SameLine(0.0f, 10.0f);
+                small_label(tr("Output dir (--out)", "输出目录（--out）"));
+                ImGui::SameLine(0.0f, 6.0f);
+                ImGui::SetNextItemWidth(archive_mode ? 110 : 170);
+                ImGui::InputTextWithHint("##release-archive-out", tr("dist (working dir)", "dist（当前工作目录）"), &state.release_archive_out);
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("%s",
+                                      tr("Optional `--out DIR` for the release outputs (.rmod, release.json, RELEASE.md, and in archive mode the release ZIP). Relative paths resolve from the Workbench working directory; empty = CLI default `dist`. Existing outputs are refused by the CLI unless Overwrite existing outputs (--force) is checked.",
+                                         "可选的 `--out 目录`，用于发布产物（.rmod、release.json、RELEASE.md；归档模式还含发布 ZIP）。相对路径按 Workbench 当前工作目录解析；留空 = CLI 默认 `dist`。已有产物时需勾选“覆盖已有产物（--force）”，否则由 CLI 拒绝。"));
+                }
+                ImGui::SameLine(0.0f, 10.0f);
+                ImGui::Checkbox(tr("Overwrite existing outputs (--force)", "覆盖已有产物（--force）"), &state.release_archive_force);
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("%s",
+                                      tr("Pass `--force` to overwrite existing release outputs (.rmod, release.json, RELEASE.md; in archive mode also the release ZIP) in --out. A different --archive-name does not remove a previously named ZIP; use --force for the current targets.",
+                                         "传 `--force` 覆盖 --out 中已有的发布产物（.rmod、release.json、RELEASE.md；归档模式还含发布 ZIP）。改 --archive-name 不会删除旧名字的 ZIP；只覆盖当前目标。"));
+                }
             }
             next_y = row2_y + rh + style.ItemSpacing.y;
-
-            // Second archive row: `--with-index` + `--key` / `--pub`.  Only
-            // shown in archive mode; the auto/read-only review never passes
-            // any of these.  The key files are only passed by path to the CLI.
+        }
+        if (archive_mode) {
+            // Third archive row: `--with-index` + `--key` / `--pub`.  Only
+            // shown in archive mode; the auto/read-only review and pack-only
+            // mode never pass any of these.  Key files are only passed by path.
             const float row3_y = next_y;
             ImGui::SetCursorScreenPos(ImVec2(row_x, row3_y));
             ImGui::Checkbox(tr("Generate index and sign (--with-index)", "生成索引并签名（--with-index）"), &state.release_archive_with_index);
@@ -14610,12 +16350,88 @@ void draw_release_tab(AppState& state) {
                 }
                 ui::pop_font(ui::small_font());
             }
-            next_y = row3_y + rh + style.ItemSpacing.y;
+            next_y = row3_y + row_h + style.ItemSpacing.y;
+
+            // Fourth archive row: `Use Pack key` + keygen (`pack keygen`) +
+            // key directory + overwrite guard.  Only paths are copied/filled/
+            // logged; key contents are never read here.  The generated pair
+            // lives under a workspace-local `.work/keys/release` directory by
+            // default, outside the archive and never committed.
+            const float row4_y = next_y;
+            const float keygen_picker_w = 28.0f;
+            const std::string pack_key_now = trim_copy(state.pack_key);
+            const std::string pack_pub_now = trim_copy(state.pack_pub);
+            ImGui::SetCursorScreenPos(ImVec2(row_x, row4_y));
+            ImGui::BeginDisabled(pack_key_now.empty() && pack_pub_now.empty());
+            const char* use_pack_label = tr("Use Pack key", "使用打包页密钥（Use Pack key）");
+            if (ui::secondary_button(use_pack_label, ImVec2(ui::button_width(use_pack_label), row_h))) apply_release_use_pack_key(state);
+            ImGui::EndDisabled();
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip("%s",
+                                  pack_key_now.empty() && pack_pub_now.empty()
+                                      ? tr("Set the Pack tab private/public key first (Keygen or the Signing/Public key fields); only paths are copied into --key/--pub",
+                                           "请先在“打包”页设置私钥/公钥（生成密钥或填写签名私钥/公钥字段）；这里只把路径复制到 --key/--pub")
+                                      : tr("Copy the Pack tab private/public key paths into --key/--pub (does not run anything; key contents are never read). An empty Pack field clears the matching archive field (Pack key only = sign unverified; Pack pub without key = refused before running).",
+                                           "把“打包”页的私钥/公钥路径复制到 --key/--pub（不会执行任何命令；不读取密钥内容）。打包页字段为空时清空对应归档字段（仅私钥 = 签名但未验签；只有公钥无 --key = 运行前拒绝）。"));
+            }
+            ImGui::SameLine(0.0f, 8.0f);
+            const char* keygen_label = tr("Generate key (pack keygen)", "生成密钥（pack keygen）");
+            if (ui::secondary_button(keygen_label, ImVec2(ui::button_width(keygen_label), row_h))) run_release_keygen(state);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s",
+                                  tr("Run `rmtool pack keygen --out <key dir>` to write ed25519.key (private) + ed25519.pub (public) into the key directory, then fill `--key`/`--pub` with those paths. Existing key files are refused unless Overwrite existing keys is ticked; the Relink checkout is refused. Only paths are filled/logged; keys are outside the release archive and must never be committed. Needs Python `cryptography`.",
+                                     "运行 `rmtool pack keygen --out <密钥目录>`，在密钥目录写入 ed25519.key（私钥）与 ed25519.pub（公钥），并把路径填入 `--key`/`--pub`。已有密钥文件时默认拒绝（勾选“覆盖已有密钥”才允许）；拒绝写入 Relink 检出。只填入/记录路径；密钥在发布归档之外，切勿提交到版本库。需要 Python `cryptography`。"));
+            }
+            ImGui::SameLine(0.0f, 10.0f);
+            small_label(tr("Key dir (keygen)", "密钥目录（keygen）"));
+            ImGui::SameLine(0.0f, 6.0f);
+            ImGui::SetNextItemWidth(230);
+            ImGui::InputTextWithHint("##release-archive-keygen-dir", "<workspace>/.work/keys/release", &state.release_archive_keygen_dir);
+            if (ImGui::IsItemHovered()) {
+                const std::string derived_dir = resolve_release_keygen_dir({}, state.workspace, current_cwd());
+                const std::string resolved_dir = resolve_release_keygen_dir(state.release_archive_keygen_dir, state.workspace, current_cwd());
+                ImGui::SetTooltip("%s\n%s: %s",
+                                  tr("Key output directory for the Release keygen button (cwd-relative when relative). Empty = `<workspace>/.work/keys/release` (workspace-local `.work`, gitignored; not inside the release archive). Keys must never be committed; the Relink checkout is refused.",
+                                     "发布页“生成密钥”按钮的密钥输出目录（相对路径按当前工作目录解析）。留空 = `<工作区>/.work/keys/release`（工作区本地 `.work`，已 gitignore；不在发布归档内）。密钥切勿提交；拒绝写入 Relink 检出。"),
+                                  tr("resolved", "解析为"), resolved_dir.empty() ? derived_dir.c_str() : resolved_dir.c_str());
+            }
+            ImGui::SameLine(0.0f, 4.0f);
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 5));
+            if (ImGui::Button("…##release-archive-keygen-dir-pick", ImVec2(keygen_picker_w, row_h))) {
+                pick_folder(state, DialogTarget::ReleaseKeygenDir);
+            }
+            ImGui::PopStyleVar();
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tr("Choose the key output directory (workspace-local .work/keys/... recommended; never commit keys)", "选择密钥输出目录（建议工作区本地 .work/keys/...；切勿提交密钥）"));
+            ImGui::SameLine(0.0f, 10.0f);
+            ImGui::Checkbox(tr("Overwrite existing keys", "覆盖已有密钥"), &state.release_archive_keygen_overwrite);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s",
+                                  tr("Destructive: allow the keygen action to overwrite existing ed25519.key/ed25519.pub in the key directory. `pack keygen` itself silently overwrites; without this box the Workbench refuses before spawning (existing files untouched). Old keys cannot be recovered — back up the private key first.",
+                                     "破坏性操作：允许“生成密钥”覆盖密钥目录中已有的 ed25519.key/ed25519.pub。`pack keygen` 本身会静默覆盖；不勾选时工作台在启动 CLI 前拒绝（已有文件不改动）。旧密钥无法恢复——请先备份私钥。"));
+            }
+            next_y = row4_y + row_h + style.ItemSpacing.y;
+            if (!state.release_key_note.empty()) {
+                ImGui::SetCursorScreenPos(ImVec2(row_x, next_y));
+                const ImVec4 note_color = state.release_key_note_kind == 1
+                                              ? diag_ok_color(state)
+                                              : (state.release_key_note_kind == 2 ? diag_warn_color(state) : diag_error_color(state));
+                ImGui::PushStyleColor(ImGuiCol_Text, note_color);
+                ImGui::TextWrapped("%s", state.release_key_note.c_str());
+                ImGui::PopStyleColor();
+                next_y = ImGui::GetCursorScreenPos().y + style.ItemSpacing.y;
+            }
         }
         if (state.release_archive_ran) {
             ImGui::SetCursorScreenPos(ImVec2(row_x, next_y));
             ImGui::PushStyleColor(ImGuiCol_Text, state.release_archive_ok ? diag_ok_color(state) : diag_error_color(state));
             ImGui::TextWrapped("%s", state.release_archive_log.c_str());
+            ImGui::PopStyleColor();
+            next_y = ImGui::GetCursorScreenPos().y + style.ItemSpacing.y;
+        }
+        if (state.release_pack_ran) {
+            ImGui::SetCursorScreenPos(ImVec2(row_x, next_y));
+            ImGui::PushStyleColor(ImGuiCol_Text, state.release_pack_ok ? diag_ok_color(state) : diag_error_color(state));
+            ImGui::TextWrapped("%s", state.release_pack_log.c_str());
             ImGui::PopStyleColor();
             next_y = ImGui::GetCursorScreenPos().y + style.ItemSpacing.y;
         }
@@ -14627,14 +16443,28 @@ void draw_release_tab(AppState& state) {
     // header row, the signing option rows and the three distribution/CI
     // sections on screen at 1360x860 while the review scrolls independently.
     const float avail_y = ImGui::GetContentRegionAvail().y;
-    // Archive mode adds the archive-name/out/force row, the index/signing row
-    // and the inline result line; the review gets more height then so the
-    // index line, bundle entries and signing warning stay visible (the lower
-    // verification/Index/Install/CI region scrolls).  The default review keeps
-    // the full layout (verify header + Index/Install/CI on screen at 1360x860).
+    // Archive mode adds the siblings/output row, the index/signing row, the
+    // keygen row and the inline result line; pack-only mode adds the
+    // siblings/output row + inline result; the review gets more height then so
+    // the archive/index lines, bundle entries and signing warning stay visible
+    // (the lower verification/Index/Install/CI region scrolls).  When the
+    // independent index-verify panel is open/ran the lower region gets extra
+    // height so its inputs + OK/failure card are visible.  The default review
+    // keeps the full layout (verify header + Index/Install/CI on screen at
+    // 1360x860).
     const bool archive_rows = has_mod && (state.release_archive || state.release_archive_ran);
-    const float dist_h = archive_rows ? std::min(216.0f, std::max(196.0f, avail_y * 0.44f))
-                                      : std::min(340.0f, std::max(252.0f, avail_y * 0.62f));
+    const bool pack_rows = has_mod && (state.release_pack_only || state.release_pack_ran);
+    const bool index_verify_visible = state.release_index_verify_ran || state.release_index_verify_open;
+    float dist_h = 0.0f;
+    if (archive_rows) {
+        dist_h = std::min(188.0f, std::max(160.0f, avail_y * 0.38f));
+    } else if (pack_rows) {
+        dist_h = std::min(214.0f, std::max(184.0f, avail_y * 0.42f));
+    } else if (index_verify_visible) {
+        dist_h = std::min(394.0f, std::max(336.0f, avail_y * 0.72f));
+    } else {
+        dist_h = std::min(340.0f, std::max(252.0f, avail_y * 0.62f));
+    }
     const float review_h = std::max(80.0f, avail_y - dist_h - 14.0f);
     if (has_mod) {
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
@@ -14678,6 +16508,14 @@ void draw_release_tab(AppState& state) {
                                              : (pack_mode ? tr("archive not built", "未生成归档") : tr("report only", "仅报告")),
                          archive.is_object() ? ui::g_pal.info : ui::g_pal.muted, archive.is_object(),
                          archive.is_object() ? json_string(archive, "path").c_str() : nullptr);
+                // Explicit pack-only release (`运行发布（不归档）`): `.rmod` built
+                // and reported as `archive`, but no release ZIP/index was requested.
+                if (pack_mode && !bundle.valid && state.release_pack_ran && state.release_pack_ok) {
+                    ImGui::SameLine(0.0f, 6.0f);
+                    ui::pill(tr("pack only (no ZIP)", "仅打包（无发布 ZIP）"), ui::g_pal.accent, true,
+                             tr("pack-only release (no --archive): .rmod + release.json + RELEASE.md only; no release ZIP/index. --with-index/--key/--pub/--archive-name stay archive-only.",
+                                "仅打包发布（未传 --archive）：只写 .rmod + release.json + RELEASE.md；无发布 ZIP/索引。--with-index/--key/--pub/--archive-name 仅归档模式使用。"));
+                }
                 if (bundle.valid) {
                     ImGui::SameLine(0.0f, 6.0f);
                     const std::string bundle_pill = "ZIP " + std::to_string(bundle.entries.size()) + " " + tr("entries", "条目");
@@ -14942,6 +16780,7 @@ void draw_release_tab(AppState& state) {
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10, 4));
     ImGui::BeginChild("release-dist", ImVec2(0, 0), false);
     draw_release_verify_section(state);
+    draw_release_index_verify_section(state);
     draw_release_index_section(state);
     draw_release_install_section(state);
     draw_release_ci_section(state);
@@ -15837,9 +17676,21 @@ void print_usage() {
         "  --archive-with-index  prefill 生成索引并签名（--with-index） and enable 打包发布归档 (does not run the action by itself)\n"
         "  --archive-key FILE   prefill the Ed25519 private key (--key) for archive/index signing and enable 打包发布归档 (does not run the action by itself)\n"
         "  --archive-pub FILE   prefill the Ed25519 public key (--pub) for archive signature verification and enable 打包发布归档 (does not run the action by itself)\n"
+        "  --pack-key FILE      prefill the Pack tab Ed25519 private key field only (for Use Pack key / screenshots; does not run anything)\n"
+        "  --pack-pub FILE      prefill the Pack tab Ed25519 public key field only (for Use Pack key / screenshots; does not run anything)\n"
+        "  --release-siblings DIR  prefill the Release --siblings (sibling mods root) field; passed to review/archive/pack-only runs (does not run by itself)\n"
+        "  --release-pack-only  tick 仅打包发布（不归档） and untick 打包发布归档 (does not run the action by itself)\n"
+        "  --release-pack-demo  open Release, tick 仅打包发布（不归档） and run the pack-only action once on startup (`release MOD [--out] [--siblings] [--force] --json`, no --archive; writes .rmod + release.json + RELEASE.md, no ZIP; combines with --release-siblings; for screenshots/QA)\n"
+        "  --release-keygen-dir DIR  prefill the Release keygen output directory (empty = <workspace>/.work/keys/release; use with --release-keygen-demo and --tab release)\n"
+        "  --release-keygen-demo  open Release archive signing, run the keygen action once on startup (`rmtool pack keygen --out <key dir>`; writes ed25519.key/.pub, fills --key/--pub; refuses existing keys unless --release-keygen-overwrite; paths only, never key contents; for screenshots/QA)\n"
+        "  --release-keygen-overwrite  tick 覆盖已有密钥 (allow the keygen demo/button to overwrite existing ed25519.key/.pub; destructive)\n"
+        "  --release-use-pack-key-demo  open Release archive signing and run `Use Pack key` once on startup (copy the Pack tab key/pub paths into --key/--pub; combine with --pack-key/--pack-pub; paths only; for screenshots/QA)\n"
+        "  --verify-index FILE  open Release, fill 校验索引签名 with FILE and run `rmtool index-verify FILE [--sig SIG] --pub PUB --json` on startup (read-only; no Relink checkout or mod needed; combine with --index-verify-sig/--index-verify-pub)\n"
+        "  --index-verify-sig FILE  prefill the detached index signature (--sig) for 校验索引签名 (empty = default <index>.sig)\n"
+        "  --index-verify-pub FILE  prefill the Ed25519 public key (--pub, required) for 校验索引签名\n"
         "  --tab NAME|N         start on a detail tab; N is the visual position 0..14 (0 manifest, 1 check, 2 load-plan, 3 audit, 4 inspect, 5 files, 6 locales, 7 builder, 8 pack, 9 catalog, 10 ports, 11 run, 12 diagnostics, 13 release, 14 coexist)\n"
         "                       NAME: manifest check load-plan audit inspect files locales builder pack catalog ports run diagnostics release coexist\n"
-        "  --self-test          headless check of catalog + snippet insertion + checks/audit/diagnostics + release review/archive/verify/index/sign + pack/install/launch/builder + ports forms + editor undo/redo + syntax tokenizer + find/jump/copy helpers (no window; for CI)\n"
+        "  --self-test          headless check of catalog + snippet insertion + checks/audit/diagnostics + release review/archive/verify/index/sign/pack-only/index-verify + pack/install/launch/builder + ports forms + editor undo/redo + syntax tokenizer + find/jump/copy helpers (no window; for CI)\n"
         "  --self-test-authoring  read-only template and dependency checks; prints `authoring self-test OK: mods=... ready=... templates=... available=... edges=... problems=...`\n"
         "  --load-plan          check all scanned mods (alias: --deps-report)\n"
         "  --graph              start Load plan in the dependency-graph view (`rmtool deps --json <workspace>`; implies --tab load-plan)\n"
@@ -16302,11 +18153,22 @@ int main(int argc, char** argv) {
     // name and enables the archive option (no run by itself).  The index/sign
     // prefill flags do the same for `--with-index`, `--key` and `--pub`; the
     // key files are only passed by path (contents are never read/logged).
+    // `--release-pack-demo` runs the explicit pack-only release once (no
+    // --archive); `--release-keygen-demo` / `--release-use-pack-key-demo` run
+    // the archive keygen / Use Pack key actions once (paths only); `--pack-key`
+    // /`--pack-pub` prefill the Pack fields for Use Pack key; `--verify-index
+    // FILE` (plus `--index-verify-sig`/`--index-verify-pub`) runs the
+    // independent index-signature verification once (read-only).
     std::string initial_verify_archive;
     bool verify_archive_flag = false;
     bool release_archive_demo = false;
     std::string initial_archive_name;
     bool archive_name_flag = false;
+    bool release_pack_demo = false;
+    bool release_keygen_demo = false;
+    bool release_use_pack_key_demo = false;
+    std::string initial_verify_index;
+    bool verify_index_flag = false;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         auto next = [&](std::string& target) {
@@ -16413,20 +18275,58 @@ int main(int argc, char** argv) {
         } else if (arg == "--release-archive-demo") {
             release_archive_demo = true;
             state.release_archive = true;
+            state.release_pack_only = false;
         } else if (arg == "--archive-name") {
             if (!next(initial_archive_name)) return 2;
             archive_name_flag = true;
             state.release_archive_name = initial_archive_name;
             state.release_archive = true;
+            state.release_pack_only = false;
         } else if (arg == "--archive-with-index") {
             state.release_archive_with_index = true;
             state.release_archive = true;
+            state.release_pack_only = false;
         } else if (arg == "--archive-key") {
             if (!next(state.release_archive_key)) return 2;
             state.release_archive = true;
+            state.release_pack_only = false;
         } else if (arg == "--archive-pub") {
             if (!next(state.release_archive_pub)) return 2;
             state.release_archive = true;
+            state.release_pack_only = false;
+        } else if (arg == "--pack-key") {
+            if (!next(state.pack_key)) return 2;
+        } else if (arg == "--pack-pub") {
+            if (!next(state.pack_pub)) return 2;
+        } else if (arg == "--release-siblings") {
+            if (!next(state.release_siblings)) return 2;
+        } else if (arg == "--release-pack-only") {
+            state.release_pack_only = true;
+            state.release_archive = false;
+        } else if (arg == "--release-pack-demo") {
+            release_pack_demo = true;
+            state.release_pack_only = true;
+            state.release_archive = false;
+        } else if (arg == "--release-keygen-dir") {
+            if (!next(state.release_archive_keygen_dir)) return 2;
+        } else if (arg == "--release-keygen-demo") {
+            release_keygen_demo = true;
+            state.release_archive = true;
+            state.release_pack_only = false;
+        } else if (arg == "--release-keygen-overwrite") {
+            state.release_archive_keygen_overwrite = true;
+        } else if (arg == "--release-use-pack-key-demo") {
+            release_use_pack_key_demo = true;
+            state.release_archive = true;
+            state.release_pack_only = false;
+        } else if (arg == "--verify-index") {
+            if (!next(initial_verify_index)) return 2;
+            verify_index_flag = true;
+            state.release_index_verify_index = initial_verify_index;
+        } else if (arg == "--index-verify-sig") {
+            if (!next(state.release_index_verify_sig)) return 2;
+        } else if (arg == "--index-verify-pub") {
+            if (!next(state.release_index_verify_pub)) return 2;
         } else if (arg == "--tab") {
             std::string value;
             if (!next(value)) return 2;
@@ -16490,9 +18390,10 @@ int main(int argc, char** argv) {
         state.active_tab = TabFiles;
         state.pending_tab = TabFiles;
     }
-    // --verify-archive / --release-archive-demo act on the Release tab; without
-    // an explicit --tab also open it.
-    if ((verify_archive_flag || release_archive_demo) && !explicit_tab) {
+    // --verify-archive / --release-archive-demo / --release-pack-demo /
+    // --verify-index act on the Release tab; without an explicit --tab also
+    // open it.
+    if ((verify_archive_flag || release_archive_demo || release_pack_demo || verify_index_flag) && !explicit_tab) {
         state.active_tab = TabRelease;
         state.pending_tab = TabRelease;
     }
@@ -16642,15 +18543,21 @@ int main(int argc, char** argv) {
         std::error_code ec;
         if (fs::is_directory(fs::u8path(state.bridge.ports), ec)) run_ports_list(state);
     }
-    // --release-archive-demo: run the real `release --archive` action once on
-    // startup (writes .rmod/release.json/RELEASE.md/bundle under --out, default
-    // dist in the working directory; combines with the --archive-with-index/
-    // --archive-key/--archive-pub prefill flags; screenshots use a fixture cwd
-    // so nothing touches the examples).  --verify-archive FILE: fill + run the
-    // read-only verify panel even with no mod selected / no Relink checkout.
-    // Both hooks run before the first frame so the screenshot/QA run shows
-    // their results.
+    // Release demo hooks run before the first frame so the screenshot/QA run
+    // shows their results: `--release-use-pack-key-demo` copies the prefilled
+    // Pack key/pub paths into --key/--pub; `--release-keygen-demo` runs the
+    // real `pack keygen --out <key dir>` action (fills --key/--pub; paths
+    // only); `--release-pack-demo` runs the explicit pack-only `release`
+    // (writes .rmod + release.json/RELEASE.md, no ZIP); `--release-archive-demo`
+    // runs the real `release --archive` action (writes the bundle under --out,
+    // default dist in the working directory); `--verify-index FILE` runs the
+    // read-only index-signature verification; `--verify-archive FILE` runs the
+    // read-only bundle verification even with no mod selected / no Relink.
+    if (release_use_pack_key_demo) apply_release_use_pack_key(state);
+    if (release_keygen_demo) run_release_keygen(state);
+    if (release_pack_demo) run_release_pack(state);
     if (release_archive_demo) run_release_archive(state);
+    if (verify_index_flag) run_index_verify(state);
     if (verify_archive_flag) run_release_verify(state);
 
     // --find / --jump-line / --copy-demo: screenshot/QA state on the active
