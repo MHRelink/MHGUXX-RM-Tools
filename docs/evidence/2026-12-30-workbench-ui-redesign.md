@@ -102,3 +102,9 @@
   1. **功能完整度**：Builder 暴露本地化/多级/style 与控制器/任务/地图/怪物/护石/预设构建器；Workbench coexist 只读页；跨 mod 工作区总览/批量诊断/一键修复；发布页真实打包/归档 + 信任锚/密钥轮换/CI 签名示例；源码编辑器撤销重做/语法高亮/差异。
   2. **真实验证**：真实游戏/Android/Windows 交互验证发布产物与 Workbench；`ports` 真实构建端到端（assets/NDK/MinGW）；HAP 真机 license rawfile；`#75` 文档后续（`RUNTIME-MODS-NATIVE-ABI-POLICY.md` 的 `rm_native_net_ldn_status_v1` 小节；`rm_native_quest_party_v1` 条目已在 `e3a60b07` 待 cherry-pick）。
   3. **体验细节**：系统主题跟随/设置持久化、内嵌图标与品牌资产、依赖图/冲突可视化、命令面板/可配置快捷键、多选/拖拽、面板内搜索与过滤补全。
+
+## 6. 跨平台 CI（提交 `5e02ada`，临时镜像 `MEKCCK/rm-tools-ci`，已删）
+
+- `RM tools tests` run **`52711496771`**：**6/6 success**（ubuntu/windows × Python 3.10/3.12/3.13；**545 tests**）。
+- `RM Workbench build` run **`52711496821`**：**ubuntu-latest + windows-latest 均 success**（新 `ui_theme.h` 在 FetchContent SDL3 3.4.18 + Windows MSVC 上编译通过，`--self-test` 通过）。
+- 本地 Linux：`build-ui` 构建/自检（无/有 ports、authoring/locale/install）、14 tab 冒烟、545 tests 通过；before/after 截图已入库；临时仓库已删除。
