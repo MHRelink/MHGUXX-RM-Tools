@@ -134,3 +134,8 @@ English suggestion:
 ### 证据索引 / 相关文档
 
 - 新增 [`docs/evidence/2026-12-30-content-builders.md`](evidence/2026-12-30-content-builders.md)（支持/不支持矩阵、真实 `rmod_check`/Lua 输出、限制、推荐 README/ROADMAP 文字）。原 `docs/evidence/2026-12-30-m4-batch-style-coexist-prs.md` 的静态 style 结论仍有效（本轮未改静态 style 行为）。
+
+## 合并后跨平台 CI（提交 `339f585`，临时镜像 `MEKCCK/rm-tools-ci`，已删）
+
+- 合并 `feat/content-builders` + `feat/workbench-pages` + `ci-signing` warning 修复后的 `main` 最终状态：`RM tools tests` run **`52729870412`** **6/6 success**（ubuntu/windows × Python 3.10/3.12/3.13；**588 tests**）；`RM Workbench build` run **`52729870470`** **ubuntu-latest + windows-latest 均 success**（含新 15 标签/共存页/总览/Builder 字段）。
+- 本地复核：默认 588 tests OK（25 skipped）；设 `MHGUXX_RELINK` 588 tests OK（0 skipped）；真实 `rmod_check`/`lib/mhgu.lua` mock-host 见上文；临时仓库已删。

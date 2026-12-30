@@ -129,3 +129,10 @@ $BIN --relink "$RELINK" --workspace "$WS" --rmtool-root "$ROOT" --builder-demo s
 ```
 
 混合夹具 `.work/ui-next/.work/coexist-demo/`（不提交）：`runtime_mods/hello-f1/mod.ini`（lua）、`runtime_mods/native-demo/mod.ini`（native）、`mods/nativeNX/plugins/mhgu-sdk.nro`、`forge-demo/forgebench.nro`、`recomplauncher.json`；`rmtool coexist --json` 输出 `rm 2 / forge 6 / both_present true / warnings 5`（legacy 1）。
+
+## 合并后验证与跨平台 CI（提交 `339f585`，临时镜像 `MEKCCK/rm-tools-ci`，已删）
+
+- 合并到 `main`（同时含内容构建器扩展 + `ci init --sign` warning 修复）后重建 `.work/build-final` 并复核：`--self-test`（Relink examples workspace，mods=19/hello-f1）→ `... builder_fields=ok coexist=ok overview=ok`；`--self-test --ports` 通过；`--self-test-authoring` `mods=19 ready=19 ... problems=0`；`--self-test-locale` `languages=2 preview=6 write=false`；`--self-test-install` 通过；`--tab 0..14`/`coexist`/`diagnostics` 离屏冒烟正常（`--overview` 为独立参数而非 tab 名）。
+- `RM tools tests` run **`52729870412`**：**6/6 success**（ubuntu/windows × Python 3.10/3.12/3.13；**588 tests**）。
+- `RM Workbench build` run **`52729870470`**：**ubuntu-latest + windows-latest 均 success**（新 C++ 代码在 MSVC/FetchContent SDL3 3.4.18 上构建通过 + 自检通过）。
+- 本地合并后全量 `python3 -m unittest discover -s tests`：**588 tests OK（25 skipped）**；未在真实 Windows/macOS 桌面交互目视验证（仅 CI 构建/自检），未做真实 `.nro`/旧 `mhgu-sdk.nro` 样本验证；临时仓库已删。
