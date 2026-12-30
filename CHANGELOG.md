@@ -18,7 +18,7 @@
 
 ### 验证（公开前）
 
-- 单元测试：**727 tests**（Linux/Windows × Python 3.10/3.12/3.13；默认 46 skipped；`MHGUXX_RELINK` 下 727 OK）。
+- 单元测试：**743 tests**（公开时 727 + 后续 `index-verify` 16；Linux/Windows × Python 3.10/3.12/3.13；默认 46 skipped；`MHGUXX_RELINK` 下 743 OK）。
 - Workbench：Linux/Windows 构建 + `--self-test*`（含 `find=ok`/`graph=ok`/`editor=ok`/`archive=ok` 等）；Linux 离屏截图/QA 注入。
 - Relink 侧独立验证：`make ci`（`test-runtime-mod` 2650×2、native-ABI v17/992B、docs-links、license-bundle）与 `test-gu-content`。
 - 真实上游对照：Relink `090755ba`/`03aa086a`（20 examples、67 exports/195 WASM imports/193 lua API）；`rmod_check` 0/0、`mhgu.lua` mock host（Lua 5.5.1 & LuaJIT）；`ci` 真实临时仓库已删。
