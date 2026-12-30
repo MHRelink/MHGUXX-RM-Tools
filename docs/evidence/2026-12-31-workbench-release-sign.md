@@ -200,3 +200,10 @@ MHGUXX_RELINK="$RELINK" TMPDIR=$PWD/.work/tmp python3 -B -m unittest discover -s
 - 已直接更新 `workbench/README.md`：发布页 `--with-index` + `--key`/`--pub` 第三行与校验/结果/日志/摘要/校验面板、启动参数表 3 行、`--self-test` 的 `archive_sign=ok` 覆盖、截图/运行/不写文件说明、已知限制、Linux 端第十五批验证汇总。
 - **未改**顶层 `README.md`/`docs/ROADMAP.md`/`docs/TUTORIAL.md`/`docs/AUTHORING.md`（按任务约束，由 Lead 合并后同步）；建议文字见交付说明（中文，含 README 发布功能行/启动参数/自检 token、ROADMAP 发布流水线进度与仍待做、TUTORIAL 5.2 表/6.3.1 Workbench 对应 UI、AUTHORING 无需改动的说明）。
 - 合并后建议：若本地/CI 的 Relink 检出继续包含 `examples/xianjue-fx/examples`，`MHGUXX_RELINK` 全量测试的 `test_coexist.RealCheckoutCoexistTest.test_real_examples_are_rm_only` 需在测试侧忽略嵌套 `examples`（或上游调整示例布局）；CI `tests.yml` 不克隆 Relink（该项跳过），`workbench.yml` 克隆公开 Relink 跑 `--self-test`（本批在当前检出 `mods=21` 下通过）。
+
+## 合并后验证与跨平台 CI（2026-12-31）
+
+- 合并 `feat/release-sign`（`55e0fd4`，含与 PR #82 文档/`test_coexist` 修复 `88a8a0c`）后重建 `.work/build-final`（Release + 系统 SDL3 3.4.22）：`--self-test --ports`（绝对 Relink examples + 绝对 `--ports`）→ `... graph=ok find=ok archive=ok archive_sign=ok`；`--self-test-authoring` → `mods=21 ready=19 ... problems=2`（Relink `34caff4e`+；town + xianjue 模板）；`--self-test-locale`/`--self-test-install` 通过；默认 `python3 -m unittest discover -s tests` → **727 tests OK（skipped=46）**；`MHGUXX_RELINK` → **727 tests OK（0 skipped）**（`test_coexist` 嵌套 examples 断言已在 `88a8a0c` 修复）；文档/示例链接 0 断链。
+- **Windows CI 发现并修复**（`884d96d`）：`RM Workbench build` run `52813466509` 的 `workbench (windows-latest)` 在 `archive_sign` 自检失败 `signed command echo mismatch` —— `quote_port_arg` 在 Windows 对含反斜杠的 `--key`/`--pub` 路径加单引号，而自检直接搜未加引号的 `"--key " + path`。修复：用 `format_command_line({"--key", path})`/`{"--pub", path}` 生成期望片段再搜索（跨平台一致）；本地 `--self-test` 复跑通过。
+- 修复后 CI（`884d96d`，公开仓库 Actions）：`RM tools tests` run **`52814395836`** **6/6 success**（ubuntu/windows × Python 3.10/3.12/3.13；727 tests）；`RM Workbench build` run **`52814395873`** **ubuntu-latest + windows-latest 均 success**（含 `archive_sign=ok` 签名/验签真实流程；`cryptography` 可用）。
+- 限制不变：未在真实 Windows/macOS 桌面点击新文件选择/输入控件；`--verify-archive` 仍不认证签名；`verified` 仅表示密钥对经归档验签；同步执行无取消/进度条；大归档未测。Windows CI 的 Win32 文件对话框/路径输入仅由构建+自检覆盖，未人工点击。

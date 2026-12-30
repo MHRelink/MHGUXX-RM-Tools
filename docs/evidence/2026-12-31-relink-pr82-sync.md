@@ -39,3 +39,7 @@
 - 修复：断言改为“根目录必须最先出现，且每个 `rm.dirs` 目录都在 examples 根之下”（允许嵌套示例项目目录；不改变 `coexist` 递归语义）。同时保留 `count >= 19`、样例 id/kind 校验。
 - 复验：`MHGUXX_RELINK=... python3 -m unittest discover -s tests` → **Ran 727 tests ... OK**（0 skipped）；默认（无 Relink）→ **Ran 727 tests ... OK (skipped=46)**；`git diff --check` 干净。修复提交见 `git log -- tests/test_coexist.py`。
 - 说明：真实 `rmod_check` 可选测试仍跳过 `xianjue-fx` 模板（其源目录预期 2 error；构建产物 0/0 由作者验证）；`coexist`/Workbench 仍递归纳入该模板（21），`list`/`load-plan` 仍按上游顶层语义（20）。
+
+## 6. 附：Relink 侧后续（2026-12-31）
+
+- Relink 维护者后续提交：`90125369` 同步 OHOS HAP `THIRD_PARTY_NOTICES`（修复 `ee74edc1` 漏同步导致 `test-license-bundle` 失败）；`db0a41be` 新增 `make test-xianjue-fx`（core/Relink C 测试）并纳入 `make ci` 与 Linux `ci.yml`；Relink `make ci` 复跑 rc0（2650×2、docs 109/0、`test-xianjue-fx` 两行 PASS）。RM-Tools 侧无需额外改动；`catalog` 仍 67/195/193。

@@ -23,6 +23,11 @@
 - Relink 侧独立验证：`make ci`（`test-runtime-mod` 2650×2、native-ABI v17/992B、docs-links、license-bundle）与 `test-gu-content`。
 - 真实上游对照：Relink `090755ba`/`03aa086a`（20 examples、67 exports/195 WASM imports/193 lua API）；`rmod_check` 0/0、`mhgu.lua` mock host（Lua 5.5.1 & LuaJIT）；`ci` 真实临时仓库已删。
 
+### 2026-12-31 增补
+
+- **Workbench 发布索引/签名（第十五批）**：发布页归档模式新增 `--with-index` 索引 + `--key`/`--pub` Ed25519 签名（生成 `index.json`/`index.json.sig` 并纳入归档；`--pub` 无 `--key` 前置拒绝，`--key` 无 `--pub` 未验签警告；结果卡/日志/Copy summary 显示 signed/ed25519/verified 与 bundle 条目；`--verify-archive` 对签名仅格式检查、不认证签名）；`--self-test` 追加 `archive_sign=ok`；新增 `--archive-with-index`/`--archive-key`/`--archive-pub`；4 张截图；证据 `docs/evidence/2026-12-31-workbench-release-sign.md`。
+- **上游同步（Relink PR #82，2026-12-31）**：`xianjue-fx` 原生怪物贴身特效示例合并（`34caff4e`）；`catalog` 计数不变，递归示例 21（20 顶层 + 构建模板），`--self-test` `mods=21`、`--self-test-authoring` `mods=21 ready=19 ... problems=2`；`test_coexist` 真实检出嵌套目录断言修复（`88a8a0c`）；证据 `docs/evidence/2026-12-31-relink-pr82-sync.md`。
+
 ### 上游同步（2026-12-31）
 
 - Relink PR #82 `xianjue-fx` 原生怪物贴身特效示例合并（`34caff4e`）；工具无需改代码，`catalog` 计数不变（67 exports / 195 wasm_imports / 193 lua_api），递归示例 21（20 顶层 + 构建模板）、Workbench `--self-test` `mods=21`、`--self-test-authoring` `mods=21 ready=19 ... problems=2`；证据 `docs/evidence/2026-12-31-relink-pr82-sync.md`。
