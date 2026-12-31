@@ -35,7 +35,7 @@
 - **模板库**：已完成 rmod_new 类 + 7 个 Lua 示例 + wasm-rust；**剩余**：Lua 怪物控制器最小模板、内容批次（weapon/armor/item/quest/map/monster/style）与 `content.json`/`mhgu.lua` 独立模板、native-hello/wasm-hello 带跨平台 build 的模板。
 - **诊断增强**：`check --json` 与 `inspect` 已完成；**剩余**：`audit` JSON 汇总、WASM/Native 更深静态检查（依赖声明、ABI 版本、Native 导出表纯 Python 解析）。
 - **Monster-Ports 工具桥接增强**：`ports list --json`、`ports doctor`（checkout 必备文件/工具链/NDK/Relink `mod_native.h` 检查）、`ports check --json`、`ports build --dry-run` 预检已完成（M4 批次；见 `docs/evidence/2026-12-30-m4-release-ci.md`）；**剩余**：`ports menu` 预检、真实构建端到端验证（需本机 assets/MinGW/NDK）。
-- **兼容性**：记录/校验目标 Relink 版本与 ABI v17 / 导出 60；不满足时给出明确提示（不静默降级）。
+- **兼容性**：记录/校验目标 Relink 版本与 ABI v17/v18（导出 69）；不满足时给出明确提示（不静默降级）。
 - **非目标**：不生成 Forge NRO；不复制上游 SDK 实现；不做游戏资产。
 
 ## M2 — RM Workbench 桌面工作台（首版已完成，2026-12-29；后续迭代中）

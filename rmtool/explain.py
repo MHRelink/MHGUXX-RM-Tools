@@ -228,6 +228,34 @@ TOPICS: list[dict] = [
         "see": ["docs/RUNTIME-MODS-GUIDE.md（依赖/加载顺序）", "rmtool deps MOD_DIR", "rmtool list MODS_DIR --check"],
     },
     {
+        "id": "v18-capability",
+        "title": "V18 能力协商（requires_capabilities / optional_capabilities）",
+        "patterns": [
+            r"requires_capabilities|optional_capabilities",
+            r"bad capability (?:id|token|version)",
+            r"missing required capabilities:",
+            r"capability 0x[0-9a-fA-F]{4}",
+        ],
+        "cause": "V18 清单能力键有问题：token 不是 `ID[@min_version]`（ID 为 0x.... 十六进制或十进制；版本 1..0xffffffff）、同一列表重复能力 ID、同一 ID 同时写在 requires 与 optional、或 required 能力宿主不支持/版本过低（在实例化前失败，错误列出缺项）。未知能力 ID 与保留占位（0x0003 content32、0x0004 icon16 未实现时）是 warning；已实现能力见 Relink `runtime/mod_capabilities.h`：0x0001 lifecycle、0x0002 environment、0x0005 render.effects（动态，experimental）、0x0006 content32.catalog。",
+        "fix": "把 `[mod]` 的 requires_capabilities / optional_capabilities 写成逗号或空格分隔的 `ID[@N]`（每个列表最多 16 个，例如 `requires_capabilities = 0x0001, 0x0005@1`）；能缺失时用 optional（记日志并继续），必需能力才放 requires；从 optional 去掉已写在 requires 的 ID；确认 ID 与最低版本（`rm.capability(id)` / `rmtool api` 可查能力名）；旧宿主会忽略这些键。",
+        "see": ["MHGUXX-Relink docs/RUNTIME-MODS-ABI-V18-RFC.md §4.2/§4.6", "MHGUXX-Relink docs/RUNTIME-MODS-API.md §11.2/§11.6", "rmtool explain v18-abi"],
+    },
+    {
+        "id": "v18-abi",
+        "title": "V18 Native ABI 选择/范围（native_abi_min/max、v13/v17/v18）",
+        "patterns": [
+            r"native_abi_(?:min|max)",
+            r"rmod_abi_(?:min|max)",
+            r"bad native ABI range",
+            r"no compatible native ABI",
+            r"not retrying older ABI",
+            r"native ABI v\d+",
+        ],
+        "cause": "Native 模组的 ABI 范围无效或与宿主无交集：范围 min>max、无导出/清单声明时只走 `{17,13}`（永远拿不到 v18）、显式声明不含 18 的 `17..17` 不会自动升级、`18..18` 在旧宿主无交集；或 v18 初始化在已注册宿主状态后失败——此时不会回退重试旧 ABI（避免带副作用的半初始化）。导出 `rmod_abi_min/max` 优先于清单 `native_abi_min/max`；`RmHostApi` v18 = v17 992 B 前缀 + 3 个指针（capability_query@992、lifecycle_register@1000、environment_get@1008），共 1016 B，v17/v13 视图与旧模组不受影响。",
+        "fix": "在 `[mod]` 声明 `native_abi_min = 17` / `native_abi_max = 18`（需要 v18 字段时范围要含 18，例如 17..18 或 13..18；只用 v17 前缀就写 17..17），或导出 `rmod_abi_min`/`rmod_abi_max`；确认 min<=max 且在宿主支持范围 v13/v17/v18 内；v18 模组不要整表拷贝 v18 结构到旧视图缓冲，按 `api->size` 访问；若报 `not retrying older ABI`，检查 rmod_init 失败前是否已注册宿主状态（hook/内容/生命周期）并让失败路径保持无副作用。",
+        "see": ["MHGUXX-Relink docs/RUNTIME-MODS-ABI-V18-RFC.md §4.1/§4.7", "MHGUXX-Relink docs/RUNTIME-MODS-NATIVE-ABI-POLICY.md「V18 表」", "rmtool inspect MOD"],
+    },
+    {
         "id": "content",
         "title": "内容批次被宿主拒绝 / finalize 失败",
         "patterns": [
@@ -384,6 +412,8 @@ _FIX_EN = {
     "deps-alias": "Aliases resolve to providers only when no exact mod id exists; install/enable a valid provider or depend on the exact id.",
     "deps-advisory": "recommends/suggests/soft_conflicts are advisory only; review them in rmtool deps/load-plan and rmod_list without blocking release.",
     "deps": "Check enabled siblings/providers, aliases, version ranges, tiers and cycle participants/edges in rmtool deps or load-plan.",
+    "v18-capability": "Write [mod] requires_capabilities / optional_capabilities as comma/space separated ID[@min_version] (at most 16 each); keep optional for soft needs and check the capability id/version.",
+    "v18-abi": "Declare native_abi_min/max (or export rmod_abi_min/max) within v13/v17/v18; include 18 only when the binary needs the v18 appended fields, and keep failed init side-effect-free.",
     "content": "Check registration keys, native IDs and field limits against the SDK.",
     "runtime-init": "Review the first [rm] error in log.txt and the F1 Runtime Mods page.",
     "pack": "Check signing dependencies and key selection in the Pack tab.",
