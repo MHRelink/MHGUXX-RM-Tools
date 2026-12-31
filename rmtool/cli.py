@@ -20,6 +20,7 @@ from . import ci as ci_mod
 from . import coexist as coexist_mod
 from . import content as content_mod
 from . import load_plan
+from . import preflight
 from . import deps as deps_mod
 from . import distribution as distribution_mod
 from . import explain as explain_mod
@@ -1551,6 +1552,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_new)
 
     _add_common_relink(load_plan.add_parser(sub))
+    preflight.add_parsers(sub)
 
     p = sub.add_parser("list", help="list installed Runtime Mods (delegates to rmod_list.py)")
     _add_common_relink(p)

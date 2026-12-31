@@ -4,6 +4,10 @@
 > 明确不做：Forge/NRO/MHguSDK 开发与打包、ARC/纹理/模型/音频/资产编辑器、游戏数据与运行时实现。
 > 复用原则：**先复用现成工具，不重复造**——Relink SDK 的 `rmod_*` 和 `MHGUXX-Monster-Ports` 的 `registry/build_menu/build_port` 等继续留在原仓库；本仓库通过 `rmtool` 发现并调用它们。
 
+## 混装和双端交付
+
+CLI 已支持团队库检查、运行日志分析与双端原生目录打包。Windows 和 Android 的实际加载与混装效果仍需作者单独验证。见[使用示例](AUTHORING.md)。
+
 ## M0 — 仓库、CLI 内核与现成工具复用（已完成，2026-12-29）
 
 - 仓库 `MHRelink/MHGUXX-RM-Tools` 建立（2026-12-31 转为公开）；范围/架构/贡献指南。

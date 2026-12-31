@@ -1,5 +1,9 @@
 # 架构说明（M0–M3）
 
+## Runtime preflight
+
+`preflight.py` 只为 CLI 注册三个命令。兼容规则留在外部团队库，仅在显式调用 `compat` 时执行指定检出的脚本。`log-review` 在本地逐行分析日志。`universal.py` 复用依赖分析器的清单解析，显式指定 `--out` 才写 ZIP。现有 SDK 打包、Workbench 和 MCP 权限保持不变。
+
 ## 1. 定位
 
 `MHGUXX-RM-Tools` 是 **Runtime Mods（RM API）** 模组作者的开发工具层，不是游戏运行时、不是 SDK 的 fork、不是资产编辑器。

@@ -14,6 +14,8 @@
 > - **不做资产/模型编辑器**：ARC/纹理/模型/音频查看与编辑不属于本仓库核心；本仓库只做 RM 模组开发。
 > - 不包含任何游戏数据或游戏文件；需要自备合法游戏 dump 与 `MHGUXX-Relink` 源码。
 
+[混装和双端发包 / Runtime preflight](docs/AUTHORING.md#混装与双端发包--runtime-preflight) · `compat` 对接团队登记与采集，`log-review` 分析单次运行，`universal` 检查或生成 Windows x64 + Android ARM64 共用的原生 MOD ZIP。
+
 ## 从示例开始 · Start with an example
 
 在本仓库根目录运行。将 `../MHGUXX-Relink` 换成你信任的 Relink 源码目录。以下命令只向新目录生成示例，最后一条预览待补翻译。<br>
