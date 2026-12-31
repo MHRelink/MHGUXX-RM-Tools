@@ -1185,7 +1185,7 @@ def _analyze_menu(
     sdk_raw = values.get("--sdk")
     if sdk_raw is None:
         issues.append(
-            _issue("error", "missing-sdk", "--sdk is required: Relink ABI 17 runtime directory containing mod_native.h")
+            _issue("error", "missing-sdk", "--sdk is required: Relink ABI 17/18 runtime directory containing mod_native.h")
         )
     elif not sdk_raw.strip():
         issues.append(_issue("error", "sdk-not-found", "--sdk path is empty"))

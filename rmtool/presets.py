@@ -340,7 +340,7 @@ _PRESET_DEFS: tuple[dict[str, Any], ...] = (
             "Lifecycle: with no content batches the controller activates once init succeeds; with batches it activates only after ALL batches succeed (a failed batch/registration leaves it inactive; failed inits are not delivered). No hot unload. Callbacks must not block or re-enter; Lua errors count against the existing mod error budget. monster_hook may return nil to delegate or 1..4 unsigned 32-bit values to decide (returning 0 is NOT delegation). Only monster_hook may call monster_op_v1; update/HUD cannot.",
             "Subscriptions are declared by a content batch in the same init, e.g. monsters[].hooks for a new species or monster_overrides[].hooks for an existing one (see RUNTIME-MODS-MONSTERS.md). Without a subscription monster_hook is never invoked and update/hud still run. A pure update/HUD controller needs no register_content batch at all.",
             "Independent controller vs native monster: this preset is the controller side only. It does not create a species, model/motion graph, hit data or task spawn; a playable custom monster still requires hand-written GU resources and monsters[]/monster_overrides[] content (RUNTIME-MODS-MONSTERS.md). rmtool content does not generate native monsters and there is no headless verification of a playable monster.",
-            "Native v17 equivalent: Native C looks up the independent export rm_native_register_controller_v1 via rm_native_lookup(api, ...) and fills RmControllerV1 (size=sizeof spec, version=1, user, update, hud, monster) from runtime/mod_native_content.h; RmHostApi v17 layout is unchanged. WASM calls rm_register_controller_v1(flags, exchange) and exports rmod_update_v1 / rmod_hud_v1 / rmod_monster_hook_v1. The Lua controller V1 API is the same feature; the template is lua-controller.",
+            "Native v17/v18 equivalent: Native C looks up the independent export rm_native_register_controller_v1 via rm_native_lookup(api, ...) and fills RmControllerV1 (size=sizeof spec, version=1, user, update, hud, monster) from runtime/mod_native_content.h; RmHostApi v17 layout is unchanged (v18 appends capability_query/lifecycle_register/environment_get after the 992 B prefix, 1016 B total; opt in with native_abi_min/max). WASM calls rm_register_controller_v1(flags, exchange) and exports rmod_update_v1 / rmod_hud_v1 / rmod_monster_hook_v1. The Lua controller V1 API is the same feature; the template is lua-controller.",
             "Scaffold and check: rmtool new --template lua-controller <mod-id> --dest runtime_mods runs rmod_check automatically (0 errors / 0 warnings); headless validation also loads the generated main.lua under real Lua/LuaJIT with a mock rm host and checks the three callbacks register and dispatch. Real-game behavior is not verified by the headless test.",
         ],
         "see": [
@@ -1369,7 +1369,7 @@ _TEMPLATE_GALLERY: dict[str, dict[str, str]] = {
         "kind": "native",
         "language": "c",
         "description": (
-            "Upstream rmod_new.py --kind native starter: mod.ini, native.c (rmod_init with an F1 toggle; ABI in runtime/mod_native.h) "
+            "Upstream rmod_new.py --kind native starter: mod.ini, native.c (rmod_init with an F1 toggle; ABI v17/v18 in runtime/mod_native.h) "
             "and build.sh (cc -O2 -fPIC -shared); build the shared library with ./build.sh, then run rmod_check (desktop Linux/Windows only)."
         ),
     },
@@ -1378,7 +1378,7 @@ _TEMPLATE_GALLERY: dict[str, dict[str, str]] = {
         "language": "c",
         "description": (
             "Alias of the 'native' template: same upstream rmod_new.py --kind native C starter "
-            "(native.c + build.sh; native ABI v17 in runtime/mod_native.h); build first, then rmod_check."
+            "(native.c + build.sh; native ABI v17/v18 in runtime/mod_native.h); build first, then rmod_check."
         ),
     },
     "wasm": {

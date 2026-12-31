@@ -285,6 +285,43 @@ python3 -B -m rmtool content new demo-nquest --type quest --native --name "Ridge
 python3 -B -m rmtool content batch forge-kit.json --out .work/tutorial/rmtool-out --relink "$RELINK"
 ```
 
+## V18 清单与能力协商 · V18 manifest & capability negotiation
+
+对齐 MHGUXX-Relink **Native ABI V18（B1.1）**：`RmHostApi` 在 v17 的 992 B 前缀之后追加
+`capability_query@992`、`lifecycle_register@1000`、`environment_get@1008` 三个指针（`sizeof = 1016 B`）；
+v17 视图固定 992 B、v13 固定 944 B，旧模组零重编。未声明 `native_abi_min/max` 的 native 模组候选固定为
+`{17,13}`，**永远拿不到 v18**；只有显式声明范围含 18（如 `13..18`、`17..18`、`18..18`）才会收到 v18 表。
+`mod.ini` 可选键（`sdk/runtime-mod/mod.ini.example` 已给出示例，`rmtool catalog` 会自动收录）：
+
+```ini
+[mod]
+# 能力协商：逗号/空格分隔 ID[@min_version]，每个列表最多 16 个；仅精确字符串 "0" 之类的规则不适用于这里
+# requires_capabilities = 0x0001, 0x0005@1   # 缺必需能力 => 实例化前失败并列出缺项
+# optional_capabilities = 0x0005             # 缺可选能力 => 记日志并继续（允许降级）
+# native_abi_min = 17                        # 导出 rmod_abi_min/max 优先于这两项
+# native_abi_max = 18
+```
+
+| 能力 ID | 名称 | 宿主返回（supported / version） | 说明 |
+| --- | --- | --- | --- |
+| `0x0001` | `lifecycle` | `1 / 1` | 生命周期阶段钩子 + 阶段/就绪查询（`rm_mod_ready_v1` / `rm_mod_state_v1`，Lua `rm.mod_ready`/`rm.mod_state`） |
+| `0x0002` | `environment` | `1 / 1` | 环境查询（`RmEnvironmentV1`；当前只报 client，server/headless 留 U30） |
+| `0x0003` | `content32` | `0 / 0` | U28b 占位（>0xffff 的 guest/存档/网络内容 ID），未实现 |
+| `0x0004` | `icon16` | `0 / 0` | U29 占位（u16 图标槽），未实现 |
+| `0x0005` | `render.effects` | 动态：宿主导出 `rm_native_effects_v1` 时 `1 / 1 / experimental`，否则 `0 / 0` | 区分普通版与启用 Effekseer 的 build；不代表资源库此刻可用 |
+| `0x0006` | `content32.catalog` | `1 / 1` | U28a：8 个 catalog-only kind（item/equipment/trait/monster/quest/map/recipe/custom）host 侧 u32 |
+
+- **校验位置**：`rmtool check` 委托 Relink `sdk/runtime-mod/rmod_check.py`；V18 能力键（token 语法、重复 ID、requires/optional
+  冲突、未知/保留占位 warning、缺必需能力）与 ABI 范围由它按加载器口径校验。
+- **常见报错**：`rmtool explain v18-capability` / `rmtool explain v18-abi`（或 `rmtool explain --check MOD` 自动命中）：
+  `bad capability id/token/version`、`missing required capabilities:`、`bad native ABI range vX..vY`、
+  `no compatible native ABI: mod needs vX..vY, host supports v13, v17 and v18`、
+  `init failed after registering host state; not retrying older ABI`（已注册宿主状态后失败不回退旧 ABI——失败路径要保持无副作用）。
+- **旧宿主**：未实现 V18 的宿主忽略 `requires_capabilities`/`optional_capabilities`/`native_abi_*`，仍按 `{17,13}` 加载；
+  `rm.capability(id)` 返回 0 表示该宿主不支持此能力（未知/不可用均返回 0，不抛错）。
+- **不要**用新头文件编译却只声明接受 v17/v13 的模组做整表拷贝（`RmHostApi copy = *api;` 会按 1016 B 读越过旧视图）；按字段访问或检查 `api->size`。
+- 设计/边界以 Relink 的 `docs/RUNTIME-MODS-ABI-V18-RFC.md`、`docs/RUNTIME-MODS-NATIVE-ABI-POLICY.md`「V18 表」与 `docs/RUNTIME-MODS-API.md` §11 为准；本仓库只提供工具侧提示与解释。
+
 ## 依赖与检查 · Dependencies and diagnostics
 
 `rmtool deps` 与 `rmtool load-plan` 解析同一套 `mod.ini` 依赖契约（对齐上游 `rmod_check.py` / `rmod_list.py` 与加载器，2026-12-30 起支持六段 + `provides` 别名）：

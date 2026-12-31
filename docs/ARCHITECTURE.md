@@ -151,5 +151,5 @@ Relink 与 Monster-Ports 采用同一优先级：
 
 - **外部 AI Agent / MCP（2026-12-31 第十七批）**：`rmtool/agent.py` 提供 `rmtool mcp`（stdio JSON-RPC 2.0 MCP 服务器）、`agent manifest/config/call`；工具调用经子进程 `[python,-m,rmtool,...,--json]` 走既有 CLI 契约（不在 Agent 层复制规则）；工具注册表声明 17 只读 + 8 写入、JSON Schema、annotations；默认只读、`--allow-write` 门控、所有路径 resolve 后限制在 `--root`；Workbench 第 16 个标签「AI 接入」仅调用 `agent manifest/config/call` 生成可复制配置与只读探针，不自行启动 MCP 服务。
 - `rmtool` 版本见 `rmtool/__init__.py`（M0：0.1.0）。
-- Relink 侧版本通过 `git describe` 探测用于 `info`/后续兼容性提示；工具不强制某个精确版本，但 M1 起模板/目录会显式声明验证过的 Relink 版本 + ABI v17/59 导出基线。
+- Relink 侧版本通过 `git describe` 探测用于 `info`/后续兼容性提示；工具不强制某个精确版本，但 M1 起模板/目录会显式声明验证过的 Relink 版本 + ABI v17/v18 基线（v18 在 v17 992 B 前缀后追加 3 个指针，1016 B；v17/v13 视图不变）。
 - Monster-Ports 工具协议：`rmtool ports` 只依赖其脚本路径与 CLI 参数（`registry.py` 子命令、`build_menu.py`/`build_port.py` 等），不导入其内部模块；Monster-Ports 升级时以脚本接口为准，并在联调记录中注明验证版本。
