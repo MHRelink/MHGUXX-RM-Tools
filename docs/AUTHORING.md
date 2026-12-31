@@ -448,3 +448,44 @@ Keys: `rmtool pack keygen --out keys` writes `keys/ed25519.key` (private PEM; ne
 - 示例清单：[`../examples/README.md`](../examples/README.md)（`workshop-kit.json`、`workshop-kit-localized.json`、`workshop-kit-armor-set.json`、`workshop-kit-style.json`、`enabled.txt.example`）。
 - 注意：内容构建器生成的模组捆绑 `lib/{mhgu,content,registry}.lua`，`audit` 风险恒为 `high`（捆绑可执行 Lua 命中）；`release` 仅警告不阻断，发布前人工审阅 `audit.hits`。`audit --json` 输出为**对象数组**（每 mod 一项），与多数 `--json` 命令的对象结构不同。
 - `locale report` 比上游 `rmod_check` 更严格（重复键/空值/参考语言空值都会报）；`rmod_check` 的 locale 检查对无 section 文件的重复键/空值不触发。`check --json` 的 `hints` 与 `explain --check` 互补，均不改变上游诊断/退出码。
+
+## 混装与双端发包 / Runtime preflight
+
+### 团队兼容检查 / Registry checks
+
+```bash
+python -m rmtool load-plan sandbox/runtime_mods --json
+python -m rmtool compat --registry ../MHGUXX-Mod-Compatibility --mods example-a example-b
+python -m rmtool compat --registry ../MHGUXX-Mod-Compatibility --enabled sandbox/runtime_mods/enabled.txt --installed sandbox/runtime_mods --json
+python -m rmtool compat --registry ../MHGUXX-Mod-Compatibility --diagnose first.json
+python -m rmtool compat --registry ../MHGUXX-Mod-Compatibility --compare-orders first.json second.json --mods example-a example-b
+```
+
+`load-plan` 只分析清单。`compat` 调用[团队库](https://github.com/MHRelink/MHGUXX-Mod-Compatibility)的 `tools/compat.py`，请只指定可信检出。可用 `MHGUXX_COMPAT` 指定默认路径。团队工具需要 Python 3.10+。登记未知、版本不匹配或缺少采集时请保留错误，核对本地选择和登记。比较加载顺序需要两份独立的 Relink 采集。
+
+Use a trusted checkout only. The optional registry adapter executes its Python tool with the current interpreter, preserves its exit status for valid reports and forwards JSON. Invalid or missing JSON produces an error with exit 2. No registry files are bundled. Review findings require in-game checks.
+
+### 单次运行日志 / One runtime log
+
+```bash
+python -m rmtool log-review runtime.log --json
+```
+
+检查加载失败、初始化失败、Hook 写入冲突与提前结束。退出汇总已含首次写入，同站点、同槽位及同一对有序模块取较大次数。短路可能符合设计，需要复查后续处理器。加载成功不能证明功能生效。
+
+Use one session per file. Missing or multiple load summaries produce warnings. Empty or unrecognized logs return 2. The parser recognizes selected host messages and common module diagnostics. Keep logs and reports local, as excerpts can include private information.
+
+### 双端原生目录 / Universal native ZIP
+
+```bash
+python -m rmtool check stage/runtime_mods/example
+python -m rmtool audit stage/runtime_mods/example
+python -m rmtool universal stage --resource mods/example/data.bin --json
+python -m rmtool universal stage --resource mods/example/data.bin --out example.zip
+```
+
+使用专用暂存目录。只放一个 `runtime_mods/<id>/mod.ini`，以及该模块的库、资源、可选的 `mods/<name>/...` 和根目录 TXT/Markdown 说明。两端共享同一清单和版本。必须显式声明 `native_windows_x86_64` 与 `native_android_aarch64`。按需重复指定 `--resource`，逐项核对大小写。默认只读。输出文件必须是暂存目录外的新 ZIP，解压到 Relink 数据根目录。
+
+Use a clean, stationary staging tree. Inspect every file before publishing. This opt-in profile checks PE32+ x64 DLL and little-endian AArch64 ELF shared-object headers, rejects links, common build artifacts and config overrides, and warns about other settings files. It cannot infer all assets, verify exports, prove ABI compatibility or check resource ownership. Existing signed SDK packaging and release commands are unchanged.
+
+For `universal` and `log-review`, exit 0 means no blocking finding (review warnings), 1 means findings and 2 means invalid input or I/O failure. Neither command launches the game.
