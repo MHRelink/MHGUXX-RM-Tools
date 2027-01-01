@@ -20,6 +20,7 @@ from . import ci as ci_mod
 from . import coexist as coexist_mod
 from . import content as content_mod
 from . import load_plan
+from . import mh4g
 from . import preflight
 from . import deps as deps_mod
 from . import distribution as distribution_mod
@@ -2087,6 +2088,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_relink(ports)
     ports.set_defaults(func=cmd_ports_info)
     psub = ports.add_subparsers(dest="ports_command", metavar="ACTION")
+    _add_common_ports(mh4g.parser(psub))
 
     p = psub.add_parser("doctor", help="check Monster-Ports checkout, optional toolchains and Relink header")
     _add_common_ports(p)
@@ -2225,7 +2227,7 @@ def main(argv: list[str] | None = None) -> int:
         raw_attr: str | None = None
         if getattr(args, "command", None) == "pack":
             raw_attr = "pack_args"
-        elif getattr(args, "command", None) == "ports" and getattr(args, "ports_command", None):
+        elif getattr(args, "command", None) == "ports" and getattr(args, "ports_command", None) not in (None, "mh4g"):
             raw_attr = "args"
         if raw_attr is None:
             parser.error("unrecognized arguments: " + " ".join(extras))
