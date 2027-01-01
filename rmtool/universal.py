@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
+import zlib
 import zipfile
 
 from . import deps
@@ -70,6 +72,41 @@ def write_zip(files, out):
             raise
 
 
+def hud_png(path):
+    """Structural preflight only. Never decompress untrusted pixels."""
+    length = path.stat().st_size
+    if length > 16 * 1024 * 1024:
+        raise ValueError("file exceeds Relink's 16 MiB image limit")
+    raw = path.read_bytes()
+    if not raw.startswith(bytes.fromhex("89504e470d0a1a0a")):
+        raise ValueError("invalid PNG signature")
+    at, pixels = 8, 0
+    width = height = 0
+    while at + 12 <= length:
+        n, kind = struct.unpack_from(">I4s", raw, at)
+        end = at + 8 + n
+        if end + 4 > length:
+            raise ValueError("truncated PNG chunk")
+        if zlib.crc32(raw[at+4:end]) != int.from_bytes(raw[end:end+4], "big"):
+            raise ValueError("invalid PNG chunk CRC")
+        if at == 8:
+            if kind != b"IHDR" or n != 13:
+                raise ValueError("missing PNG IHDR")
+            width, height = struct.unpack_from(">II", raw, at+8)
+            if not (1 <= width <= 4096 and 1 <= height <= 4096):
+                raise ValueError("Relink image dimensions must be 1..4096")
+        elif kind == b"IHDR":
+            raise ValueError("duplicate PNG IHDR")
+        elif kind == b"IDAT":
+            pixels += n
+        elif kind == b"IEND":
+            if n or not pixels:
+                raise ValueError("invalid PNG end or missing image data")
+            return width, height
+        at = end + 4
+    raise ValueError("incomplete PNG")
+
+
 def build(stage: Path, resources, out=None):
     if linked(stage) or not stage.is_dir():
         raise ValueError("expected a dedicated staging directory")
@@ -113,6 +150,14 @@ def build(stage: Path, resources, out=None):
     for resource in resources:
         if resource not in files:
             problems.append(f"missing required resource: {resource}")
+        elif resource.startswith(base) and resource.lower().endswith(".png"):
+            try:
+                w, h = hud_png(files[resource])
+            except ValueError as exc:
+                problems.append(f"{resource}: {exc}")
+            else:
+                report.setdefault("textures", []).append({
+                    "module_path": resource[len(base):], "width": w, "height": h})
     if out and not problems:
         write_zip(files, out)
         report["archive"] = str(out)

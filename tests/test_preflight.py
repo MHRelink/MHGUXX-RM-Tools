@@ -42,6 +42,31 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(code, rc, output.getvalue())
         return json.loads(output.getvalue())
 
+    def test_required_hud_png(self):
+        import struct
+        import zlib
+
+        def chunk(kind, body):
+            return (struct.pack(">I", len(body)) + kind + body
+                    + struct.pack(">I", zlib.crc32(kind + body)))
+
+        def png(width):
+            return (bytes.fromhex("89504e470d0a1a0a")
+                    + chunk(b"IHDR", struct.pack(">IIBBBBB", width, 1, 8, 6, 0, 0, 0))
+                    + chunk(b"IDAT", zlib.compress(bytes(5))) + chunk(b"IEND", b""))
+
+        path = self.mod / "assets" / "icon.png"
+        path.parent.mkdir()
+        args = ("universal", self.stage, "--resource", path.relative_to(self.stage).as_posix())
+        path.write_bytes(png(1))
+        self.assertEqual(self.invoke(*args)["textures"], [
+            {"module_path": "assets/icon.png", "width": 1, "height": 1}])
+        for invalid in (b"bad", png(0), png(4097), png(1)[:-1], png(1)[:-2]+b"xx"):
+            path.write_bytes(invalid)
+            self.assertTrue(self.invoke(*args, "--out", self.dest, rc=1)["problems"])
+            self.assertFalse(self.dest.exists())
+        self.assertNotIn("textures", self.invoke("universal", self.stage))
+
     def test_check_then_create(self):
         asset = "mods/data/extra.bin"
         (self.stage / asset).parent.mkdir(parents=True)
