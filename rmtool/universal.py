@@ -74,10 +74,13 @@ def write_zip(files, out):
 
 def hud_png(path):
     """Structural preflight only. Never decompress untrusted pixels."""
-    length = path.stat().st_size
-    if length > 16 * 1024 * 1024:
-        raise ValueError("file exceeds Relink's 16 MiB image limit")
-    raw = path.read_bytes()
+    # ui_texture_file calls rm_host_asset_read before the image decoder.
+    limit = 8 * 1024 * 1024
+    with path.open("rb") as stream:
+        raw = stream.read(limit + 1)
+    length = len(raw)
+    if length > limit:
+        raise ValueError("file exceeds Relink's 8 MiB asset limit")
     if not raw.startswith(bytes.fromhex("89504e470d0a1a0a")):
         raise ValueError("invalid PNG signature")
     at, pixels = 8, 0
@@ -151,13 +154,20 @@ def build(stage: Path, resources, out=None):
         if resource not in files:
             problems.append(f"missing required resource: {resource}")
         elif resource.startswith(base) and resource.lower().endswith(".png"):
+            module_path = resource[len(base):]
             try:
+                # Match asset_rel_ok on the exact path passed to ui_texture_file.
+                if len(module_path.encode("utf-8")) > 240:
+                    raise ValueError("module path exceeds 240 UTF-8 bytes")
+                if not module_path or module_path.startswith("/") or any(
+                        token in module_path for token in ("..", ":", "\\")):
+                    raise ValueError("invalid Relink asset path")
                 w, h = hud_png(files[resource])
             except ValueError as exc:
                 problems.append(f"{resource}: {exc}")
             else:
                 report.setdefault("textures", []).append({
-                    "module_path": resource[len(base):], "width": w, "height": h})
+                    "module_path": module_path, "width": w, "height": h})
     if out and not problems:
         write_zip(files, out)
         report["archive"] = str(out)

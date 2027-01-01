@@ -137,6 +137,6 @@ CI 在 Linux 与 Windows 上运行 CLI 测试（`.github/workflows/tests.yml`）
 
 `python -m rmtool universal STAGE --resource runtime_mods/example/assets/window.png --json`
 
-显式指定模组里的 PNG 时，检查文件大小、尺寸、块结构和 CRC。报告中的 `textures[].module_path` 可直接传给 `ui_texture_file`，本例为 `assets/window.png`。检查不解码像素，仍需在游戏内确认显示效果。
+显式指定模组里的 PNG 时，检查文件大小（最多 8 MiB）、尺寸、块结构和 CRC。模组相对路径最多 240 个 UTF-8 字节，不能包含 `..`、冒号或反斜杠。报告中的 `textures[].module_path` 可直接传给 `ui_texture_file`，本例为 `assets/window.png`。检查不解码像素，仍需在游戏内确认显示效果。
 
-Required module PNGs get size, dimension, chunk and CRC checks. Pass the reported module-relative path to `ui_texture_file`. This structural check does not decode pixels or cover the raw pixel API. Verify rendering in game.
+Required module PNGs get size (up to 8 MiB), dimension, chunk and CRC checks. Module-relative paths are limited to 240 UTF-8 bytes and cannot contain `..`, colons or backslashes. Pass the reported module-relative path to `ui_texture_file`. This structural check does not decode pixels or cover the raw pixel API. Verify rendering in game.
