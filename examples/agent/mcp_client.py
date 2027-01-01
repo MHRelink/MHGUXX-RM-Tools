@@ -365,11 +365,11 @@ def self_check(args: argparse.Namespace) -> int:
         tools = _tool_rows(client)
         names = [str(tool.get("name")) for tool in tools]
         expected_ro = {
-            "doctor", "info", "catalog", "api", "check", "inspect", "audit", "explain", "deps", "load_plan",
+            "doctor", "info", "catalog", "api", "check", "inspect", "audit", "explain", "deps", "load_plan", "log_review", "compat", "universal",
             "locale_report", "templates", "presets", "release_review", "index_verify", "coexist", "list",
         }
         expected_rw = {"new", "content_new", "content_batch", "release", "index", "ci_init", "pack", "install"}
-        record("tools/list.count", len(tools) == 25 and len(names) == len(set(names)), f"{len(tools)} tools")
+        record("tools/list.count", len(tools) == 28 and len(names) == len(set(names)), f"{len(tools)} tools")
         record("tools/list.read-only", expected_ro <= set(names), f"missing {sorted(expected_ro - set(names))}")
         record("tools/list.write", expected_rw <= set(names), f"missing {sorted(expected_rw - set(names))}")
         schemas_ok = all(
@@ -440,7 +440,7 @@ def self_check(args: argparse.Namespace) -> int:
         init = handshake(framed)
         framed_checks.append({"name": "framed.initialize", "ok": init.get("protocolVersion") == "2025-06-18", "detail": ""})
         tools = _tool_rows(framed)
-        framed_checks.append({"name": "framed.tools/list", "ok": len(tools) == 25, "detail": f"{len(tools)} tools"})
+        framed_checks.append({"name": "framed.tools/list", "ok": len(tools) == 28, "detail": f"{len(tools)} tools"})
         envelope, is_error = _call_envelope(framed, "presets", {"id": "workflow-explain"})
         preset = (envelope.get("result") or {}).get("preset") if isinstance(envelope.get("result"), dict) else None
         framed_checks.append({

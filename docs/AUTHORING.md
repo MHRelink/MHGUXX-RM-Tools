@@ -502,15 +502,47 @@ python -m rmtool compat --registry ../MHGUXX-Mod-Compatibility --compare-orders 
 
 Use a trusted checkout only. The optional registry adapter executes its Python tool with the current interpreter, preserves its exit status for valid reports and forwards JSON. Invalid or missing JSON produces an error with exit 2. No registry files are bundled. Review findings require in-game checks.
 
-### 单次运行日志 / One runtime log
+### 单装与混装日志对照 / Compare isolated and mixed runs
 
 ```bash
-python -m rmtool log-review runtime.log --json
+python -m rmtool log-review solo.log --json
+python -m rmtool log-review mixed.log --baseline solo.log --json
+python -m rmtool log-review reverse.log --baseline solo.log --json
 ```
 
-检查加载失败、初始化失败、Hook 写入冲突与提前结束。退出汇总已含首次写入，同站点、同槽位及同一对有序模块取较大次数。短路可能符合设计，需要复查后续处理器。加载成功不能证明功能生效。
+每个文件只放一次运行。对照时，两份日志各需一条加载汇总，且加载失败数均为零。
+日志要来自两个不同文件。单独检查日志时，缺少汇总或出现多条汇总会给出提醒。
+日志和报告可能含有个人路径、菜单文本或模组调试信息，请保留在本地，分享前脱敏。
 
-Use one session per file. Missing or multiple load summaries produce warnings. Empty or unrecognized logs return 2. The parser recognizes selected host messages and common module diagnostics. Keep logs and reports local, as excerpts can include private information.
+退出时也要检查整个文件和进程返回值。Relink 可能先输出 `[exit] code 0`，在清理期间再次报错。
+`exits` 按顺序保留行号和状态码。宿主的 `FATAL:` 或异常退出码会让检查返回 1。
+退出码 31 表示请求重启，工具会给出提醒。缺少退出记录时仍需确认进程是否正常结束。
+
+即使日志里有 `0 failed` 和 `register_content ... registered`，运行中的回调仍可能失败。
+例如以下两行合成数据会让检查返回 1。
+
+```text
+[rm] Runtime Mods: 1 loaded, 0 failed
+[rm] [rm:example] wasm hook error at 00201234 phase 3: Exception: native stack overflow
+```
+
+- `runtime_errors` 记录宿主报告的回调失败、停用 Hook/事件和内容注册被拒。模块、操作（包括站点和阶段）与原因完全相同的记录合并，保留首行号和出现次数。对照时 `baseline_count` 是单装日志中相同错误的次数，`baseline_only` 列出仅在单装日志中观察到的错误。对照只覆盖该字段。混装仍然报错时始终返回 1。
+- `writes` 记录 Hook 参数或返回值冲突。退出汇总已经包含首条记录，同站点、同槽位和同一对有序模块取较大次数。对于 `AROUND short-circuit`，需要回到实际菜单检查是否有意接管输入、原处理器和其他 MOD 能否恢复。这个提醒本身不改变退出码。
+- 单装也有错误，先排查该 MOD 和宿主版本。只有混装出现时，检查实际加载顺序、共享 Hook、内容编号和路径。出现次数受运行时长和覆盖范围影响，无法据此判断根因，也不能用调换顺序消除验收失败。
+
+#### 可选联动的回归路径 / Optional integrations
+
+| 隔离场景 | 操作及验收 |
+| --- | --- |
+| 基线 | 固定游戏、Relink、MOD 版本和语言。用离线测试角色，每轮从同一份副本启动，记录实际加载清单。单测主模块、可选提供者和涉及共享入口的模块。 |
+| 联动 | 在依赖允许的两种顺序下复测。分别改变装备和战斗风格，检查四种组合。进入、取消、返回原生页，再让另一个 MOD 使用相同入口。 |
+| 共享快捷键 | 在另一个 MOD 的子页按同一快捷键，核对画面仍属于该 MOD，返回一次即到原菜单。再选目标行打开自己的页面，关闭后重进对方的子页。两种加载顺序均检查提示、焦点和按键归属。 |
+| 任务 | 出发时冻结配置，观察实际命中、受击和非命中帧。任务中不切换，检查结算只发生一次、放弃不结算。回村后才重新选择。 |
+| 回退 | 关掉可选提供者，再用同一武器。原模块设置、原生操作和存档应符合预期。核对独立数据与游戏存档的写入范围，记录退出状态。 |
+
+A child page can leave the parent selector running with its usual row count. Press the shared shortcut **inside the other mod’s page**, verify which page receives it and check that Back returns to the expected parent in one step. Open your own page from the intended command, close it and revisit the other mod. Repeat in both orders. A clean log and exit code 0 can accompany an input conflict.
+
+For each run, use a fresh copy of the same offline fixture, runtime and module versions. Compare actual menu, combat and exit behavior in both allowed orders and after removing the optional provider. The CLI does not change load order, start a game, inspect saves or prove compatibility. Keep reports local. Each log needs one successful RM load summary for comparison. The optional baseline annotates exact host runtime errors only. A shared error remains a finding. An error absent from a run may simply indicate that its callback was never exercised. Inspect write conflicts, early returns and module-specific failures separately.
 
 ### 双端原生目录 / Universal native ZIP
 

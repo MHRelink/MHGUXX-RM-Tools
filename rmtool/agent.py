@@ -62,7 +62,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 INSTRUCTIONS = (
     "MHGUXX-Relink Runtime Mods (RM API) authoring toolchain, exposed over MCP. "
-    "Read-only tools (doctor, info, catalog, api, check, inspect, audit, explain, deps, load_plan, "
+    "Read-only tools (doctor, info, catalog, api, check, inspect, audit, explain, deps, load_plan, log_review, compat, universal, "
     "locale_report, templates, presets, release_review, index_verify, coexist, list) are always available. "
     "Write tools (new, content_new, content_batch, release, index, ci_init, pack, install) are refused "
     "with a policy error unless the server was started with --allow-write; ask the user before using them. "
@@ -510,6 +510,28 @@ def _build_load_plan(params: dict[str, Any], ctx: CallContext) -> list[str]:
     if siblings is not None and siblings not in roots:
         roots.append(str(siblings))
     return ["load-plan", *roots]
+
+
+def _build_log_review(params: dict[str, Any], ctx: CallContext) -> list[str]:
+    args = ["log-review", params["log"]]
+    if params.get("baseline") is not None:
+        args += ["--baseline", params["baseline"]]
+    return args
+
+
+def _build_compat(params: dict[str, Any], ctx: CallContext) -> list[str]:
+    # The registry includes a Python program. Only the server operator can
+    # choose that checkout. Never search the client workspace for it.
+    root = os.environ.get("MHGUXX_COMPAT")
+    if not root or not Path(root).is_absolute():
+        raise PolicyError("set MHGUXX_COMPAT to the absolute path of a trusted registry at server startup")
+    return ["compat", "--registry", root, "--mods", *params["mods"]]
+
+
+def _build_universal(params: dict[str, Any], ctx: CallContext) -> list[str]:
+    # Resource names are keys in the stage inventory. Bind each to its option
+    # explicitly. ZIP output is deliberately absent from the MCP surface.
+    return ["universal", params["stage"], *("--resource=" + key for key in params.get("resources", []))]
 
 
 def _build_locale_report(params: dict[str, Any], ctx: CallContext) -> list[str]:
@@ -1013,6 +1035,68 @@ _TOOLS: list[Tool] = [
         write=False,
         build=_build_load_plan,
         path_args=("mods", "siblings"),
+    ),
+    Tool(
+        name="log_review",
+        title="Review runtime log",
+        description=(
+            "Triage one local Relink log. Optionally compare host runtime errors with a standalone session. "
+            "A matching baseline error is still a finding. Reports can contain private log excerpts."
+        ),
+        schema=_schema(
+            {
+                "log": _path("Log of one Relink run."),
+                "baseline": _path("Optional second log from a separate run with the same test route."),
+            },
+            required=("log",),
+        ),
+        annotations=_annotations(write=False),
+        write=False,
+        build=_build_log_review,
+        path_args=("log", "baseline"),
+    ),
+    Tool(
+        name="compat",
+        title="Check registered mods",
+        description=(
+            "Check published module IDs against the operator's trusted MHGUXX_COMPAT checkout. "
+            "Development reservations and unregistered versions require separate review."
+        ),
+        schema=_schema(
+            {
+                "mods": _field(
+                    "Registered module IDs, such as rise-db.",
+                    type="array", minItems=1,
+                    items={"type": "string", "pattern": r"^(?![.]{1,2}$)[A-Za-z0-9_.][A-Za-z0-9_.-]{0,47}$"},
+                ),
+            },
+            required=("mods",),
+        ),
+        annotations=_annotations(write=False),
+        write=False,
+        build=_build_compat,
+    ),
+    Tool(
+        name="universal",
+        title="Check a native dual-platform stage",
+        description=(
+            "Validate one staged Windows x64 and Android ARM64 RM, including optional required resources. "
+            "Reads library headers without loading code or creating an archive."
+        ),
+        schema=_schema(
+            {
+                "stage": _path("Directory containing runtime_mods and optional mods."),
+                "resources": _field(
+                    "Exact file names relative to the stage, with forward slashes.",
+                    type="array", items={"type": "string", "minLength": 1},
+                ),
+            },
+            required=("stage",),
+        ),
+        annotations=_annotations(write=False),
+        write=False,
+        build=_build_universal,
+        path_args=("stage",),
     ),
     Tool(
         name="locale_report",
@@ -2055,6 +2139,27 @@ def cmd_agent_manifest(args: Any) -> int:
     return 0
 
 
+def _codex_config(data: dict[str, Any]) -> str:
+    """Render only the command, string array and environment from config_data."""
+    entry = data["mcpServers"][SERVER_NAME]
+
+    def literal(value: str | list[str]) -> str:
+        # JSON double-quoted strings and arrays work in TOML too. Keep non-BMP
+        # characters intact (no surrogate escapes) and quote the DEL control.
+        return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+    table = f"mcp_servers.{SERVER_NAME}"
+    lines = [
+        f"[{table}]",
+        f"command = {literal(entry['command'])}",
+        f"args = {literal(entry['args'])}",
+        "",
+        f"[{table}.env]",
+    ]
+    lines.extend(f"{key} = {literal(value)}" for key, value in entry["env"].items())
+    return "\n".join(lines)
+
+
 def cmd_agent_config(args: Any) -> int:
     """Handle ``rmtool agent config``."""
     try:
@@ -2072,7 +2177,10 @@ def cmd_agent_config(args: Any) -> int:
     except PolicyError as exc:
         print(f"rmtool: error: {exc}", file=sys.stderr)
         return 2
-    print(json.dumps(data, ensure_ascii=False, indent=2))
+    if getattr(args, "format", "json") == "codex":
+        print(_codex_config(data))
+    else:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
     return 0
 
 
