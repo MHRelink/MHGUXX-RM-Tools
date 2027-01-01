@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
+import zlib
 import zipfile
 
 from . import deps
@@ -70,6 +72,44 @@ def write_zip(files, out):
             raise
 
 
+def hud_png(path):
+    """Structural preflight only. Never decompress untrusted pixels."""
+    # ui_texture_file calls rm_host_asset_read before the image decoder.
+    limit = 8 * 1024 * 1024
+    with path.open("rb") as stream:
+        raw = stream.read(limit + 1)
+    length = len(raw)
+    if length > limit:
+        raise ValueError("file exceeds Relink's 8 MiB asset limit")
+    if not raw.startswith(bytes.fromhex("89504e470d0a1a0a")):
+        raise ValueError("invalid PNG signature")
+    at, pixels = 8, 0
+    width = height = 0
+    while at + 12 <= length:
+        n, kind = struct.unpack_from(">I4s", raw, at)
+        end = at + 8 + n
+        if end + 4 > length:
+            raise ValueError("truncated PNG chunk")
+        if zlib.crc32(raw[at+4:end]) != int.from_bytes(raw[end:end+4], "big"):
+            raise ValueError("invalid PNG chunk CRC")
+        if at == 8:
+            if kind != b"IHDR" or n != 13:
+                raise ValueError("missing PNG IHDR")
+            width, height = struct.unpack_from(">II", raw, at+8)
+            if not (1 <= width <= 4096 and 1 <= height <= 4096):
+                raise ValueError("Relink image dimensions must be 1..4096")
+        elif kind == b"IHDR":
+            raise ValueError("duplicate PNG IHDR")
+        elif kind == b"IDAT":
+            pixels += n
+        elif kind == b"IEND":
+            if n or not pixels:
+                raise ValueError("invalid PNG end or missing image data")
+            return width, height
+        at = end + 4
+    raise ValueError("incomplete PNG")
+
+
 def build(stage: Path, resources, out=None):
     if linked(stage) or not stage.is_dir():
         raise ValueError("expected a dedicated staging directory")
@@ -113,6 +153,21 @@ def build(stage: Path, resources, out=None):
     for resource in resources:
         if resource not in files:
             problems.append(f"missing required resource: {resource}")
+        elif resource.startswith(base) and resource.lower().endswith(".png"):
+            module_path = resource[len(base):]
+            try:
+                # Match asset_rel_ok on the exact path passed to ui_texture_file.
+                if len(module_path.encode("utf-8")) > 240:
+                    raise ValueError("module path exceeds 240 UTF-8 bytes")
+                if not module_path or module_path.startswith("/") or any(
+                        token in module_path for token in ("..", ":", "\\")):
+                    raise ValueError("invalid Relink asset path")
+                w, h = hud_png(files[resource])
+            except ValueError as exc:
+                problems.append(f"{resource}: {exc}")
+            else:
+                report.setdefault("textures", []).append({
+                    "module_path": module_path, "width": w, "height": h})
     if out and not problems:
         write_zip(files, out)
         report["archive"] = str(out)

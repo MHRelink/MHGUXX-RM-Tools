@@ -42,6 +42,70 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(code, rc, output.getvalue())
         return json.loads(output.getvalue())
 
+    @staticmethod
+    def png(width=1, size=None):
+        import struct
+        import zlib
+
+        def chunk(kind, body):
+            return (struct.pack(">I", len(body)) + kind + body
+                    + struct.pack(">I", zlib.crc32(kind + body)))
+
+        header = bytes.fromhex("89504e470d0a1a0a") + chunk(
+            b"IHDR", struct.pack(">IIBBBBB", width, 1, 8, 6, 0, 0, 0))
+        body = chunk(b"IDAT", zlib.compress(bytes(5))) + chunk(b"IEND", b"")
+        if size is not None:
+            # Use a CRC-valid ancillary chunk to hit the exact file size.
+            payload = size - len(header) - len(body) - 12
+            header += chunk(b"tEXt", b"Note\0".ljust(payload, b"x"))
+        return header + body
+
+    def test_required_hud_png(self):
+        png = self.png
+        path = self.mod / "assets" / "icon.png"
+        path.parent.mkdir()
+        args = ("universal", self.stage, "--resource", path.relative_to(self.stage).as_posix())
+        path.write_bytes(png(1))
+        self.assertEqual(self.invoke(*args)["textures"], [
+            {"module_path": "assets/icon.png", "width": 1, "height": 1}])
+        for invalid in (b"bad", png(0), png(4097), png(1)[:-1], png(1)[:-2]+b"xx"):
+            path.write_bytes(invalid)
+            self.assertTrue(self.invoke(*args, "--out", self.dest, rc=1)["problems"])
+            self.assertFalse(self.dest.exists())
+        self.assertNotIn("textures", self.invoke("universal", self.stage))
+
+    def test_hud_asset_read_limit(self):
+        path = self.mod / "icon.png"
+        args = ("universal", self.stage, "--resource", path.relative_to(self.stage).as_posix())
+        limit = 8 * 1024 * 1024
+        path.write_bytes(self.png(size=limit))
+        self.assertEqual(self.invoke(*args)["textures"][0]["module_path"], "icon.png")
+        path.write_bytes(self.png(size=limit + 1))
+        report = self.invoke(*args, "--out", self.dest, rc=1)
+        self.assertIn("8 MiB", report["problems"][0])
+        self.assertNotIn("textures", report)
+        self.assertFalse(self.dest.exists())
+
+    def test_hud_module_path(self):
+        # 7 + 76 * 3 + 1 + 4 = 240 UTF-8 bytes, excluding runtime_mods/example/.
+        stem = "assets/" + "甲" * 76
+        valid = stem + "x.PNG"
+        for i, name in enumerate((valid, stem + "xx.PNG", "status..hud.png")):
+            path = self.mod / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(self.png())
+            args = ("universal", self.stage, "--resource", path.relative_to(self.stage).as_posix())
+            if name == valid:
+                self.assertEqual(self.invoke(*args)["textures"][0]["module_path"], valid)
+            else:
+                with self.subTest(name=name):
+                    dest = self.root / f"invalid-{i}.zip"
+                    report = self.invoke(*args, "--out", dest, rc=1)
+                    self.assertIn(name, report["problems"][0])
+                    self.assertNotIn("textures", report)
+                    self.assertFalse(dest.exists())
+        self.assertNotIn("textures", self.invoke("universal", self.stage))
+
     def test_check_then_create(self):
         asset = "mods/data/extra.bin"
         (self.stage / asset).parent.mkdir(parents=True)
