@@ -536,8 +536,11 @@ python -m rmtool log-review reverse.log --baseline solo.log --json
 | --- | --- |
 | 基线 | 固定游戏、Relink、MOD 版本和语言。用离线测试角色，每轮从同一份副本启动，记录实际加载清单。单测主模块、可选提供者和涉及共享入口的模块。 |
 | 联动 | 在依赖允许的两种顺序下复测。分别改变装备和战斗风格，检查四种组合。进入、取消、返回原生页，再让另一个 MOD 使用相同入口。 |
+| 共享快捷键 | 在另一个 MOD 的子页按同一快捷键，核对画面仍属于该 MOD，返回一次即到原菜单。再选目标行打开自己的页面，关闭后重进对方的子页。两种加载顺序均检查提示、焦点和按键归属。 |
 | 任务 | 出发时冻结配置，观察实际命中、受击和非命中帧。任务中不切换，检查结算只发生一次、放弃不结算。回村后才重新选择。 |
 | 回退 | 关掉可选提供者，再用同一武器。原模块设置、原生操作和存档应符合预期。核对独立数据与游戏存档的写入范围，记录退出状态。 |
+
+A child page can leave the parent selector running with its usual row count. Press the shared shortcut **inside the other mod’s page**, verify which page receives it and check that Back returns to the expected parent in one step. Open your own page from the intended command, close it and revisit the other mod. Repeat in both orders. A clean log and exit code 0 can accompany an input conflict.
 
 For each run, use a fresh copy of the same offline fixture, runtime and module versions. Compare actual menu, combat and exit behavior in both allowed orders and after removing the optional provider. The CLI does not change load order, start a game, inspect saves or prove compatibility. Keep reports local. Each log needs one successful RM load summary for comparison. The optional baseline annotates exact host runtime errors only. A shared error remains a finding. An error absent from a run may simply indicate that its callback was never exercised. Inspect write conflicts, early returns and module-specific failures separately.
 
