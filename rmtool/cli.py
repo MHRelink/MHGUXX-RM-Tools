@@ -2191,7 +2191,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = asub.add_parser("manifest", help="print the agent manifest: tools, JSON Schemas, annotations, safety model")
     p.add_argument("--json", action="store_true", help="JSON manifest (default: human summary table)")
     p.set_defaults(func=agent_mod.cmd_agent_manifest)
-    p = asub.add_parser("config", help="print a ready-to-paste MCP client mcpServers JSON config")
+    p = asub.add_parser("config", help="print an MCP client config (mcpServers JSON or Codex TOML)")
+    p.add_argument("--format", choices=("json", "codex"), default="json",
+                   help="print mcpServers JSON (default) or a Codex config.toml snippet")
     _add_common_relink(p)
     _add_common_ports(p)
     p.add_argument("--root", action="append", default=None, metavar="DIR", help="allowed root (repeatable; default: cwd; emitted as an absolute path)")

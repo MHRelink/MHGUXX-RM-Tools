@@ -2139,6 +2139,27 @@ def cmd_agent_manifest(args: Any) -> int:
     return 0
 
 
+def _codex_config(data: dict[str, Any]) -> str:
+    """Render only the command, string array and environment from config_data."""
+    entry = data["mcpServers"][SERVER_NAME]
+
+    def literal(value: str | list[str]) -> str:
+        # JSON double-quoted strings and arrays work in TOML too. Keep non-BMP
+        # characters intact (no surrogate escapes) and quote the DEL control.
+        return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+    table = f"mcp_servers.{SERVER_NAME}"
+    lines = [
+        f"[{table}]",
+        f"command = {literal(entry['command'])}",
+        f"args = {literal(entry['args'])}",
+        "",
+        f"[{table}.env]",
+    ]
+    lines.extend(f"{key} = {literal(value)}" for key, value in entry["env"].items())
+    return "\n".join(lines)
+
+
 def cmd_agent_config(args: Any) -> int:
     """Handle ``rmtool agent config``."""
     try:
@@ -2156,7 +2177,10 @@ def cmd_agent_config(args: Any) -> int:
     except PolicyError as exc:
         print(f"rmtool: error: {exc}", file=sys.stderr)
         return 2
-    print(json.dumps(data, ensure_ascii=False, indent=2))
+    if getattr(args, "format", "json") == "codex":
+        print(_codex_config(data))
+    else:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
     return 0
 
 

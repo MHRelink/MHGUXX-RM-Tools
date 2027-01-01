@@ -127,6 +127,25 @@ output into the client configuration. The generated entry has this shape:
   `rmtool` is installed. `PYTHONUTF8=1` keeps output UTF-8 on Windows.
 - The demo client and `agent call` additionally set `PYTHONIOENCODING=utf-8`.
 
+### Codex
+
+To print the [Codex MCP configuration](https://developers.openai.com/codex/mcp/) for this
+checkout, run the following in the RM Tools directory.
+
+```bash
+python3 -B -m rmtool agent config --format codex --root /path/to/workspace --relink /path/to/MHGUXX-Relink
+```
+
+Review the two TOML tables for `mhgu-rm-tools`. Add them once to the intended `config.toml`,
+replacing an existing entry for this server if present. The command only prints the snippet.
+Keep machine-specific paths local. The default JSON output and the read-only defaults are unchanged.
+For the `compat` tool, set `MHGUXX_COMPAT` to the absolute path of a trusted compatibility checkout
+in the generated `[mcp_servers.mhgu-rm-tools.env]` table. Use TOML literal strings for Windows paths.
+
+Check the entry with `codex mcp get mhgu-rm-tools`. In a fresh session, confirm that the tools
+appear and run a read-only call on a staged module. The standalone client above also tests the
+server without changing any Codex settings.
+
 ### Claude Desktop
 
 Add the `mcpServers` entry to `claude_desktop_config.json` and restart Claude Desktop:

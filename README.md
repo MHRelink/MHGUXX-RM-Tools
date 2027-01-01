@@ -30,7 +30,7 @@ Python 3.9+ 标准库，Linux 与 Windows 通用；需要 `cryptography` 的功�
 - **运行日志**：用 `log-review mixed.log --baseline solo.log` 或只读 MCP 工具 `log_review` 核对加载后的回调失败，见[混装验证流程](docs/AUTHORING.md)。
 - **只读 MCP 检查**可用 `compat` 查询指定模块的团队登记，用 `universal` 校验双端暂存目录和必需资源。服务端通过 `MHGUXX_COMPAT` 指定可信仓库的绝对路径。[参数与示例](docs/AGENT-INTEGRATION.md#compat)
 - **共存检查**：`coexist` 只读扫描 RM 模组与旧 Forge 产物，给出混装提示。
-- **AI Agent 接入**：`rmtool mcp`（MCP stdio 服务器，默认只读，写入需显式 `--allow-write`）、`agent manifest/config/call`，方便 Claude/Cursor 等外部 Agent 调用工具；详见 [docs/AGENT-INTEGRATION.md](docs/AGENT-INTEGRATION.md)。
+- **AI Agent 接入**：`rmtool mcp`（MCP stdio 服务器，默认只读，写入需显式 `--allow-write`）、`agent manifest/config/call`，支持 Codex（`rmtool agent config --format codex` 输出 TOML）、Claude、Cursor 等客户端；详见 [docs/AGENT-INTEGRATION.md](docs/AGENT-INTEGRATION.md)。
 
 ### RM Workbench
 

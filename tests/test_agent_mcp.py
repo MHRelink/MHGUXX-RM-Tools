@@ -674,6 +674,27 @@ class ManifestConfigTest(AgentTestCase):
         # The emitted args must be directly runnable by an MCP client.
         self.assertEqual(entry["args"][:4], ["-B", "-m", "rmtool", "mcp"])
 
+    def test_config_codex(self) -> None:
+        for extra in ([], ["--root", str(self.outside), "--allow-write", "--python",
+                          'C:\\游戏 tools\\🐉"quoted"\n[other]\x7f.exe']):
+            with self.subTest(extra=extra):
+                flags = ["agent", "config", "--root", str(self.root), "--relink", str(self.tmp), *extra]
+                code, out, err = run_cli([*flags, "--format", "json"])
+                self.assertEqual(code, 0, err)
+                entry = json.loads(out)["mcpServers"]["mhgu-rm-tools"]
+                code, snippet, err = run_cli([*flags, "--format", "codex"])
+                self.assertEqual(code, 0, err)
+                lines = snippet.splitlines()
+                self.assertEqual(lines[0], "[mcp_servers.mhgu-rm-tools]")
+                self.assertEqual(lines[4], "[mcp_servers.mhgu-rm-tools.env]")
+                self.assertNotIn("\x7f", snippet)
+                self.assertEqual(json.loads(lines[1].split(" = ", 1)[1]), entry["command"])
+                self.assertEqual(json.loads(lines[2].split(" = ", 1)[1]), entry["args"])
+                self.assertEqual("--allow-write" in snippet, bool(extra))
+                if sys.version_info >= (3, 11):
+                    import tomllib
+                    self.assertEqual(tomllib.loads(snippet), {"mcp_servers": {"mhgu-rm-tools": entry}})
+
     def test_config_optional_flags_and_relative_root(self) -> None:
         saved = os.getcwd()
         os.chdir(str(self.tmp))
