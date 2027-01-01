@@ -62,7 +62,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 INSTRUCTIONS = (
     "MHGUXX-Relink Runtime Mods (RM API) authoring toolchain, exposed over MCP. "
-    "Read-only tools (doctor, info, catalog, api, check, inspect, audit, explain, deps, load_plan, log_review, "
+    "Read-only tools (doctor, info, catalog, api, check, inspect, audit, explain, deps, load_plan, log_review, compat, universal, "
     "locale_report, templates, presets, release_review, index_verify, coexist, list) are always available. "
     "Write tools (new, content_new, content_batch, release, index, ci_init, pack, install) are refused "
     "with a policy error unless the server was started with --allow-write; ask the user before using them. "
@@ -517,6 +517,21 @@ def _build_log_review(params: dict[str, Any], ctx: CallContext) -> list[str]:
     if params.get("baseline") is not None:
         args += ["--baseline", params["baseline"]]
     return args
+
+
+def _build_compat(params: dict[str, Any], ctx: CallContext) -> list[str]:
+    # The registry includes a Python program. Only the server operator can
+    # choose that checkout. Never search the client workspace for it.
+    root = os.environ.get("MHGUXX_COMPAT")
+    if not root or not Path(root).is_absolute():
+        raise PolicyError("set MHGUXX_COMPAT to the absolute path of a trusted registry at server startup")
+    return ["compat", "--registry", root, "--mods", *params["mods"]]
+
+
+def _build_universal(params: dict[str, Any], ctx: CallContext) -> list[str]:
+    # Resource names are keys in the stage inventory. Bind each to its option
+    # explicitly. ZIP output is deliberately absent from the MCP surface.
+    return ["universal", params["stage"], *("--resource=" + key for key in params.get("resources", []))]
 
 
 def _build_locale_report(params: dict[str, Any], ctx: CallContext) -> list[str]:
@@ -1039,6 +1054,49 @@ _TOOLS: list[Tool] = [
         write=False,
         build=_build_log_review,
         path_args=("log", "baseline"),
+    ),
+    Tool(
+        name="compat",
+        title="Check registered mods",
+        description=(
+            "Check published module IDs against the operator's trusted MHGUXX_COMPAT checkout. "
+            "Development reservations and unregistered versions require separate review."
+        ),
+        schema=_schema(
+            {
+                "mods": _field(
+                    "Registered module IDs, such as rise-db.",
+                    type="array", minItems=1,
+                    items={"type": "string", "pattern": r"^(?![.]{1,2}$)[A-Za-z0-9_.][A-Za-z0-9_.-]{0,47}$"},
+                ),
+            },
+            required=("mods",),
+        ),
+        annotations=_annotations(write=False),
+        write=False,
+        build=_build_compat,
+    ),
+    Tool(
+        name="universal",
+        title="Check a native dual-platform stage",
+        description=(
+            "Validate one staged Windows x64 and Android ARM64 RM, including optional required resources. "
+            "Reads library headers without loading code or creating an archive."
+        ),
+        schema=_schema(
+            {
+                "stage": _path("Directory containing runtime_mods and optional mods."),
+                "resources": _field(
+                    "Exact file names relative to the stage, with forward slashes.",
+                    type="array", items={"type": "string", "minLength": 1},
+                ),
+            },
+            required=("stage",),
+        ),
+        annotations=_annotations(write=False),
+        write=False,
+        build=_build_universal,
+        path_args=("stage",),
     ),
     Tool(
         name="locale_report",
