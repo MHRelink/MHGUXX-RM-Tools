@@ -107,6 +107,26 @@ class PreflightTests(unittest.TestCase):
              "reason": "Exception: native stack overflow", "count": 2}
         ])
 
+    def test_late_crash_after_close_is_still_a_failure(self):
+        summary = "[rm] Runtime Mods: 2 loaded, 0 failed\n"
+        closed = "[04:02:01.123] [exit] code 0 (closed normally)\n"
+        data = self.log(summary + closed + "[04:02:01.125] FATAL: example failure\n"
+                        "[04:02:01.129] [exit] code 20 (a crash in the port's own code)", 1)
+        self.assertEqual(data["exits"], [{"line": 2, "code": 0}, {"line": 4, "code": 20}])
+        self.assertIn("FATAL: example failure", data["problems"][0])
+        self.assertIn("exit 20", data["problems"][1])
+        self.assertEqual(self.log(summary + "FATAL: truncated log", 1)["exits"], [])
+        self.assertEqual(self.log("[exit] code 30 (cannot start)", 1)["exits"][0]["code"], 30)
+        self.compare(summary + closed, summary + "[exit] code 25\n" + closed, 1)
+
+    def test_restart_and_mod_debug_text_are_not_crashes(self):
+        data = self.log("[rm] Runtime Mods: 1 loaded, 0 failed\n"
+                        "[rm:demo] [exit] code 20\n[03:00:00.000] [rm:demo] FATAL: example\n"
+                        "[exit] code 31 (closed to restart)")
+        self.assertEqual(data["problems"], [])
+        self.assertEqual(data["exits"], [{"line": 4, "code": 31}])
+        self.assertIn("restart", data["warnings"][0])
+
     def test_other_host_errors(self):
         cases = [
             "hook error at attack phase 1: rejected",

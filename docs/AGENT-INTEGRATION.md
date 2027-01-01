@@ -518,7 +518,11 @@ python -m rmtool agent call log_review --root . --args '{"log":"mixed.log","base
 ```
 
 The equivalent CLI is `rmtool log-review mixed.log --baseline solo.log --json`.
-The report contains `loads`, `writes`, `runtime_errors`, `problems` and `warnings`.
+The report contains `loads`, `exits`, `writes`, `runtime_errors`, `problems` and `warnings`.
+Exit markers retain their line numbers in order. Relink can log code 0 before its shutdown
+handlers finish. A subsequent fatal message or abnormal status remains a finding. Code 31
+indicates a planned restart. An empty `exits` list gives no evidence of normal shutdown.
+Check the process return code independently.
 Comparison adds `baseline_count` to each runtime error and a `baseline_only` list.
 It requires two distinct logs with one successful RM load summary each. A matching
 error still returns exit 1 with `isError=false`, `ok=false`. Keep logs and reports local

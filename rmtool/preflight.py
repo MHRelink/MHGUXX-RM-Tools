@@ -100,6 +100,13 @@ CALLBACK = re.compile(
 DISABLED = re.compile(r"\[rm\] disabled hooks/events for (\S+) after (\d+) errors\b")
 REJECTED = re.compile(r"\[rm\] register_content ([^:\s]+): rejected \(rc=(\d+)\)(.*)")
 
+# rt_exit logs before the shutdown handlers run. A later fatal error or exit
+# can supersede the first status. Keep every marker, in order. Only recognize
+# host lines (not text embedded in a plugin's own message).
+HOST_PREFIX = r"^(?:\[\d{2}:\d{2}:\d{2}\.\d{3}\]\s*)?"
+EXIT = re.compile(HOST_PREFIX + r"\[exit\] code (-?\d+)\b")
+FATAL = re.compile(HOST_PREFIX + r"FATAL:\s*(.*)")
+
 
 def runtime_error(line: str) -> tuple[str, str, str] | None:
     """Keep the site, phase and WASM marker in the operation for exact comparisons."""
@@ -115,11 +122,22 @@ def runtime_error(line: str) -> tuple[str, str, str] | None:
 
 def _review(path: Path) -> dict:
     runtime_errors = {}
-    problems, warnings, loads = [], [], []
+    problems, warnings, loads, exits = [], [], [], []
     writes = {}
     with path.open(encoding="utf-8-sig", errors="replace") as stream:
         for number, line in enumerate(stream, 1):
             prefix = f"line {number}: "
+            if match := EXIT.match(line):
+                code = int(match[1])
+                exits.append({"line": number, "code": code})
+                if code == 31:
+                    warnings.append(prefix + "Relink requested a restart (exit 31)")
+                elif code != 0:
+                    problems.append(prefix + f"abnormal Relink exit {code}")
+                continue
+            if match := FATAL.match(line):
+                problems.append(prefix + "Relink FATAL: " + match[1][:320])
+                continue
             failure = runtime_error(line)
             if failure is not None:
                 module, operation, reason = failure
@@ -162,7 +180,7 @@ def _review(path: Path) -> dict:
         raise ValueError("no recognized RM diagnostics in log")
     if len(loads) != 1:
         warnings.append(f"expected one RM load summary, found {len(loads)}")
-    return {"loads": loads, "writes": list(writes.values()), "runtime_errors": list(runtime_errors.values()),
+    return {"loads": loads, "exits": exits, "writes": list(writes.values()), "runtime_errors": list(runtime_errors.values()),
             "problems": problems, "warnings": warnings}
 
 
@@ -203,7 +221,7 @@ def run(args):
             if key in ("warnings", "problems"):
                 for item in value:
                     print(f"{key}: {item}")
-            elif key in ("loads", "writes", "runtime_errors", "baseline_only"):
+            elif key in ("loads", "exits", "writes", "runtime_errors", "baseline_only"):
                 for row in value:
                     print(key + ": " + ", ".join(f"{k}={v}" for k, v in row.items()))
             else:
