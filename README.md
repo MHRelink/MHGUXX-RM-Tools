@@ -27,6 +27,7 @@ Python 3.9+ 标准库，Linux 与 Windows 通用；需要 `cryptography` 的功�
 - **依赖与本地化**：`deps` / `load-plan` 解析六段依赖、`provides` 别名、advisory 和加载顺序（支持 `--json` / `--dot` / 依赖图）；`locale report/fill` 检查并补齐 `locales/*.ini`；`preset` 提供代码预设与模板画廊。
 - **打包、发布与分发**：`pack keygen`、签名/验签、`release`（审核清单、`.rmod`、确定性 `.zip` 归档、`SHA256SUMS`、索引与签名）、`index` / `index-verify`、`install`（安全安装到 `runtime_mods`）和 `ci init`（生成作者 GitHub Actions 工作流）。
 - **移植工具统一入口**：`ports` 只读发现并调用 [MHGUXX-Monster-Ports](https://github.com/MHRelink/MHGUXX-Monster-Ports) 的现成移植/登记/渲染脚本，不复制其代码。
+- **运行日志**：用 `log-review mixed.log --baseline solo.log` 或只读 MCP 工具 `log_review` 核对加载后的回调失败，见[混装验证流程](docs/AUTHORING.md)。
 - **共存检查**：`coexist` 只读扫描 RM 模组与旧 Forge 产物，给出混装提示。
 - **AI Agent 接入**：`rmtool mcp`（MCP stdio 服务器，默认只读，写入需显式 `--allow-write`）、`agent manifest/config/call`，方便 Claude/Cursor 等外部 Agent 调用工具；详见 [docs/AGENT-INTEGRATION.md](docs/AGENT-INTEGRATION.md)。
 

@@ -25,6 +25,8 @@ def add_parsers(sub):
 
     p = sub.add_parser("log-review", help="triage one Relink runtime log locally")
     p.add_argument("log", type=Path)
+    p.add_argument("--baseline", type=Path, metavar="LOG",
+                   help="compare runtime errors to another single run without suppressing them")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=run)
 
@@ -88,12 +90,45 @@ CUT = re.compile(r"AROUND short-circuit at (.+?) by ([^:]+):")
 RECAP = re.compile(r"\[rm\] conflict total: (\d+) \| first: (.*)")
 
 
-def review(path):
+# runtime/runtime_mod.c emits host errors as "[rm] [rm:<id>] ...".
+# Do not treat a mod's own "[rm:<id>] ..." debug text as a callback failure.
+CALLBACK = re.compile(
+    r"\[rm\] \[rm:([^\]\s]+)\] ((?:wasm )?(?:"
+    r"hook error at .+? phase \d+|REPLACE error at .+?|"
+    r"(?:action|event|ui panel) .+? error)|instruction hook at [0-9a-fA-F]+ error|controller): *(.*)"
+)
+DISABLED = re.compile(r"\[rm\] disabled hooks/events for (\S+) after (\d+) errors\b")
+REJECTED = re.compile(r"\[rm\] register_content ([^:\s]+): rejected \(rc=(\d+)\)(.*)")
+
+
+def runtime_error(line: str) -> tuple[str, str, str] | None:
+    """Keep the site, phase and WASM marker in the operation for exact comparisons."""
+    if match := CALLBACK.search(line):
+        module, operation, reason = match.groups()
+        return module, operation, reason.strip()
+    if match := DISABLED.search(line):
+        return match[1], "disabled hooks/events", f"after {match[2]} errors"
+    if match := REJECTED.search(line):
+        return match[1], "register_content rejected", f"rc={match[2]}{match[3]}".rstrip()
+    return None
+
+
+def _review(path: Path) -> dict:
+    runtime_errors = {}
     problems, warnings, loads = [], [], []
     writes = {}
     with path.open(encoding="utf-8-sig", errors="replace") as stream:
         for number, line in enumerate(stream, 1):
             prefix = f"line {number}: "
+            failure = runtime_error(line)
+            if failure is not None:
+                module, operation, reason = failure
+                if failure not in runtime_errors:
+                    runtime_errors[failure] = {"line": number, "module": module, "operation": operation,
+                                               "reason": reason, "count": 0}
+                    problems.append(prefix + f"{module}: {operation}: {reason}"[:320])
+                runtime_errors[failure]["count"] += 1
+                continue
             if match := SUMMARY.search(line):
                 loaded, failed = map(int, match.groups())
                 loads.append({"loaded": loaded, "failed": failed})
@@ -127,12 +162,37 @@ def review(path):
         raise ValueError("no recognized RM diagnostics in log")
     if len(loads) != 1:
         warnings.append(f"expected one RM load summary, found {len(loads)}")
-    return {"loads": loads, "writes": list(writes.values()), "problems": problems, "warnings": warnings}
+    return {"loads": loads, "writes": list(writes.values()), "runtime_errors": list(runtime_errors.values()),
+            "problems": problems, "warnings": warnings}
+
+
+def review(path: Path, baseline: Path | None = None) -> dict:
+    report = _review(path)
+    if baseline is None:
+        return report
+    if path.samefile(baseline):
+        raise ValueError("choose a different log for --baseline")
+    reference = _review(baseline)
+    for label, log in (("target", report), ("baseline", reference)):
+        if len(log["loads"]) != 1 or log["loads"][0]["failed"]:
+            raise ValueError(f"{label}: comparison requires one RM summary with no load failures")
+
+    def signature(row: dict) -> tuple[str, str, str]:
+        return row["module"], row["operation"], row["reason"]
+
+    remaining = {signature(row): row for row in reference["runtime_errors"]}
+    for row in report["runtime_errors"]:
+        previous = remaining.pop(signature(row), None)
+        row["baseline_count"] = previous["count"] if previous else 0
+    report["baseline_only"] = list(remaining.values())
+    if reference["problems"]:
+        report["warnings"].append("baseline contains problems; compare coverage and review it separately")
+    return report
 
 
 def run(args):
     try:
-        report = (review(args.log) if args.command == "log-review"
+        report = (review(args.log, args.baseline) if args.command == "log-review"
                   else universal.build(args.stage, args.resource, args.out))
     except (OSError, ValueError, RuntimeError) as exc:
         return error(args, exc)
@@ -143,7 +203,7 @@ def run(args):
             if key in ("warnings", "problems"):
                 for item in value:
                     print(f"{key}: {item}")
-            elif key in ("loads", "writes"):
+            elif key in ("loads", "writes", "runtime_errors", "baseline_only"):
                 for row in value:
                     print(key + ": " + ", ".join(f"{k}={v}" for k, v in row.items()))
             else:

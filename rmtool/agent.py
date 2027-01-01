@@ -62,7 +62,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 INSTRUCTIONS = (
     "MHGUXX-Relink Runtime Mods (RM API) authoring toolchain, exposed over MCP. "
-    "Read-only tools (doctor, info, catalog, api, check, inspect, audit, explain, deps, load_plan, "
+    "Read-only tools (doctor, info, catalog, api, check, inspect, audit, explain, deps, load_plan, log_review, "
     "locale_report, templates, presets, release_review, index_verify, coexist, list) are always available. "
     "Write tools (new, content_new, content_batch, release, index, ci_init, pack, install) are refused "
     "with a policy error unless the server was started with --allow-write; ask the user before using them. "
@@ -510,6 +510,13 @@ def _build_load_plan(params: dict[str, Any], ctx: CallContext) -> list[str]:
     if siblings is not None and siblings not in roots:
         roots.append(str(siblings))
     return ["load-plan", *roots]
+
+
+def _build_log_review(params: dict[str, Any], ctx: CallContext) -> list[str]:
+    args = ["log-review", params["log"]]
+    if params.get("baseline") is not None:
+        args += ["--baseline", params["baseline"]]
+    return args
 
 
 def _build_locale_report(params: dict[str, Any], ctx: CallContext) -> list[str]:
@@ -1013,6 +1020,25 @@ _TOOLS: list[Tool] = [
         write=False,
         build=_build_load_plan,
         path_args=("mods", "siblings"),
+    ),
+    Tool(
+        name="log_review",
+        title="Review runtime log",
+        description=(
+            "Triage one local Relink log. Optionally compare host runtime errors with a standalone session. "
+            "A matching baseline error is still a finding. Reports can contain private log excerpts."
+        ),
+        schema=_schema(
+            {
+                "log": _path("Log of one Relink run."),
+                "baseline": _path("Optional second log from a separate run with the same test route."),
+            },
+            required=("log",),
+        ),
+        annotations=_annotations(write=False),
+        write=False,
+        build=_build_log_review,
+        path_args=("log", "baseline"),
     ),
     Tool(
         name="locale_report",

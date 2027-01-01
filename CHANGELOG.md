@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- `log-review` 识别运行时回调失败、内容注册拒绝和 Hook 停用，可用 `--baseline` 对照单装与混装。新增只读 MCP 工具 `log_review`。见[验证流程](docs/AUTHORING.md)和[调用示例](docs/AGENT-INTEGRATION.md)。
+
 - CLI 新增可选的团队兼容库适配器、单次运行日志分析和双端原生 ZIP 检查与打包。见[创作指南](docs/AUTHORING.md)。
 
 ## 0.1.0 — 2026-12-30/31（首个公开预览；2026-12-31 仓库转为公开）

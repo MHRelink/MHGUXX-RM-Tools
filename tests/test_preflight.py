@@ -96,6 +96,83 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(report["loads"][0]["loaded"], 2)
         self.assertIn("line 2", report["problems"][0])
 
+    def test_post_load_error_is_grouped_even_after_successful_registration(self):
+        failure = "[rm] [rm:beads] wasm hook error at 00201234 phase 3: Exception: native stack overflow"
+        data = self.log("[rm] Runtime Mods: 1 loaded, 0 failed\n"
+                        "[rm] register_content beads: registered (rc=0)\n"
+                        "[12:00:00] " + failure + "\n" + failure, 1)
+        self.assertEqual(len(data["problems"]), 1)
+        self.assertEqual(data["runtime_errors"], [
+            {"line": 3, "module": "beads", "operation": "wasm hook error at 00201234 phase 3",
+             "reason": "Exception: native stack overflow", "count": 2}
+        ])
+
+    def test_other_host_errors(self):
+        cases = [
+            "hook error at attack phase 1: rejected",
+            "wasm REPLACE error at attack: trap",
+            "REPLACE error at attack: failed",
+            "instruction hook at 001122aa error: stopped",
+            "controller: trap",
+            "event quest.end error: exception",
+            "wasm event player_1 error: exception",
+            "action 'apply' error: invalid",
+            "wasm action 'apply' error: invalid",
+            "ui panel 'status' error: invalid",
+        ]
+        for message in cases:
+            with self.subTest(message=message):
+                data = self.log("[rm] [rm:demo] " + message, 1)
+                self.assertEqual(data["runtime_errors"][0]["module"], "demo")
+                self.assertIn("demo", data["problems"][0])
+
+    def test_rejected_content_and_disabled_hooks(self):
+        data = self.log("[rm] Runtime Mods: 1 loaded, 0 failed\n"
+                        "[rm] register_content other: rejected (rc=2) no adapter\n"
+                        "[rm] disabled hooks/events for other after 3 errors", 1)
+        self.assertEqual([x["reason"] for x in data["runtime_errors"]],
+                         ["rc=2 no adapter", "after 3 errors"])
+        self.assertEqual(len(data["problems"]), 2)
+
+    def test_module_text_and_success_do_not_imply_host_failure(self):
+        data = self.log("[rm] Runtime Mods: 1 loaded, 0 failed\n"
+                        "[rm:demo] controller: running\n"
+                        "[rm:demo] wasm hook error at test phase 1: example text\n"
+                        "[rm] register_content demo: registered (rc=0)\n"
+                        "[rm] conflict: AROUND short-circuit at menu by demo: skipped")
+        self.assertEqual(data["runtime_errors"], [])
+        self.assertEqual(len(data["warnings"]), 1)
+
+    def compare(self, before, after, rc):
+        baseline, target = self.root / "one.log", self.root / "two.log"
+        baseline.write_text(before, encoding="utf-8")
+        target.write_text(after, encoding="utf-8")
+        return self.invoke("log-review", target, "--baseline", baseline, rc=rc)
+
+    def test_baseline_is_evidence_never_an_allowlist(self):
+        summary = "[rm] Runtime Mods: 1 loaded, 0 failed\n"
+        err = "[rm] [rm:demo] wasm hook error at menu phase 3: trap\n"
+        data = self.compare(summary + err * 2 + err.replace("menu", "idle"),
+                            summary + err + err.replace("demo", "other") + err.replace("3", "2")
+                            + err.replace("trap", "other") + err.replace("wasm ", ""), 1)
+        self.assertEqual([x["baseline_count"] for x in data["runtime_errors"]], [2, 0, 0, 0, 0])
+        self.assertEqual(data["baseline_only"][0]["operation"], "wasm hook error at idle phase 3")
+        self.assertEqual(len(data["problems"]), 5)
+        self.assertTrue(data["warnings"])
+        clean = self.compare(summary + err, summary, 0)
+        self.assertEqual(len(clean["baseline_only"]), 1)
+        self.assertTrue(clean["warnings"])
+        self.assertFalse(clean["problems"])
+
+    def test_baseline_needs_two_distinct_loaded_sessions(self):
+        summary = "[rm] Runtime Mods: 1 loaded, 0 failed\n"
+        for invalid in (summary * 2, "[demo] bind_failed=1", summary.replace("0 failed", "1 failed"), ""):
+            for before, after in ((invalid, summary), (summary, invalid)):
+                with self.subTest(before=before, after=after):
+                    self.assertIn("error", self.compare(before, after, 2))
+        path = self.root / "one.log"
+        self.invoke("log-review", path, "--baseline", path, rc=2)
+
     def test_write_and_shutdown_recap(self):
         detail = "hook arg conflict at hit: one set 4, two writes 5 without reading it [0]"
         data = self.log("[rm] conflict: " + detail + "\n[rm] conflict total: 4 | first: " + detail, 1)
