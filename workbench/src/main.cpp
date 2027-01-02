@@ -52,6 +52,8 @@
 #include "locale_panel.h"
 #include "deps_panel.h"
 #include "create_panel.h"
+#include "model_panel.h"
+#include "ml_ai_panel.h"
 #include "install.h"
 #include "ui_theme.h"
 #include "imgui_internal.h"  // ImGui::GetInputTextState() for reloading the editor buffer after undo/redo
@@ -179,7 +181,9 @@ enum TabId : int {
     TabRelease = 13,
     TabCoexist = 14,
     TabAgent = 15,
-    kTabCount = 16,
+    TabModel = 16,
+    TabMlAi = 17,
+    kTabCount = 18,
 };
 
 // Cross-mod workspace overview (Diagnostics > Workspace overview).  One row per
@@ -693,6 +697,8 @@ struct AppState {
     bool open_locale = false;
     rmwb::DepsPanel deps;
     rmwb::CreatePanel create;
+    rmwb::ModelPanel model;
+    rmwb::MlAiPanel ml_ai;
     bool open_deps = false;
     // Load plan view: false = existing tables (load-plan --json), true = the
     // dependency graph (`rmtool deps --json <workspace>`); `--graph` starts here.
@@ -23358,7 +23364,8 @@ int draw_tab_strip(AppState& state) {
         tr("Manifest", "清单"), tr("Check", "检查"), tr("Load plan", "加载计划"), tr("Audit", "审计"),
         tr("Inspect", "体检"), tr("Files", "源码"), tr("Locales", "本地化"), tr("Builder", "构建"),
         tr("Pack", "打包"), tr("API Catalog", "API 目录"), tr("Ports", "移植工具"), tr("Run", "运行"),
-        tr("Diagnostics", "诊断"), tr("Release", "发布"), tr("Coexist", "共存"), tr("Agent", "AI 接入")};
+        tr("Diagnostics", "诊断"), tr("Release", "发布"), tr("Coexist", "共存"), tr("Agent", "AI 接入"),
+        tr("3D Model", "模型预览"), tr("ML & AI", "微模型与AI")};
     TabBadge badges[kTabCount];
     compute_tab_badges(state, badges);
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -23389,8 +23396,8 @@ int draw_tab_strip(AppState& state) {
         items[i] = {start.x + x, start.y + y, w};
         x += w + gap;
         // Breathing room between logical groups: authoring | build/pack |
-        // catalogs/ports/run | diagnostics/release/coexist.
-        if (i == 5 || i == 8 || i == 11) x += 7.0f;
+        // catalogs/ports/run | diagnostics/release/coexist | agent/3D/ML-AI.
+        if (i == 5 || i == 8 || i == 11 || i == 14) x += 9.0f;
     }
     const float total_h = y + row_h + bar_pad;
     dl->AddRectFilled(start, ImVec2(start.x + avail, start.y + total_h), ImGui::GetColorU32(ui::g_pal.bg), 10.0f);
@@ -23419,6 +23426,11 @@ int draw_tab_strip(AppState& state) {
             const ImVec2 bsz = ui::mini_badge_size(badges[i].text.c_str());
             ui::mini_badge_paint(ImVec2(tx + ui::tab_width(labels[i]) + badge_gap, items[i].y + (row_h - bsz.y) * 0.5f), badges[i].text.c_str(),
                                  badges[i].color, active);
+        }
+        // Subtle vertical divider between logical tab groups when on the same row.
+        if ((i == 5 || i == 8 || i == 11 || i == 14) && i + 1 < kTabCount && std::fabs(items[i].y - items[i + 1].y) < 1.0f) {
+            const float dx = items[i].x + items[i].w + (items[i + 1].x - (items[i].x + items[i].w)) * 0.5f;
+            dl->AddLine(ImVec2(dx, items[i].y + 4.0f), ImVec2(dx, items[i].y + row_h - 4.0f), ImGui::GetColorU32(ui::g_pal.border), 1.0f);
         }
     }
     ImGui::PopID();
@@ -23703,6 +23715,20 @@ void draw_detail_content(AppState& state) {
             break;
         case TabAgent:
             draw_agent_tab(state);
+            break;
+        case TabModel:
+            state.model.draw(tr);
+            if (!state.model.log.empty()) {
+                append_log(state, state.model.log);
+                state.model.log.clear();
+            }
+            break;
+        case TabMlAi:
+            state.ml_ai.draw(state.bridge, tr);
+            if (!state.ml_ai.log.empty()) {
+                append_log(state, state.ml_ai.log);
+                state.ml_ai.log.clear();
+            }
             break;
         default:
             state.active_tab = TabManifest;
@@ -24761,6 +24787,8 @@ int main(int argc, char** argv) {
             else if (key == "release" || key == "发布") index = TabRelease;
             else if (key == "coexist" || key == "共存") index = TabCoexist;
             else if (key == "agent" || key == "ai" || key == "mcp" || key == "ai 接入" || key == "ai接入" || key == "agent 接入" || key == "agent接入") index = TabAgent;
+            else if (key == "model" || key == "3d" || key == "3d-model" || key == "模型" || key == "模型预览") index = TabModel;
+            else if (key == "ml" || key == "ml-ai" || key == "monster-ai" || key == "微模型" || key == "微模型与ai") index = TabMlAi;
             else if (!key.empty() && std::all_of(key.begin(), key.end(), [](unsigned char c) { return std::isdigit(c); })) {
                 const int parsed = std::atoi(key.c_str());
                 // Numeric indices are visual positions (0..15), identical to the

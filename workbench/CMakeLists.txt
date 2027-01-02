@@ -34,6 +34,8 @@ add_executable(rmworkbench
     src/locale_panel.cpp
     src/deps_panel.cpp
     src/create_panel.cpp
+    src/model_panel.cpp
+    src/ml_ai_panel.cpp
     src/install.cpp
     src/rmtool_bridge.cpp
     ${RM_ROOT}/third_party/imgui/imgui.cpp
