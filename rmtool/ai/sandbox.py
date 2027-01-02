@@ -76,15 +76,21 @@ def simulate_brain(brain_path: str | Path, steps: int = 400, seed: int = 42) -> 
     prev_idx = -1
     repeats = 0
     tsb = 20.0
+    timeline: list[dict[str, Any]] = []
     for step in range(steps):
         hp = max(0.05, 1.0 - step / float(max(steps, 1)))
+        dist = rng.uniform(80.0, 1250.0)
+        ang = rng.uniform(-160.0, 160.0)
+        enraged = (step % 50) >= 22
+        fatigued = (step % 90) >= 75 and not enraged
+        healing = rng.random() < 0.14
         ctx = {
-            "distance": rng.uniform(80.0, 1250.0),
-            "angle_deg": rng.uniform(-160.0, 160.0),
+            "distance": dist,
+            "angle_deg": ang,
             "hp_ratio": hp,
-            "enraged": (step % 50) >= 22,
-            "fatigued": (step % 90) >= 75 and (step % 50) < 22,
-            "hunter_healing": rng.random() < 0.14,
+            "enraged": enraged,
+            "fatigued": fatigued,
+            "hunter_healing": healing,
             "time_since_big": tsb,
             "prev_move_idx": prev_idx,
         }
@@ -93,6 +99,21 @@ def simulate_brain(brain_path: str | Path, steps: int = 400, seed: int = 42) -> 
         counts[chosen] += 1
         if chosen == prev_idx:
             repeats += 1
+        if step < 80:
+            timeline.append({
+                "turn": step + 1,
+                "distance": round(dist, 1),
+                "angle_deg": round(ang, 1),
+                "hp_ratio": round(hp, 3),
+                "enraged": enraged,
+                "fatigued": fatigued,
+                "hunter_healing": healing,
+                "move_id": moves[chosen]["id"],
+                "move_name": moves[chosen]["name"],
+                "action_id": moves[chosen]["action_id"],
+                "big_move": bool(moves[chosen].get("big_move", False)),
+                "prob": round(probs[chosen], 4),
+            })
         prev_idx = chosen
         for j in range(n):
             cooldowns[j] = max(0.0, cooldowns[j] - 2.5)
@@ -117,4 +138,5 @@ def simulate_brain(brain_path: str | Path, steps: int = 400, seed: int = 42) -> 
             for i in range(n)
         ],
         "scenarios": scenario_reports,
+        "timeline": timeline,
     }

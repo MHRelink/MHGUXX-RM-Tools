@@ -1,5 +1,7 @@
 #include "ml_ai_panel.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <vector>
 
@@ -279,23 +281,200 @@ void MlAiPanel::draw(const BridgeOptions& opt, const char* (*tr)(const char*, co
 
         if (ai_sim_json.contains("scenarios")) {
             ImGui::Spacing();
-            ImGui::Text("diversity=%.3f | repeat_rate=%.1f%% (%d turns)",
-                        ai_sim_json.value("diversity_score", 0.0),
-                        ai_sim_json.value("repeat_rate", 0.0) * 100.0,
-                        ai_sim_json.value("steps", 0));
-            for (const auto& sc : ai_sim_json["scenarios"]) {
-                std::string row = sc.value("scenario", "") + ": ";
-                bool first = true;
-                for (const auto& mv : sc["top_moves"]) {
-                    if (!first) row += ", ";
-                    first = false;
-                    char buf[96];
-                    std::snprintf(buf, sizeof buf, "%s(#%d) %.0f%%", mv.value("id", "").c_str(),
-                                  mv.value("action_id", 0), mv.value("prob", 0.0) * 100.0);
-                    row += buf;
+            ImGui::Separator();
+            ImGui::TextColored(ui::g_pal.accent, "%s", tr("Visual Combat Sandbox Arena", "可视化离线战斗沙盒竞技场"));
+
+            // Playback controls + diversity/anti-spam badges
+            const auto& timeline = ai_sim_json.contains("timeline") && ai_sim_json["timeline"].is_array()
+                                       ? ai_sim_json["timeline"]
+                                       : json::array();
+            const int n_turns = static_cast<int>(timeline.size());
+            if (n_turns > 0) {
+                sim_turn_idx = std::clamp(sim_turn_idx, 0, n_turns - 1);
+                if (sim_playing && !sim_manual_hunter) {
+                    sim_accum_sec += ImGui::GetIO().DeltaTime * sim_speed_hz;
+                    if (sim_accum_sec >= 1.0f) {
+                        sim_accum_sec = 0.0f;
+                        sim_turn_idx = (sim_turn_idx + 1) % n_turns;
+                    }
                 }
-                ImGui::BulletText("%s", row.c_str());
             }
+            if (ImGui::Button(sim_playing ? tr("Pause", "暂停") : tr("Play", "播放"))) {
+                sim_playing = !sim_playing;
+                if (sim_playing) sim_manual_hunter = false;
+            }
+            ImGui::SameLine();
+            ImGui::Checkbox(tr("Drag Hunter", "手动拖动猎人"), &sim_manual_hunter);
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(110.0f);
+            ImGui::SliderFloat(tr("Speed", "倍速"), &sim_speed_hz, 0.4f, 5.0f, "%.1f Hz");
+            if (n_turns > 0) {
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(160.0f);
+                ImGui::SliderInt(tr("Turn", "回合"), &sim_turn_idx, 0, n_turns - 1);
+            }
+
+            // Pick active turn info (from timeline or manual hunter drag)
+            float cur_dist = sim_hunter_dist;
+            float cur_ang = sim_hunter_angle;
+            float cur_hp = 0.75f;
+            bool cur_enraged = false;
+            bool cur_fatigued = false;
+            bool cur_heal = false;
+            std::string cur_move = "bite";
+            std::string cur_move_name = "bite";
+            int cur_action_id = 0;
+            bool cur_big = false;
+            float cur_prob = 0.0f;
+            if (!sim_manual_hunter && n_turns > 0) {
+                const auto& t = timeline[sim_turn_idx];
+                cur_dist = t.value("distance", 300.0f);
+                cur_ang = t.value("angle_deg", 0.0f);
+                cur_hp = t.value("hp_ratio", 0.8f);
+                cur_enraged = t.value("enraged", false);
+                cur_fatigued = t.value("fatigued", false);
+                cur_heal = t.value("hunter_healing", false);
+                cur_move = t.value("move_id", "");
+                cur_move_name = t.value("move_name", cur_move);
+                cur_action_id = t.value("action_id", 0);
+                cur_big = t.value("big_move", false);
+                cur_prob = t.value("prob", 0.0f);
+            } else if (sim_manual_hunter && !ai_sim_json["scenarios"].empty()) {
+                // Map dragged hunter polar coords to nearest canonical scenario for instant visual feedback
+                const int sc_idx = cur_dist < 380.0f ? (std::fabs(cur_ang) > 65.0f ? 1 : 0)
+                                 : (cur_dist > 850.0f ? 3 : 2);
+                const auto& sc = ai_sim_json["scenarios"][std::min<size_t>(sc_idx, ai_sim_json["scenarios"].size() - 1)];
+                if (sc.contains("top_moves") && !sc["top_moves"].empty()) {
+                    const auto& tm = sc["top_moves"][0];
+                    cur_move = tm.value("id", "");
+                    cur_move_name = tm.value("name", cur_move);
+                    cur_action_id = tm.value("action_id", 0);
+                    cur_prob = tm.value("prob", 0.0f);
+                    cur_big = (cur_move == "nova" || cur_move == "roar");
+                }
+            }
+
+            // Two-column layout: Left = 2D Top-Down Arena Canvas, Right = Move Usage & Scenario Bars
+            const float avail_w = ImGui::GetContentRegionAvail().x;
+            const float arena_sz = std::min(320.0f, std::max(240.0f, avail_w * 0.42f));
+            ImGui::BeginChild("ai-arena-canvas", ImVec2(arena_sz, arena_sz), true, ImGuiWindowFlags_NoScrollbar);
+            {
+                const ImVec2 p0 = ImGui::GetCursorScreenPos();
+                const ImVec2 sz = ImGui::GetContentRegionAvail();
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                dl->AddRectFilled(p0, ImVec2(p0.x + sz.x, p0.y + sz.y), IM_COL32(16, 20, 27, 255), 6.0f);
+                const float cx = p0.x + sz.x * 0.5f;
+                const float cy = p0.y + sz.y * 0.5f;
+                const float max_r = std::min(sz.x, sz.y) * 0.45f;
+                const float px_per_cm = max_r / 1400.0f;
+
+                ImGui::InvisibleButton("##arena-hit", sz);
+                if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+                    sim_manual_hunter = true;
+                    sim_playing = false;
+                    const ImVec2 mp = ImGui::GetIO().MousePos;
+                    const float dx = mp.x - cx;
+                    const float dy = -(mp.y - cy);  // up = monster forward (+Y in top-down)
+                    sim_hunter_dist = std::clamp(std::sqrt(dx * dx + dy * dy) / px_per_cm, 40.0f, 1380.0f);
+                    sim_hunter_angle = std::atan2(dx, dy) * 180.0f / 3.14159265f;
+                    cur_dist = sim_hunter_dist;
+                    cur_ang = sim_hunter_angle;
+                }
+
+                // Concentric range rings (350, 700, 1050, 1400 cm)
+                const float rings[4] = {350.0f, 700.0f, 1050.0f, 1400.0f};
+                for (int ri = 0; ri < 4; ++ri) {
+                    const float rr = rings[ri] * px_per_cm;
+                    dl->AddCircle(ImVec2(cx, cy), rr, IM_COL32(60, 74, 92, 120), 48, 1.0f);
+                }
+                // Crosshair + forward vector
+                dl->AddLine(ImVec2(cx - max_r, cy), ImVec2(cx + max_r, cy), IM_COL32(55, 65, 80, 90));
+                dl->AddLine(ImVec2(cx, cy - max_r), ImVec2(cx, cy + max_r), IM_COL32(55, 65, 80, 90));
+
+                // Attack telegraph overlay based on chosen move!
+                const float ang_rad = cur_ang * 3.14159265f / 180.0f;
+                const float hx = cx + std::sin(ang_rad) * (cur_dist * px_per_cm);
+                const float hy = cy - std::cos(ang_rad) * (cur_dist * px_per_cm);
+                if (cur_big || cur_move == "nova" || cur_move == "roar") {
+                    dl->AddCircleFilled(ImVec2(cx, cy), 650.0f * px_per_cm, IM_COL32(255, 95, 60, 48), 40);
+                    dl->AddCircle(ImVec2(cx, cy), 650.0f * px_per_cm, IM_COL32(255, 130, 75, 200), 40, 2.0f);
+                } else if (cur_move == "tail_spin") {
+                    dl->AddCircleFilled(ImVec2(cx, cy), 500.0f * px_per_cm, IM_COL32(245, 185, 65, 52), 40);
+                    dl->AddCircle(ImVec2(cx, cy), 500.0f * px_per_cm, IM_COL32(245, 198, 72, 200), 40, 2.0f);
+                } else if (cur_move == "charge" || cur_move == "fireball") {
+                    const ImU32 lc = cur_move == "fireball" ? IM_COL32(255, 120, 50, 210) : IM_COL32(240, 80, 110, 210);
+                    dl->AddLine(ImVec2(cx, cy), ImVec2(hx, hy), lc, 4.0f);
+                    dl->AddCircleFilled(ImVec2(hx, hy), 14.0f, IM_COL32(255, 120, 60, 75), 20);
+                } else {
+                    // Forward melee cone
+                    dl->AddTriangleFilled(ImVec2(cx, cy),
+                                          ImVec2(cx - 200.0f * px_per_cm, cy - 380.0f * px_per_cm),
+                                          ImVec2(cx + 200.0f * px_per_cm, cy - 380.0f * px_per_cm),
+                                          IM_COL32(110, 195, 255, 55));
+                }
+
+                // Monster icon at center (amber when enraged, slate when fatigued, teal normal)
+                const ImU32 mcol = cur_enraged ? IM_COL32(245, 92, 72, 255)
+                                 : (cur_fatigued ? IM_COL32(140, 155, 175, 255) : IM_COL32(85, 205, 175, 255));
+                dl->AddCircleFilled(ImVec2(cx, cy), 13.0f, mcol, 24);
+                dl->AddTriangleFilled(ImVec2(cx, cy - 22.0f), ImVec2(cx - 7.0f, cy - 11.0f), ImVec2(cx + 7.0f, cy - 11.0f), mcol);
+
+                // Hunter dot
+                const ImU32 hcol = cur_heal ? IM_COL32(110, 240, 130, 255) : IM_COL32(90, 180, 255, 255);
+                dl->AddCircleFilled(ImVec2(hx, hy), 7.5f, hcol, 16);
+                dl->AddCircle(ImVec2(hx, hy), 9.5f, IM_COL32(255, 255, 255, 210), 16, 1.5f);
+
+                // Top & bottom HUD bars on canvas
+                char top_hud[160];
+                std::snprintf(top_hud, sizeof top_hud, "%s (#%d) %.0f%% | HP %.0f%% %s",
+                              cur_move.c_str(), cur_action_id, cur_prob * 100.0f, cur_hp * 100.0f,
+                              cur_enraged ? "[ENRAGE]" : (cur_fatigued ? "[FATIGUE]" : ""));
+                dl->AddRectFilled(ImVec2(p0.x + 4, p0.y + 4), ImVec2(p0.x + sz.x - 4, p0.y + 24), IM_COL32(10, 14, 20, 200), 4.0f);
+                dl->AddText(ImVec2(p0.x + 10, p0.y + 7), IM_COL32(240, 244, 250, 255), top_hud);
+
+                char bot_hud[128];
+                std::snprintf(bot_hud, sizeof bot_hud, "Dist: %.0f cm | Yaw: %.0f deg | %s",
+                              cur_dist, cur_ang, sim_manual_hunter ? "Drag Mode" : "Replay");
+                dl->AddText(ImVec2(p0.x + 8, p0.y + sz.y - 18), IM_COL32(165, 180, 200, 230), bot_hud);
+            }
+            ImGui::EndChild();
+
+            ImGui::SameLine();
+
+            // Right: Diversity summary + Colored Move Usage Bars + Scenario Breakdown
+            ImGui::BeginChild("ai-arena-stats", ImVec2(0.0f, arena_sz), true);
+            {
+                ImGui::TextColored(ui::g_pal.ok, "%s: %.3f | %s: %.1f%% (%d %s)",
+                                   tr("Diversity", "多样性"), ai_sim_json.value("diversity_score", 0.0),
+                                   tr("Repeat", "复读率"), ai_sim_json.value("repeat_rate", 0.0) * 100.0,
+                                   ai_sim_json.value("steps", 0), tr("turns", "回合"));
+                ImGui::Separator();
+                if (ai_sim_json.contains("move_usage") && ai_sim_json["move_usage"].is_array()) {
+                    ImGui::TextUnformatted(tr("Move Usage Distribution:", "各招式出招占比:"));
+                    for (const auto& u : ai_sim_json["move_usage"]) {
+                        const float share = u.value("share", 0.0f);
+                        char lbl[96];
+                        std::snprintf(lbl, sizeof lbl, "%s (#%d)  %.1f%%", u.value("id", "").c_str(), u.value("action_id", 0), share * 100.0f);
+                        ImGui::ProgressBar(share, ImVec2(-1.0f, 16.0f), lbl);
+                    }
+                }
+                ImGui::Spacing();
+                ImGui::Separator();
+                ImGui::TextUnformatted(tr("Scenario Top Moves:", "7 大典型场景首选招式:"));
+                for (const auto& sc : ai_sim_json["scenarios"]) {
+                    std::string row = sc.value("scenario", "") + ": ";
+                    bool first = true;
+                    for (const auto& mv : sc["top_moves"]) {
+                        if (!first) row += ", ";
+                        first = false;
+                        char buf[96];
+                        std::snprintf(buf, sizeof buf, "%s %.0f%%", mv.value("id", "").c_str(), mv.value("prob", 0.0) * 100.0);
+                        row += buf;
+                    }
+                    ImGui::TextWrapped("%s", row.c_str());
+                }
+            }
+            ImGui::EndChild();
         }
 
         ImGui::Spacing();
