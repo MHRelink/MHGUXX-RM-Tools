@@ -36,7 +36,10 @@ Changelog = "https://github.com/MHRelink/MHGUXX-RM-Tools/blob/main/CHANGELOG.md"
 rmtool = "rmtool.cli:main"
 
 [tool.setuptools]
-packages = ["rmtool"]
+packages = ["rmtool", "rmtool.ml"]
+
+[tool.setuptools.package-data]
+"rmtool.ml" = ["models/*.rmnet"]
 
 [tool.setuptools.data-files]
 "share/rmtool/zz-hunt-observe" = ["examples/zz-hunt-observe/main.lua", "examples/zz-hunt-observe/mod.ini"]

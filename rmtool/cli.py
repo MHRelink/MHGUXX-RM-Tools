@@ -2235,6 +2235,41 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="print the result envelope as JSON (same shape as MCP structuredContent)")
     p.set_defaults(func=agent_mod.cmd_agent_call)
 
+    from .ml import runner as ml_runner
+
+    ml_p = sub.add_parser(
+        "ml",
+        help="offline micro-ML assistants (log diagnoser, cross-version addr matcher, motion anomaly, 3-in-1 trinity)",
+    )
+    ml_p.set_defaults(func=lambda _args, _parser=ml_p: (_parser.print_help(), 0)[1])
+    mlsub = ml_p.add_subparsers(dest="ml_command", metavar="ACTION")
+
+    p = mlsub.add_parser("info", help="list bundled .rmnet micro-models (params, size, quant)")
+    p.add_argument("--json", action="store_true", help="JSON output")
+    p.set_defaults(func=ml_runner.cmd_ml_info)
+
+    p = mlsub.add_parser("diagnose", help="diagnose a Relink log.txt with offline micro-model + MHGU entity lookup")
+    p.add_argument("log_file", metavar="LOG", help="path to log.txt")
+    p.add_argument("--trinity", action="store_true", help="use the 3-in-1 unified model instead of specialist")
+    p.add_argument("--top", type=int, default=3, help="number of top predictions (default: 3)")
+    p.add_argument("--json", action="store_true", help="JSON output")
+    p.set_defaults(func=ml_runner.cmd_ml_diagnose)
+
+    p = mlsub.add_parser("match-addr", help="match a recompiled C function against candidate .c files (MHGU <-> MHXX)")
+    p.add_argument("query_c", metavar="QUERY_C", help="file containing the query recompiled C function")
+    p.add_argument("target", metavar="TARGET", help="target .c file or directory of generated .c files")
+    p.add_argument("--trinity", action="store_true", help="use the 3-in-1 unified model instead of specialist")
+    p.add_argument("--top", type=int, default=5, help="number of top candidate matches (default: 5)")
+    p.add_argument("--json", action="store_true", help="JSON output")
+    p.set_defaults(func=ml_runner.cmd_ml_match_addr)
+
+    p = mlsub.add_parser("check-motion", help="check a monster/weapon motion JSON record for out-of-distribution anomalies")
+    p.add_argument("motion_json", metavar="MOTION_JSON", help="path to motion/hitbox JSON object")
+    p.add_argument("--trinity", action="store_true", help="use the 3-in-1 unified model instead of specialist")
+    p.add_argument("--top", type=int, default=3, help="number of top anomalous fields (default: 3)")
+    p.add_argument("--json", action="store_true", help="JSON output")
+    p.set_defaults(func=ml_runner.cmd_ml_check_motion)
+
     return parser
 
 
