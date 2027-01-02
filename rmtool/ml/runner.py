@@ -8,6 +8,14 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .adapt import (
+    VALID_LOG_LABELS,
+    adapt_personal_models,
+    record_log_feedback,
+    record_motion_feedback,
+    reset_personal_models,
+    resolve_model_path,
+)
 from .features import (
     LOG_CLASSES,
     MOTION_FEATURE_NAMES,
@@ -24,22 +32,25 @@ _FUNC_SPLIT_RE = re.compile(r"(?=^static\s+void\s+f_[0-9a-fA-F]+\s*\(|^void\s+f_
 
 def list_models() -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    for p in sorted(MODELS_DIR.glob("*.rmnet")):
+    for fp in sorted(MODELS_DIR.glob("*.rmnet")):
+        p, source = resolve_model_path(fp.name)
         net = RmNet.load(p)
         rows.append({
-            "file": p.name,
+            "file": fp.name,
             "name": net.name,
             "task": net.task,
             "params": net.param_count,
             "bytes": p.stat().st_size,
             "quant": net.meta.get("quant", "f32"),
             "stage": net.meta.get("extra", {}).get("stage", "v1"),
+            "source": source,
         })
     return rows
 
 
 def diagnose_log(text: str, use_trinity: bool = False, top_k: int = 3) -> dict[str, Any]:
-    model_file = MODELS_DIR / ("relink-trinity-3in1.rmnet" if use_trinity else "relink-log-diagnoser.rmnet")
+    fname = "relink-trinity-3in1.rmnet" if use_trinity else "relink-log-diagnoser.rmnet"
+    model_file, source = resolve_model_path(fname)
     net = RmNet.load(model_file)
     t0 = time.perf_counter()
     vec = extract_log_features(text)
@@ -57,6 +68,7 @@ def diagnose_log(text: str, use_trinity: bool = False, top_k: int = 3) -> dict[s
         })
     return {
         "model": net.name,
+        "source": source,
         "params": net.param_count,
         "latency_ms": round(dt_ms, 2),
         "predictions": predictions,
@@ -100,7 +112,8 @@ def match_function_code(
 
 
 def check_motion(rec: dict[str, Any], use_trinity: bool = False, top_k: int = 3) -> dict[str, Any]:
-    model_file = MODELS_DIR / ("relink-trinity-3in1.rmnet" if use_trinity else "relink-motion-anomaly.rmnet")
+    fname = "relink-trinity-3in1.rmnet" if use_trinity else "relink-motion-anomaly.rmnet"
+    model_file, source = resolve_model_path(fname)
     net = RmNet.load(model_file)
     t0 = time.perf_counter()
     vec = extract_motion_features(rec)
@@ -116,6 +129,7 @@ def check_motion(rec: dict[str, Any], use_trinity: bool = False, top_k: int = 3)
     top_fields = sorted(enumerate(errs), key=lambda kv: kv[1], reverse=True)[:top_k]
     return {
         "model": net.name,
+        "source": source,
         "params": net.param_count,
         "latency_ms": round(dt_ms, 2),
         "anomaly": anomaly,
@@ -135,7 +149,7 @@ def cmd_ml_info(args: argparse.Namespace) -> int:
         print(json.dumps({"models": rows}, ensure_ascii=False, indent=2))
         return 0
     for r in rows:
-        print(f"{r['file']:30s} task={r['task']:15s} params={r['params']:6d} size={r['bytes']:6d} B ({r['quant']}, {r['stage']})")
+        print(f"{r['file']:30s} task={r['task']:15s} params={r['params']:6d} size={r['bytes']:6d} B ({r['quant']}, {r['source']}, {r['stage']})")
     return 0
 
 
@@ -188,3 +202,42 @@ def cmd_ml_check_motion(args: argparse.Namespace) -> int:
     for f in res["top_fields"]:
         print(f"  {f['field']:24s} sq_err={f['sq_err']}")
     return 1 if res["anomaly"] else 0
+
+
+def cmd_ml_feedback(args: argparse.Namespace) -> int:
+    if args.kind == "log":
+        if not args.label:
+            print(f"Error: --label is required for log feedback. Choices: {', '.join(VALID_LOG_LABELS)}")
+            return 2
+        text = Path(args.file).read_text(encoding="utf-8", errors="ignore")
+        res = record_log_feedback(text, args.label, note=args.note or "")
+    else:
+        rec = json.loads(Path(args.file).read_text(encoding="utf-8"))
+        res = record_motion_feedback(rec, is_normal=not bool(args.anomaly), note=args.note or "")
+    if getattr(args, "json", False):
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(f"Recorded {res['recorded']} feedback -> {res['feedback_file']}")
+    return 0
+
+
+def cmd_ml_adapt(args: argparse.Namespace) -> int:
+    res = adapt_personal_models(steps=args.steps, lr=args.lr)
+    if getattr(args, "json", False):
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        if not res["updated"]:
+            print(res.get("message", "No personal models updated."))
+        else:
+            for u in res["updated"]:
+                print(f"Adapted personal {u['model']} ({u['samples']} feedback samples) -> {u['path']}")
+    return 0
+
+
+def cmd_ml_reset(args: argparse.Namespace) -> int:
+    res = reset_personal_models(clear_feedback=bool(args.clear_feedback))
+    if getattr(args, "json", False):
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(f"Reset personal ML models in {res['user_dir']}: removed={res['removed']}")
+    return 0

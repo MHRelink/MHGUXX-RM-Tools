@@ -2270,6 +2270,26 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="JSON output")
     p.set_defaults(func=ml_runner.cmd_ml_check_motion)
 
+    p = mlsub.add_parser("feedback", help="record a user-verified log or motion sample into local feedback.jsonl")
+    p.add_argument("kind", choices=("log", "motion"), help="feedback domain")
+    p.add_argument("file", metavar="FILE", help="path to log.txt or motion.json")
+    p.add_argument("--label", default=None, help="correct log class id (for kind=log)")
+    p.add_argument("--anomaly", action="store_true", help="mark motion sample as anomaly (default: normal)")
+    p.add_argument("--note", default="", help="optional short note")
+    p.add_argument("--json", action="store_true", help="JSON output")
+    p.set_defaults(func=ml_runner.cmd_ml_feedback)
+
+    p = mlsub.add_parser("adapt", help="incrementally adapt personal .rmnet models from local feedback.jsonl")
+    p.add_argument("--steps", type=int, default=35, help="adaptation steps (default: 35)")
+    p.add_argument("--lr", type=float, default=1.5e-3, help="adaptation learning rate (default: 1.5e-3)")
+    p.add_argument("--json", action="store_true", help="JSON output")
+    p.set_defaults(func=ml_runner.cmd_ml_adapt)
+
+    p = mlsub.add_parser("reset", help="remove personal adapted .rmnet overrides and revert to factory weights")
+    p.add_argument("--clear-feedback", action="store_true", help="also delete local feedback.jsonl")
+    p.add_argument("--json", action="store_true", help="JSON output")
+    p.set_defaults(func=ml_runner.cmd_ml_reset)
+
     from .ai import runner as ai_runner
 
     ai_p = sub.add_parser(

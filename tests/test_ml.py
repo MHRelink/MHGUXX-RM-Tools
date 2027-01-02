@@ -102,6 +102,55 @@ class TestMicroMLSuite(unittest.TestCase):
             out = json.loads(buf2.getvalue())
             self.assertEqual(out["predictions"][0]["id"], "handshake_blocked")
 
+    def test_personal_feedback_adapt_and_reset(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            old_home = os.environ.get("RMTOOL_ML_HOME")
+            os.environ["RMTOOL_ML_HOME"] = str(tdp / "ml_home")
+            try:
+                log_p = tdp / "custom_err.txt"
+                log_p.write_text("[custom-mod] mysterious plugin error code Z99\n", encoding="utf-8")
+                mot_p = tdp / "custom_move.json"
+                mot_p.write_text(json.dumps({"duration_frames": 48, "motion_value": 55, "hitbox_radius_max": 140}), encoding="utf-8")
+
+                # Record feedback for both log and motion
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli.main(["ml", "feedback", "log", str(log_p), "--label", "audio_or_effects_error", "--json"])
+                self.assertEqual(rc, 0)
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli.main(["ml", "feedback", "motion", str(mot_p), "--json"])
+                self.assertEqual(rc, 0)
+
+                # Adapt personal models
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli.main(["ml", "adapt", "--steps", "25", "--json"])
+                self.assertEqual(rc, 0)
+                ad = json.loads(buf.getvalue())
+                self.assertEqual(len(ad["updated"]), 2)
+
+                # Diagnose now uses personal model and learns user's feedback label
+                res = diagnose_log(log_p.read_text(encoding="utf-8"), use_trinity=False)
+                self.assertEqual(res["source"], "personal")
+                self.assertEqual(res["predictions"][0]["id"], "audio_or_effects_error")
+
+                # Reset reverts cleanly to factory weights
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli.main(["ml", "reset", "--clear-feedback", "--json"])
+                self.assertEqual(rc, 0)
+                res2 = diagnose_log(log_p.read_text(encoding="utf-8"), use_trinity=False)
+                self.assertEqual(res2["source"], "factory")
+            finally:
+                if old_home is None:
+                    os.environ.pop("RMTOOL_ML_HOME", None)
+                else:
+                    os.environ["RMTOOL_ML_HOME"] = old_home
+
 
 if __name__ == "__main__":
     unittest.main()
