@@ -53,7 +53,7 @@ manifest|config|call`, plus additive `new --json`, `content new --json`, `pack -
 # environment + registry
 python3 -B -m rmtool doctor --json
 python3 -B -m rmtool agent manifest --json > manifest.json
-python3 -B -m rmtool agent manifest            # human table: 28 tools (20 read-only, 8 write)
+python3 -B -m rmtool agent manifest            # human table: 29 tools (21 read-only, 8 write)
 
 # machine-specific MCP client entry (absolute --root/--relink paths, current Python)
 python3 -B -m rmtool agent config --root /path/to/workspace --relink /path/to/MHGUXX-Relink
@@ -165,7 +165,7 @@ exercise the same JSON-RPC handshake the client sends (`initialize` → `notific
 ### Cursor
 
 Cursor uses the same `mcpServers` format in `.cursor/mcp.json` (project) or `~/.cursor/mcp.json`
-(global). Paste the `agent config` output; Cursor lists the 28 tools under the `mhgu-rm-tools`
+(global). Paste the `agent config` output; Cursor lists the 29 tools under the `mhgu-rm-tools`
 server and prompts for approval per tool call depending on your Cursor settings. Read-only tools
 are safe to auto-approve; keep write tools behind manual approval.
 
@@ -255,7 +255,7 @@ is a complete stdlib example (spawn, handshake, framing, `tools/list`, `tools/ca
   not require `initialize` before other methods, but clients should send it first as usual.
 - **Capabilities**: `{"tools": {"listChanged": false}}`. No resources/prompts/logging/sampling/
   elicitation/completions capabilities and no server-initiated requests or notifications.
-  `tools/list` returns all 28 tools in one page (no cursor/pagination; `listChanged=false`).
+  `tools/list` returns all 29 tools in one page (no cursor/pagination; `listChanged=false`).
 - **Methods**:
 
   | Method | Result |
@@ -263,7 +263,7 @@ is a complete stdlib example (spawn, handshake, framing, `tools/list`, `tools/ca
   | `initialize` | `{protocolVersion, capabilities:{tools:{listChanged:false}}, serverInfo:{name:"mhgu-rm-tools", title:"MHGUXX-RM-Tools", version:"0.1.0"}, instructions}` |
   | `notifications/initialized` | notification → no response (any notification method is ignored) |
   | `ping` | `{}` |
-  | `tools/list` | `{tools:[{name, title, description, inputSchema, annotations}]}` (all 28; write tools are listed even without `--allow-write`, calling them is denied) |
+  | `tools/list` | `{tools:[{name, title, description, inputSchema, annotations}]}` (all 29; write tools are listed even without `--allow-write`, calling them is denied) |
   | `tools/call` | `{content:[{type:"text", text}], structuredContent:<envelope>, isError:<bool>}` |
   | anything else (request) | JSON-RPC error `-32601 Method not found` |
   | anything else (notification) | ignored |
@@ -409,7 +409,7 @@ failures) — inspect `result.errors`/`result.ok`, then `agent call` exits 1. Ev
   raw stdout/stderr in the envelope are capped at 8000 characters, `content[0].text` at 200 000,
   `warnings` at 20 × 500. `structuredContent.result` is the full parsed JSON (e.g. a full
   `catalog` can be large — pass `sections` to keep it small).
-- What tools may touch: `inspect`/`check`/`audit`/`deps`/`load_plan`/`log_review`/`compat`/`universal`/`locale_report`/`coexist`/
+- What tools may touch: `inspect`/`check`/`audit`/`deps`/`load_plan`/`motion_review`/`log_review`/`compat`/`universal`/`locale_report`/`coexist`/
   `release_review` read the workspace and (for check/audit/release) run upstream SDK scripts from
   the trusted `--relink` checkout; `new`/`content_*`/`release`/`index`/`pack`/`install` write only
   inside the roots (plus `--out`/`--dest` confined as above); `ci_init` writes the workflow path
@@ -445,7 +445,7 @@ abbreviated. Authoritative schemas: `rmtool agent manifest --json` → `tools[].
 `--allow-write` for write tools. Non-`--json` `agent call` prints a human summary and pretty
 result.
 
-### Read-only tools (20)
+### Read-only tools (21)
 
 #### `doctor`
 
@@ -526,6 +526,10 @@ Load plan. **Args**: `mods` (required array of paths, min 1: mod dirs and/or a m
 **CLI**: `rmtool load-plan ROOT… --json` (note the CLI spelling `load-plan`; the tool name is
 `load_plan`). Read-only. `result`: `{ok, mods, aliases, edges, order, advisories, problems}`.
 Exit 0 ok, 1 blocking problems (`isError=false`), 2 fatal (bad root → stderr only).
+
+#### `motion_review`
+
+Read-only. Supply a local `trace` CSV and a numeric `slot`. Optional `baseline` takes another CSV. `window_ms` defaults to 400. See [motion review](MOTION-REVIEW.md) for sampling and coverage.
 
 #### `log_review`
 
@@ -813,7 +817,7 @@ missing Relink, bad args, existing target that is not a directory, etc. `dry_run
 | `policy denied: path outside allowed roots: <arg>='<value>' resolved to <abs> (allowed roots: …)` | The path is outside every `--root`. Use a path inside a root, or have the operator add `--root DIR` and restart the server. Relative paths resolve against the **first** root, not the server cwd. |
 | `policy denied: … ci_init default output …; pass out=... inside a --root` | `ci init` without `out` writes to the git repository root, which is above `--root`. Pass `out` inside a root or make the repository root a root. |
 | `--root is not an existing directory` / `only stdio` / `invalid choice` | Startup or usage error (exit 2, nothing on stdout): fix the option; roots must exist; only `--transport stdio` exists. |
-| JSON-RPC `-32602 Unknown tool: X` | Tool name typo; call `tools/list` or `rmtool agent manifest` (28 tools: 20 read-only + 8 write). |
+| JSON-RPC `-32602 Unknown tool: X` | Tool name typo; call `tools/list` or `rmtool agent manifest` (29 tools: 21 read-only + 8 write). |
 | JSON-RPC `-32602 Invalid arguments for X: …` | Argument schema violation: unknown property (`additionalProperties:false`), missing required property, wrong type/enum/pattern. `agent call` reports the same as a usage error (exit 2). |
 | JSON-RPC `-32601 Method not found: X` | Only `initialize`, `ping`, `tools/list`, `tools/call` are implemented (+ notifications ignored). Resources/prompts/logging/completion methods are not supported. |
 | JSON-RPC `-32700 Parse error` | Invalid JSON or framing mismatch. Default is newline-delimited JSON; if you send `Content-Length` frames the server mirrors that framing. Check for stray prints/banners on the stream you write to the server. |
@@ -839,7 +843,7 @@ serving; a framing error closes the stream after the `-32700` response.
 - **Local stdio only**: no HTTP/SSE/Streamable HTTP transport, no authentication, no OAuth, no
   multi-user session isolation. Run one server process per client/workspace (or use multiple
   `mcpServers` entries with different `--root`/`--allow-write`).
-- **No arbitrary filesystem or shell tool**: only the 28 registered tools; no "run command",
+- **No arbitrary filesystem or shell tool**: only the 29 registered tools; no "run command",
   "read any file" or "write any file" tool. Reads/writes happen only through tool semantics,
   confined to `--root`. (`--args-file` in `agent call` is a CLI-side convenience, not an MCP
   tool argument.)
@@ -871,7 +875,7 @@ serving; a framing error closes the stream after the `-32700` response.
   `examples/agent/mcp_client.py --self-check`. See the DeepSeek Harness notes above for the
   60 s default client timeout.
 - **Read-only commands stay read-only**: `release_review` never writes; `check`/`audit`/`inspect`/
-  `deps`/`load_plan`/`log_review`/`compat`/`universal`/`locale_report`/`coexist`/`list`/`templates`/`catalog`/`api` never write.
+  `deps`/`load_plan`/`motion_review`/`log_review`/`compat`/`universal`/`locale_report`/`coexist`/`list`/`templates`/`catalog`/`api` never write.
 
 ## Additive CLI changes and compatibility
 

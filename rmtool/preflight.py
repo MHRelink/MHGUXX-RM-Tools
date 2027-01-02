@@ -23,6 +23,14 @@ def add_parsers(sub):
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=compat)
 
+    p = sub.add_parser("motion-review", help="measure XZ drift in a recorded motion slot")
+    p.add_argument("trace", type=Path)
+    p.add_argument("--slot", required=True, type=lambda value: int(value, 0))
+    p.add_argument("--window-ms", type=int, default=400)
+    p.add_argument("--baseline", type=Path)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=motion)
+
     p = sub.add_parser("log-review", help="triage one Relink runtime log locally")
     p.add_argument("log", type=Path)
     p.add_argument("--baseline", type=Path, metavar="LOG",
@@ -227,3 +235,20 @@ def run(args):
             else:
                 print(f"{key}: {value}")
     return int(bool(report["problems"]))
+
+def motion(args):
+    import csv
+    from .motion_review import compare
+    try:
+        report = compare(args.trace, args.slot, args.window_ms, args.baseline)
+    except (OSError, ValueError, csv.Error) as exc:
+        return error(args, exc)
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False))
+    else:
+        for key in ("current", "baseline"):
+            if key in report:
+                data = report[key]
+                print(key, "segments", len(data["segments"]), "covered", data["covered"],
+                      "early exits", data["early_exits"], "median peak", data["median_peak"])
+    return 0

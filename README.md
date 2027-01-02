@@ -28,6 +28,7 @@ Python 3.9+ 标准库，Linux 与 Windows 通用；需要 `cryptography` 的功�
 - **打包、发布与分发**：`pack keygen`、签名/验签、`release`（审核清单、`.rmod`、确定性 `.zip` 归档、`SHA256SUMS`、索引与签名）、`index` / `index-verify`、`install`（安全安装到 `runtime_mods`）和 `ci init`（生成作者 GitHub Actions 工作流）。
 - **移植工具统一入口**：`ports` 只读发现并调用 [MHGUXX-Monster-Ports](https://github.com/MHRelink/MHGUXX-Monster-Ports) 的现成移植/登记/渲染脚本，不复制其代码。
 - **运行日志**：用 `log-review mixed.log --baseline solo.log` 或只读 MCP 工具 `log_review` 核对加载后的回调失败，见[混装验证流程](docs/AUTHORING.md)。
+- **动作轨迹**：用 `motion-review` 或只读 MCP 工具 `motion_review` 对比动作位移峰值和提前切出次数，见[轨迹复核](docs/MOTION-REVIEW.md)。
 - **只读 MCP 检查**可用 `compat` 查询指定模块的团队登记，用 `universal` 校验双端暂存目录和必需资源。服务端通过 `MHGUXX_COMPAT` 指定可信仓库的绝对路径。[参数与示例](docs/AGENT-INTEGRATION.md#compat)
 - **共存检查**：`coexist` 只读扫描 RM 模组与旧 Forge 产物，给出混装提示。
 - **AI Agent 接入**：`rmtool mcp`（MCP stdio 服务器，默认只读，写入需显式 `--allow-write`）、`agent manifest/config/call`，支持 Codex（`rmtool agent config --format codex` 输出 TOML）、Claude、Cursor 等客户端；详见 [docs/AGENT-INTEGRATION.md](docs/AGENT-INTEGRATION.md)。

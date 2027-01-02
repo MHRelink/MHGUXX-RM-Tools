@@ -42,7 +42,7 @@ TMP_ROOT.mkdir(parents=True, exist_ok=True)
 CLIENT = REPO / "examples" / "agent" / "mcp_client.py"
 
 EXPECTED_READ_ONLY = (
-    "doctor", "info", "catalog", "api", "check", "inspect", "audit", "explain", "deps", "load_plan", "log_review", "compat", "universal",
+    "doctor", "info", "catalog", "api", "check", "inspect", "audit", "explain", "deps", "load_plan", "motion_review", "log_review", "compat", "universal",
     "locale_report", "templates", "presets", "release_review", "index_verify", "coexist", "list",
 )
 EXPECTED_WRITE = ("new", "content_new", "content_batch", "release", "index", "ci_init", "pack", "install")
@@ -586,7 +586,7 @@ class ManifestConfigTest(AgentTestCase):
         self.assertEqual(safety["timeout_seconds"]["default"], agent_mod.DEFAULT_TIMEOUT)
         self.assertEqual(safety["read_only_tools"], list(EXPECTED_READ_ONLY))
         self.assertEqual(safety["write_tools"], list(EXPECTED_WRITE))
-        self.assertEqual(len(safety["read_only_tools"]) + len(safety["write_tools"]), 28)
+        self.assertEqual(len(safety["read_only_tools"]) + len(safety["write_tools"]), 29)
 
         tools = manifest["tools"]
         self.assertEqual([row["name"] for row in tools], list(EXPECTED_TOOLS))
@@ -633,7 +633,7 @@ class ManifestConfigTest(AgentTestCase):
         code, out, err = run_cli(["agent", "manifest"])
         self.assertEqual(code, 0, err)
         self.assertIn("rmtool-agent-manifest/1", out)
-        self.assertIn("tools: 28 (20 read-only, 8 write)", out)
+        self.assertIn("tools: 29 (21 read-only, 8 write)", out)
         self.assertIn("safety: read-only by default", out)
         for name in EXPECTED_TOOLS:
             self.assertIn(name, out)
@@ -645,7 +645,7 @@ class ManifestConfigTest(AgentTestCase):
         self.assertEqual(proc.stderr, "")
         manifest = json.loads(proc.stdout)
         self.assertEqual(manifest["schema"], "rmtool-agent-manifest/1")
-        self.assertEqual(len(manifest["tools"]), 28)
+        self.assertEqual(len(manifest["tools"]), 29)
 
     def test_agent_without_action_prints_help(self) -> None:
         code, out, err = run_cli(["agent"])
@@ -1848,7 +1848,7 @@ class MCPProtocolTest(AgentTestCase):
         response = session.request("tools/list", {})
         tools = response["result"]["tools"]
         self.assertEqual([tool["name"] for tool in tools], list(EXPECTED_TOOLS))
-        self.assertEqual(len(tools), 28)
+        self.assertEqual(len(tools), 29)
         for tool in tools:
             row = by_name[tool["name"]]
             self.assertEqual(tool["inputSchema"], row["inputSchema"], tool["name"])
@@ -1877,6 +1877,17 @@ class MCPProtocolTest(AgentTestCase):
         # content[0].text is the pretty JSON envelope for normal results.
         self.assertEqual(json.loads(result["content"][0]["text"]), envelope)
         self.assertIn('\n  "tool": "presets"', result["content"][0]["text"])
+
+    def test_motion_review_confines_both_inputs(self):
+        session = self._session()
+        session.initialize()
+        sample = "trial,time,slot,x,z\n1,10:00:00.000,42,0,0\n1,10:00:00.100,42,3,4\n"
+        (self.root / "path.csv").write_text(sample, encoding="utf-8")
+        args = dict(trace="path.csv", baseline="path.csv", slot=42, window_ms=100)
+        result = session.tools_call("motion_review", args)
+        self.assertEqual(result["structuredContent"]["result"]["current"]["median_peak"], 5)
+        for key in ("trace", "baseline"):
+            self.assertTrue(session.tools_call("motion_review", {**args, key: "../other.csv"})["isError"])
 
     def test_read_only_log_review_compares_and_confines_both_paths(self) -> None:
         session = self._session()
@@ -2107,7 +2118,7 @@ class MCPProtocolTest(AgentTestCase):
         self.assertEqual(init["protocolVersion"], "2025-06-18")
         # Framed tools/list + framed tools/call: responses are Content-Length framed.
         response = session.request("tools/list", {}, framed=True)
-        self.assertEqual(len(response["result"]["tools"]), 28)
+        self.assertEqual(len(response["result"]["tools"]), 29)
         result = session.tools_call("presets", {"id": "workflow-explain"}, framed=True)
         self.assertIs(result["isError"], False)
         self.assertEqual(result["structuredContent"]["result"]["preset"]["id"], "workflow-explain")
@@ -2285,7 +2296,7 @@ class ExampleClientTest(AgentTestCase):
         payload = json.loads(proc.stdout)
         self.assertEqual(payload["server"]["name"], "mhgu-rm-tools")
         self.assertEqual(payload["protocolVersion"], "2025-06-18")
-        self.assertEqual(len(payload["tools"]), 28)
+        self.assertEqual(len(payload["tools"]), 29)
         self.assertEqual(payload["call"]["name"], "presets")
         self.assertIs(payload["call"]["isError"], False)
         self.assertIs(payload["call"]["envelope"]["ok"], True)
