@@ -32,7 +32,10 @@ def cmd_ai_train(args: argparse.Namespace) -> int:
         args.out,
         samples=args.samples,
         epochs=args.epochs,
+        lr=args.lr,
         trace_path=args.traces,
+        trace_weight=args.trace_weight,
+        resume_path=args.resume,
         seed=args.seed,
     )
     if getattr(args, "json", False):

@@ -96,6 +96,52 @@ class TestMonsterAITrainer(unittest.TestCase):
                 out = subprocess.run([str(exe)], capture_output=True, text=True, check=True)
                 self.assertTrue(out.stdout.strip())
 
+    def test_csv_pure_traces_and_resume_finetune(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            spec_p = tdp / "spec.json"
+            csv_p = tdp / "fights.csv"
+            brain1 = tdp / "v1.rmnet"
+            brain2 = tdp / "v2.rmnet"
+
+            spec_p.write_text(json.dumps(default_ai_spec("csv-wyvern", "CSV Wyvern")), encoding="utf-8")
+            csv_rows = [
+                "distance,angle_deg,hp_ratio,enraged,move_id",
+                "160,5,0.9,false,bite",
+                "200,15,0.85,false,bite",
+                "260,120,0.8,false,tail_spin",
+                "950,8,0.6,true,charge",
+                "1100,12,0.5,true,fireball",
+                "400,10,0.15,true,nova",
+            ]
+            csv_p.write_text("\n".join(csv_rows) + "\n", encoding="utf-8")
+
+            # Train from scratch on pure CSV (--samples 0) with custom --hidden 48,24
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.main([
+                    "ai", "train", str(spec_p), "-o", str(brain1),
+                    "--traces", str(csv_p), "--trace-weight", "10", "--samples", "0",
+                    "--hidden", "48,24", "--epochs", "20", "--json",
+                ])
+            self.assertEqual(rc, 0)
+            r1 = json.loads(buf.getvalue())
+            self.assertFalse(r1["resumed"])
+            self.assertEqual(r1["samples"], 60)
+
+            # Incremental fine-tuning with --resume
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = cli.main([
+                    "ai", "train", str(spec_p), "-o", str(brain2),
+                    "--resume", str(brain1), "--traces", str(csv_p),
+                    "--samples", "200", "--epochs", "15", "--lr", "0.001", "--json",
+                ])
+            self.assertEqual(rc2, 0)
+            r2 = json.loads(buf2.getvalue())
+            self.assertTrue(r2["resumed"])
+            self.assertEqual(r2["params"], r1["params"])
+
     def test_pure_python_trainer_fallback(self) -> None:
         spec = default_ai_spec("pure-test", "Pure Test")
         xs, ys = sample_training_data(spec, n_samples=120, seed=7)
