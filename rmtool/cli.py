@@ -2270,6 +2270,47 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="JSON output")
     p.set_defaults(func=ml_runner.cmd_ml_check_motion)
 
+    from .ai import runner as ai_runner
+
+    ai_p = sub.add_parser(
+        "ai",
+        help="train, simulate, and export micro-neural Monster AI policies for RmMonsterHookV1 (event 43/44)",
+    )
+    ai_p.set_defaults(func=lambda _args, _parser=ai_p: (_parser.print_help(), 0)[1])
+    aisub = ai_p.add_subparsers(dest="ai_command", metavar="ACTION")
+
+    p = aisub.add_parser("init", help="generate a declarative Monster AI move/personality JSON template")
+    p.add_argument("--monster-id", default="custom-wyvern", help="monster identifier (default: custom-wyvern)")
+    p.add_argument("--name", default=None, help="human-readable monster name")
+    p.add_argument("-o", "--out", default="monster_ai.json", help="output JSON path (default: monster_ai.json)")
+    p.add_argument("--json", action="store_true", help="JSON output")
+    p.set_defaults(func=ai_runner.cmd_ai_init)
+
+    p = aisub.add_parser("train", help="train a compact INT8 .rmnet Monster AI brain from spec + optional combat traces")
+    p.add_argument("spec", metavar="SPEC_JSON", help="path to monster_ai.json")
+    p.add_argument("-o", "--out", default="monster_brain.rmnet", help="output .rmnet path")
+    p.add_argument("--traces", default=None, metavar="JSONL", help="optional JSONL combat traces for imitation learning")
+    p.add_argument("--hidden", default=None, help="override hidden layer sizes, e.g. 64,32 or 128,64")
+    p.add_argument("--samples", type=int, default=2400, help="synthetic state samples from spec (default: 2400)")
+    p.add_argument("--epochs", type=int, default=40, help="training epochs (default: 40)")
+    p.add_argument("--seed", type=int, default=42, help="RNG seed")
+    p.add_argument("--json", action="store_true", help="JSON output")
+    p.set_defaults(func=ai_runner.cmd_ai_train)
+
+    p = aisub.add_parser("sim", help="run offline combat sandbox probes and anti-spam diversity check on a .rmnet brain")
+    p.add_argument("brain", metavar="BRAIN_RMNET", help="path to trained monster_brain.rmnet")
+    p.add_argument("--steps", type=int, default=400, help="simulated combat turns (default: 400)")
+    p.add_argument("--seed", type=int, default=42, help="RNG seed")
+    p.add_argument("--json", action="store_true", help="JSON output")
+    p.set_defaults(func=ai_runner.cmd_ai_sim)
+
+    p = aisub.add_parser("export", help="export a trained .rmnet brain as zero-dependency Lua or C99 header code")
+    p.add_argument("brain", metavar="BRAIN_RMNET", help="path to trained monster_brain.rmnet")
+    p.add_argument("--target", choices=("lua", "c"), required=True, help="export language (lua or c)")
+    p.add_argument("-o", "--out", required=True, help="output .lua or .h path")
+    p.add_argument("--json", action="store_true", help="JSON output")
+    p.set_defaults(func=ai_runner.cmd_ai_export)
+
     return parser
 
 
