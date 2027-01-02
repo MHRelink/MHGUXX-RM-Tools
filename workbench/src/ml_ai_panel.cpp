@@ -212,95 +212,135 @@ void MlAiPanel::draw(const BridgeOptions& opt, const char* (*tr)(const char*, co
         ImGui::EndTabItem();
     }
 
-    // Sub-tab 2: Monster AI Policy Trainer
+    // Sub-tab 2: Monster AI Policy Trainer (side-by-side: left controls, right live 2D visual combat sandbox)
     const ImGuiTabItemFlags ai_flags = ai_demo ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
     if (ImGui::BeginTabItem(tr("Monster AI Trainer (RmMonsterHookV1)", "怪物 AI 策略训练器"), nullptr, ai_flags)) {
-        ImGui::TextWrapped("%s", tr(
-            "Train compact INT8 neural policies for RmMonsterHookV1 (event 43/44) with zero RM API changes, test in the offline sandbox, and export standalone Lua or C99 code.",
-            "免改 RM API，离线训练轻量化 INT8 怪物 AI 策略（对接 RmMonsterHookV1 事件 43/44），在离线沙盒看各距离出招分布，并一键导出零依赖 Lua / C99 模组代码。"));
-        ImGui::Separator();
+        const float full_w = ImGui::GetContentRegionAvail().x;
+        const float full_h = std::max(380.0f, ImGui::GetContentRegionAvail().y - 4.0f);
+        const float left_w = std::min(370.0f, std::max(290.0f, full_w * 0.34f));
 
-        ImGui::InputText(tr("Monster ID", "怪物 ID"), &ai_monster_id);
-        ImGui::InputText(tr("Monster Name", "怪物名称"), &ai_monster_name);
-        ImGui::InputText(tr("Spec JSON", "招式性格表 JSON"), &ai_spec_path);
-        ImGui::SameLine();
-        if (ImGui::Button(tr("Init Template", "生成模板"))) {
-            json out;
-            int rc = 0;
-            std::string err;
-            if (run_rmtool_json(opt, {"ai", "init", "--monster-id", ai_monster_id, "--name", ai_monster_name, "-o", ai_spec_path, "--json"}, out, rc, err) && rc == 0) {
-                status = std::string(tr("Template written: ", "已生成模板: ")) + ai_spec_path;
-                status_is_error = false;
-            } else {
-                status = err;
-                status_is_error = true;
+        // Left column: Spec, Training, Traces/Resume, Export
+        ImGui::BeginChild("ai-left-controls", ImVec2(left_w, full_h), true);
+        {
+            ImGui::TextColored(ui::g_pal.accent, "%s", tr("Training & Export", "训练与代码导出"));
+            ImGui::Separator();
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::InputTextWithHint("##ai-mid", tr("Monster ID", "怪物 ID"), &ai_monster_id);
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::InputTextWithHint("##ai-mname", tr("Monster Name", "怪物名称"), &ai_monster_name);
+            ImGui::SetNextItemWidth(left_w - 110.0f);
+            ImGui::InputTextWithHint("##ai-spec", tr("Spec JSON", "招式表 JSON"), &ai_spec_path);
+            ImGui::SameLine();
+            if (ImGui::Button(tr("Init", "生成模板"))) {
+                json out;
+                int rc = 0;
+                std::string err;
+                if (run_rmtool_json(opt, {"ai", "init", "--monster-id", ai_monster_id, "--name", ai_monster_name, "-o", ai_spec_path, "--json"}, out, rc, err) && rc == 0) {
+                    status = std::string(tr("Template written: ", "已生成模板: ")) + ai_spec_path;
+                    status_is_error = false;
+                } else {
+                    status = err;
+                    status_is_error = true;
+                }
             }
-        }
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::InputTextWithHint("##ai-brain", tr("Brain .rmnet", "输出权重 .rmnet"), &ai_brain_path);
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::InputTextWithHint("##ai-hidden", tr("Hidden (64,32 / 128,64)", "隐藏层 (64,32 / 128,64)"), &ai_hidden);
+            ImGui::SetNextItemWidth(left_w * 0.44f);
+            ImGui::DragInt(tr("Samples", "采样"), &ai_samples, 50, 0, 20000);
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(left_w * 0.34f);
+            ImGui::DragInt(tr("Epochs", "轮数"), &ai_epochs, 1, 5, 200);
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::InputTextWithHint("##ai-traces", tr("Traces CSV/JSONL (optional)", "可选: 训练集 CSV/JSONL"), &ai_traces_path);
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::InputTextWithHint("##ai-resume", tr("Resume .rmnet (optional)", "可选: 增量续训 .rmnet"), &ai_resume_path);
 
-        ImGui::InputText(tr("Output Brain (.rmnet)", "输出大脑权重 (.rmnet)"), &ai_brain_path);
-        ImGui::InputTextWithHint(tr("Hidden Layers", "隐藏层宽度"), "64,32 or 128,64 or 256,128", &ai_hidden);
-        ImGui::DragInt(tr("Spec Samples (0=pure traces)", "规则采样数（0=纯外部集）"), &ai_samples, 50, 0, 20000);
-        ImGui::DragInt(tr("Epochs", "训练轮数"), &ai_epochs, 1, 5, 200);
-        ImGui::InputTextWithHint(tr("Traces (CSV/JSONL/JSON)", "自定义训练集 (CSV/JSONL)"), tr("Optional combat traces path...", "可选：实战/手工训练集路径..."), &ai_traces_path);
-        ImGui::InputTextWithHint(tr("Resume (.rmnet)", "增量微调底座 (.rmnet)"), tr("Optional existing brain to fine-tune...", "可选：已有 .rmnet 续训微调..."), &ai_resume_path);
+            if (ImGui::Button(tr("Train AI", "训练怪物 AI"), ImVec2(left_w * 0.45f, 0.0f))) {
+                std::vector<std::string> args = {
+                    "ai", "train", ai_spec_path, "-o", ai_brain_path,
+                    "--samples", std::to_string(ai_samples), "--epochs", std::to_string(ai_epochs), "--json",
+                };
+                if (!ai_hidden.empty() && ai_resume_path.empty()) {
+                    args.push_back("--hidden");
+                    args.push_back(ai_hidden);
+                }
+                if (!ai_traces_path.empty()) {
+                    args.push_back("--traces");
+                    args.push_back(ai_traces_path);
+                }
+                if (!ai_resume_path.empty()) {
+                    args.push_back("--resume");
+                    args.push_back(ai_resume_path);
+                }
+                json out;
+                int rc = 0;
+                std::string err;
+                if (run_rmtool_json(opt, args, out, rc, err) && rc == 0) {
+                    ai_train_json = std::move(out);
+                    status = tr("Monster AI trained!", "怪物 AI 训练完成！");
+                    status_is_error = false;
+                } else {
+                    status = err;
+                    status_is_error = true;
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button(tr("Run Sandbox", "运行战斗沙盒"), ImVec2(-1.0f, 0.0f))) {
+                json out;
+                int rc = 0;
+                std::string err;
+                if (run_rmtool_json(opt, {"ai", "sim", ai_brain_path, "--steps", "400", "--json"}, out, rc, err) && rc == 0) {
+                    ai_sim_json = std::move(out);
+                    status = tr("Sandbox simulation complete.", "离线战斗沙盒测试完成。");
+                    status_is_error = false;
+                } else {
+                    status = err;
+                    status_is_error = true;
+                }
+            }
 
-        if (ImGui::Button(tr("Train Monster AI", "开始训练怪物 AI"))) {
-            std::vector<std::string> args = {
-                "ai", "train", ai_spec_path, "-o", ai_brain_path,
-                "--samples", std::to_string(ai_samples), "--epochs", std::to_string(ai_epochs), "--json",
-            };
-            if (!ai_hidden.empty() && ai_resume_path.empty()) {
-                args.push_back("--hidden");
-                args.push_back(ai_hidden);
+            if (ai_train_json.contains("params")) {
+                ImGui::TextColored(ui::g_pal.ok, "params=%d | %d B | top1=%.1f%% | %.2fs",
+                                   ai_train_json.value("params", 0), ai_train_json.value("bytes", 0),
+                                   ai_train_json.value("i8_top1", 0.0) * 100.0, ai_train_json.value("elapsed_sec", 0.0));
             }
-            if (!ai_traces_path.empty()) {
-                args.push_back("--traces");
-                args.push_back(ai_traces_path);
-            }
-            if (!ai_resume_path.empty()) {
-                args.push_back("--resume");
-                args.push_back(ai_resume_path);
-            }
-            json out;
-            int rc = 0;
-            std::string err;
-            if (run_rmtool_json(opt, args, out, rc, err) && rc == 0) {
-                ai_train_json = std::move(out);
-                status = tr("Monster AI trained!", "怪物 AI 训练完成！");
-                status_is_error = false;
-            } else {
-                status = err;
-                status_is_error = true;
-            }
-        }
-        ImGui::SameLine();
-        if (ImGui::Button(tr("Run Offline Sandbox", "运行离线战斗沙盒"))) {
-            json out;
-            int rc = 0;
-            std::string err;
-            if (run_rmtool_json(opt, {"ai", "sim", ai_brain_path, "--steps", "400", "--json"}, out, rc, err) && rc == 0) {
-                ai_sim_json = std::move(out);
-                status = tr("Sandbox simulation complete.", "离线战斗沙盒测试完成。");
-                status_is_error = false;
-            } else {
-                status = err;
-                status_is_error = true;
-            }
-        }
 
-        if (ai_train_json.contains("params")) {
-            ImGui::TextColored(ui::g_pal.ok, "params=%d | size=%d B | val_top1=%.1f%% | i8_top1=%.1f%% | %.2fs (%s)",
-                               ai_train_json.value("params", 0), ai_train_json.value("bytes", 0),
-                               ai_train_json.value("val_top1", 0.0) * 100.0, ai_train_json.value("i8_top1", 0.0) * 100.0,
-                               ai_train_json.value("elapsed_sec", 0.0), ai_train_json.value("backend", "").c_str());
-        }
-
-        if (ai_sim_json.contains("scenarios")) {
             ImGui::Spacing();
             ImGui::Separator();
-            ImGui::TextColored(ui::g_pal.accent, "%s", tr("Visual Combat Sandbox Arena", "可视化离线战斗沙盒竞技场"));
+            ImGui::TextUnformatted(tr("Export Mod Code (RmMonsterHookV1)", "导出模组代码 (事件 43/44)"));
+            const char* targets[] = {"Lua (.lua)", "C99 Header (.h)"};
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::Combo("##ai-exp-tgt", &ai_export_target, targets, 2);
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::InputText("##ai-export-path", &ai_export_path);
+            if (ImGui::Button(tr("Export Code", "一键导出模组代码"), ImVec2(-1.0f, 0.0f))) {
+                json out;
+                int rc = 0;
+                std::string err;
+                const std::string tgt = ai_export_target == 0 ? "lua" : "c";
+                if (run_rmtool_json(opt, {"ai", "export", ai_brain_path, "--target", tgt, "-o", ai_export_path, "--json"}, out, rc, err) && rc == 0) {
+                    status = std::string(tr("Exported code: ", "已导出模组代码: ")) + ai_export_path;
+                    status_is_error = false;
+                } else {
+                    status = err;
+                    status_is_error = true;
+                }
+            }
+        }
+        ImGui::EndChild();
 
-            // Playback controls + diversity/anti-spam badges
+        ImGui::SameLine();
+
+        // Right column: Full-height Visual Combat Sandbox Arena + Stats
+        ImGui::BeginChild("ai-right-sandbox", ImVec2(0.0f, full_h), true);
+        if (!ai_sim_json.contains("scenarios")) {
+            ui::empty_state(tr("Combat Sandbox Idle", "离线战斗沙盒尚未运行"),
+                            tr("Click 'Train AI' then 'Run Sandbox' on the left to watch live 2D combat telegraphs and move distributions.",
+                               "点击左侧「训练怪物 AI」再点「运行战斗沙盒」，即可在此查看 2D 俯视战斗竞技场、实时招式预警与出招占比。"));
+        } else {
+            ImGui::TextColored(ui::g_pal.accent, "%s", tr("Visual Combat Sandbox Arena", "可视化离线战斗沙盒竞技场"));
             const auto& timeline = ai_sim_json.contains("timeline") && ai_sim_json["timeline"].is_array()
                                        ? ai_sim_json["timeline"]
                                        : json::array();
@@ -320,17 +360,16 @@ void MlAiPanel::draw(const BridgeOptions& opt, const char* (*tr)(const char*, co
                 if (sim_playing) sim_manual_hunter = false;
             }
             ImGui::SameLine();
-            ImGui::Checkbox(tr("Drag Hunter", "手动拖动猎人"), &sim_manual_hunter);
+            ImGui::Checkbox(tr("Drag Hunter", "拖动猎人"), &sim_manual_hunter);
             ImGui::SameLine();
-            ImGui::SetNextItemWidth(110.0f);
-            ImGui::SliderFloat(tr("Speed", "倍速"), &sim_speed_hz, 0.4f, 5.0f, "%.1f Hz");
+            ImGui::SetNextItemWidth(95.0f);
+            ImGui::SliderFloat(tr("Hz", "倍速"), &sim_speed_hz, 0.4f, 5.0f, "%.1f");
             if (n_turns > 0) {
                 ImGui::SameLine();
-                ImGui::SetNextItemWidth(160.0f);
+                ImGui::SetNextItemWidth(130.0f);
                 ImGui::SliderInt(tr("Turn", "回合"), &sim_turn_idx, 0, n_turns - 1);
             }
 
-            // Pick active turn info (from timeline or manual hunter drag)
             float cur_dist = sim_hunter_dist;
             float cur_ang = sim_hunter_angle;
             float cur_hp = 0.75f;
@@ -338,7 +377,6 @@ void MlAiPanel::draw(const BridgeOptions& opt, const char* (*tr)(const char*, co
             bool cur_fatigued = false;
             bool cur_heal = false;
             std::string cur_move = "bite";
-            std::string cur_move_name = "bite";
             int cur_action_id = 0;
             bool cur_big = false;
             float cur_prob = 0.0f;
@@ -351,29 +389,27 @@ void MlAiPanel::draw(const BridgeOptions& opt, const char* (*tr)(const char*, co
                 cur_fatigued = t.value("fatigued", false);
                 cur_heal = t.value("hunter_healing", false);
                 cur_move = t.value("move_id", "");
-                cur_move_name = t.value("move_name", cur_move);
                 cur_action_id = t.value("action_id", 0);
                 cur_big = t.value("big_move", false);
                 cur_prob = t.value("prob", 0.0f);
             } else if (sim_manual_hunter && !ai_sim_json["scenarios"].empty()) {
-                // Map dragged hunter polar coords to nearest canonical scenario for instant visual feedback
                 const int sc_idx = cur_dist < 380.0f ? (std::fabs(cur_ang) > 65.0f ? 1 : 0)
                                  : (cur_dist > 850.0f ? 3 : 2);
                 const auto& sc = ai_sim_json["scenarios"][std::min<size_t>(sc_idx, ai_sim_json["scenarios"].size() - 1)];
                 if (sc.contains("top_moves") && !sc["top_moves"].empty()) {
                     const auto& tm = sc["top_moves"][0];
                     cur_move = tm.value("id", "");
-                    cur_move_name = tm.value("name", cur_move);
                     cur_action_id = tm.value("action_id", 0);
                     cur_prob = tm.value("prob", 0.0f);
                     cur_big = (cur_move == "nova" || cur_move == "roar");
                 }
             }
 
-            // Two-column layout: Left = 2D Top-Down Arena Canvas, Right = Move Usage & Scenario Bars
-            const float avail_w = ImGui::GetContentRegionAvail().x;
-            const float arena_sz = std::min(320.0f, std::max(240.0f, avail_w * 0.42f));
-            ImGui::BeginChild("ai-arena-canvas", ImVec2(arena_sz, arena_sz), true, ImGuiWindowFlags_NoScrollbar);
+            const float right_avail_w = ImGui::GetContentRegionAvail().x;
+            const float right_avail_h = std::max(260.0f, ImGui::GetContentRegionAvail().y - 4.0f);
+            const float arena_w = std::min(right_avail_h, std::max(250.0f, right_avail_w * 0.52f));
+
+            ImGui::BeginChild("ai-arena-canvas", ImVec2(arena_w, right_avail_h), true, ImGuiWindowFlags_NoScrollbar);
             {
                 const ImVec2 p0 = ImGui::GetCursorScreenPos();
                 const ImVec2 sz = ImGui::GetContentRegionAvail();
@@ -381,7 +417,7 @@ void MlAiPanel::draw(const BridgeOptions& opt, const char* (*tr)(const char*, co
                 dl->AddRectFilled(p0, ImVec2(p0.x + sz.x, p0.y + sz.y), IM_COL32(16, 20, 27, 255), 6.0f);
                 const float cx = p0.x + sz.x * 0.5f;
                 const float cy = p0.y + sz.y * 0.5f;
-                const float max_r = std::min(sz.x, sz.y) * 0.45f;
+                const float max_r = std::min(sz.x, sz.y) * 0.43f;
                 const float px_per_cm = max_r / 1400.0f;
 
                 ImGui::InvisibleButton("##arena-hit", sz);
@@ -390,83 +426,73 @@ void MlAiPanel::draw(const BridgeOptions& opt, const char* (*tr)(const char*, co
                     sim_playing = false;
                     const ImVec2 mp = ImGui::GetIO().MousePos;
                     const float dx = mp.x - cx;
-                    const float dy = -(mp.y - cy);  // up = monster forward (+Y in top-down)
+                    const float dy = -(mp.y - cy);
                     sim_hunter_dist = std::clamp(std::sqrt(dx * dx + dy * dy) / px_per_cm, 40.0f, 1380.0f);
                     sim_hunter_angle = std::atan2(dx, dy) * 180.0f / 3.14159265f;
                     cur_dist = sim_hunter_dist;
                     cur_ang = sim_hunter_angle;
                 }
 
-                // Concentric range rings (350, 700, 1050, 1400 cm)
                 const float rings[4] = {350.0f, 700.0f, 1050.0f, 1400.0f};
                 for (int ri = 0; ri < 4; ++ri) {
-                    const float rr = rings[ri] * px_per_cm;
-                    dl->AddCircle(ImVec2(cx, cy), rr, IM_COL32(60, 74, 92, 120), 48, 1.0f);
+                    dl->AddCircle(ImVec2(cx, cy), rings[ri] * px_per_cm, IM_COL32(60, 74, 92, 135), 48, 1.0f);
                 }
-                // Crosshair + forward vector
-                dl->AddLine(ImVec2(cx - max_r, cy), ImVec2(cx + max_r, cy), IM_COL32(55, 65, 80, 90));
-                dl->AddLine(ImVec2(cx, cy - max_r), ImVec2(cx, cy + max_r), IM_COL32(55, 65, 80, 90));
+                dl->AddLine(ImVec2(cx - max_r, cy), ImVec2(cx + max_r, cy), IM_COL32(55, 65, 80, 95));
+                dl->AddLine(ImVec2(cx, cy - max_r), ImVec2(cx, cy + max_r), IM_COL32(55, 65, 80, 95));
 
-                // Attack telegraph overlay based on chosen move!
                 const float ang_rad = cur_ang * 3.14159265f / 180.0f;
                 const float hx = cx + std::sin(ang_rad) * (cur_dist * px_per_cm);
                 const float hy = cy - std::cos(ang_rad) * (cur_dist * px_per_cm);
                 if (cur_big || cur_move == "nova" || cur_move == "roar") {
-                    dl->AddCircleFilled(ImVec2(cx, cy), 650.0f * px_per_cm, IM_COL32(255, 95, 60, 48), 40);
-                    dl->AddCircle(ImVec2(cx, cy), 650.0f * px_per_cm, IM_COL32(255, 130, 75, 200), 40, 2.0f);
+                    dl->AddCircleFilled(ImVec2(cx, cy), 650.0f * px_per_cm, IM_COL32(255, 95, 60, 52), 40);
+                    dl->AddCircle(ImVec2(cx, cy), 650.0f * px_per_cm, IM_COL32(255, 130, 75, 220), 40, 2.2f);
                 } else if (cur_move == "tail_spin") {
-                    dl->AddCircleFilled(ImVec2(cx, cy), 500.0f * px_per_cm, IM_COL32(245, 185, 65, 52), 40);
-                    dl->AddCircle(ImVec2(cx, cy), 500.0f * px_per_cm, IM_COL32(245, 198, 72, 200), 40, 2.0f);
+                    dl->AddCircleFilled(ImVec2(cx, cy), 520.0f * px_per_cm, IM_COL32(245, 185, 65, 58), 40);
+                    dl->AddCircle(ImVec2(cx, cy), 520.0f * px_per_cm, IM_COL32(245, 198, 72, 220), 40, 2.2f);
                 } else if (cur_move == "charge" || cur_move == "fireball") {
-                    const ImU32 lc = cur_move == "fireball" ? IM_COL32(255, 120, 50, 210) : IM_COL32(240, 80, 110, 210);
-                    dl->AddLine(ImVec2(cx, cy), ImVec2(hx, hy), lc, 4.0f);
-                    dl->AddCircleFilled(ImVec2(hx, hy), 14.0f, IM_COL32(255, 120, 60, 75), 20);
+                    const ImU32 lc = cur_move == "fireball" ? IM_COL32(255, 120, 50, 230) : IM_COL32(240, 80, 110, 230);
+                    dl->AddLine(ImVec2(cx, cy), ImVec2(hx, hy), lc, 4.5f);
+                    dl->AddCircleFilled(ImVec2(hx, hy), 16.0f, IM_COL32(255, 120, 60, 85), 20);
                 } else {
-                    // Forward melee cone
                     dl->AddTriangleFilled(ImVec2(cx, cy),
-                                          ImVec2(cx - 200.0f * px_per_cm, cy - 380.0f * px_per_cm),
-                                          ImVec2(cx + 200.0f * px_per_cm, cy - 380.0f * px_per_cm),
-                                          IM_COL32(110, 195, 255, 55));
+                                          ImVec2(cx - 220.0f * px_per_cm, cy - 420.0f * px_per_cm),
+                                          ImVec2(cx + 220.0f * px_per_cm, cy - 420.0f * px_per_cm),
+                                          IM_COL32(110, 195, 255, 65));
                 }
 
-                // Monster icon at center (amber when enraged, slate when fatigued, teal normal)
                 const ImU32 mcol = cur_enraged ? IM_COL32(245, 92, 72, 255)
                                  : (cur_fatigued ? IM_COL32(140, 155, 175, 255) : IM_COL32(85, 205, 175, 255));
-                dl->AddCircleFilled(ImVec2(cx, cy), 13.0f, mcol, 24);
-                dl->AddTriangleFilled(ImVec2(cx, cy - 22.0f), ImVec2(cx - 7.0f, cy - 11.0f), ImVec2(cx + 7.0f, cy - 11.0f), mcol);
+                dl->AddCircleFilled(ImVec2(cx, cy), 14.0f, mcol, 24);
+                dl->AddTriangleFilled(ImVec2(cx, cy - 24.0f), ImVec2(cx - 8.0f, cy - 12.0f), ImVec2(cx + 8.0f, cy - 12.0f), mcol);
 
-                // Hunter dot
                 const ImU32 hcol = cur_heal ? IM_COL32(110, 240, 130, 255) : IM_COL32(90, 180, 255, 255);
-                dl->AddCircleFilled(ImVec2(hx, hy), 7.5f, hcol, 16);
-                dl->AddCircle(ImVec2(hx, hy), 9.5f, IM_COL32(255, 255, 255, 210), 16, 1.5f);
+                dl->AddCircleFilled(ImVec2(hx, hy), 8.0f, hcol, 16);
+                dl->AddCircle(ImVec2(hx, hy), 10.5f, IM_COL32(255, 255, 255, 220), 16, 1.5f);
 
-                // Top & bottom HUD bars on canvas
                 char top_hud[160];
                 std::snprintf(top_hud, sizeof top_hud, "%s (#%d) %.0f%% | HP %.0f%% %s",
                               cur_move.c_str(), cur_action_id, cur_prob * 100.0f, cur_hp * 100.0f,
                               cur_enraged ? "[ENRAGE]" : (cur_fatigued ? "[FATIGUE]" : ""));
-                dl->AddRectFilled(ImVec2(p0.x + 4, p0.y + 4), ImVec2(p0.x + sz.x - 4, p0.y + 24), IM_COL32(10, 14, 20, 200), 4.0f);
-                dl->AddText(ImVec2(p0.x + 10, p0.y + 7), IM_COL32(240, 244, 250, 255), top_hud);
+                dl->AddRectFilled(ImVec2(p0.x + 6, p0.y + 6), ImVec2(p0.x + sz.x - 6, p0.y + 28), IM_COL32(10, 14, 20, 210), 4.0f);
+                dl->AddText(ImVec2(p0.x + 12, p0.y + 10), IM_COL32(240, 244, 250, 255), top_hud);
 
                 char bot_hud[128];
                 std::snprintf(bot_hud, sizeof bot_hud, "Dist: %.0f cm | Yaw: %.0f deg | %s",
                               cur_dist, cur_ang, sim_manual_hunter ? "Drag Mode" : "Replay");
-                dl->AddText(ImVec2(p0.x + 8, p0.y + sz.y - 18), IM_COL32(165, 180, 200, 230), bot_hud);
+                dl->AddText(ImVec2(p0.x + 10, p0.y + sz.y - 20), IM_COL32(170, 185, 205, 235), bot_hud);
             }
             ImGui::EndChild();
 
             ImGui::SameLine();
 
-            // Right: Diversity summary + Colored Move Usage Bars + Scenario Breakdown
-            ImGui::BeginChild("ai-arena-stats", ImVec2(0.0f, arena_sz), true);
+            ImGui::BeginChild("ai-arena-stats", ImVec2(0.0f, right_avail_h), true);
             {
-                ImGui::TextColored(ui::g_pal.ok, "%s: %.3f | %s: %.1f%% (%d %s)",
+                ImGui::TextColored(ui::g_pal.ok, "%s: %.3f | %s: %.1f%%",
                                    tr("Diversity", "多样性"), ai_sim_json.value("diversity_score", 0.0),
-                                   tr("Repeat", "复读率"), ai_sim_json.value("repeat_rate", 0.0) * 100.0,
-                                   ai_sim_json.value("steps", 0), tr("turns", "回合"));
+                                   tr("Repeat", "复读率"), ai_sim_json.value("repeat_rate", 0.0) * 100.0);
                 ImGui::Separator();
                 if (ai_sim_json.contains("move_usage") && ai_sim_json["move_usage"].is_array()) {
-                    ImGui::TextUnformatted(tr("Move Usage Distribution:", "各招式出招占比:"));
+                    ImGui::TextUnformatted(tr("Move Usage:", "各招式占比:"));
                     for (const auto& u : ai_sim_json["move_usage"]) {
                         const float share = u.value("share", 0.0f);
                         char lbl[96];
@@ -476,14 +502,14 @@ void MlAiPanel::draw(const BridgeOptions& opt, const char* (*tr)(const char*, co
                 }
                 ImGui::Spacing();
                 ImGui::Separator();
-                ImGui::TextUnformatted(tr("Scenario Top Moves:", "7 大典型场景首选招式:"));
+                ImGui::TextUnformatted(tr("7 Scenarios:", "7 大场景首选:"));
                 for (const auto& sc : ai_sim_json["scenarios"]) {
                     std::string row = sc.value("scenario", "") + ": ";
                     bool first = true;
                     for (const auto& mv : sc["top_moves"]) {
                         if (!first) row += ", ";
                         first = false;
-                        char buf[96];
+                        char buf[64];
                         std::snprintf(buf, sizeof buf, "%s %.0f%%", mv.value("id", "").c_str(), mv.value("prob", 0.0) * 100.0);
                         row += buf;
                     }
@@ -492,29 +518,7 @@ void MlAiPanel::draw(const BridgeOptions& opt, const char* (*tr)(const char*, co
             }
             ImGui::EndChild();
         }
-
-        ImGui::Spacing();
-        ImGui::Separator();
-        const char* targets[] = {"Lua (.lua)", "C99 Single-Header (.h)"};
-        ImGui::SetNextItemWidth(200.0f);
-        ImGui::Combo(tr("Export Target", "导出语言"), &ai_export_target, targets, 2);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(260.0f);
-        ImGui::InputText("##ai-export-path", &ai_export_path);
-        ImGui::SameLine();
-        if (ImGui::Button(tr("Export Code", "导出模组代码"))) {
-            json out;
-            int rc = 0;
-            std::string err;
-            const std::string tgt = ai_export_target == 0 ? "lua" : "c";
-            if (run_rmtool_json(opt, {"ai", "export", ai_brain_path, "--target", tgt, "-o", ai_export_path, "--json"}, out, rc, err) && rc == 0) {
-                status = std::string(tr("Exported code: ", "已导出模组代码: ")) + ai_export_path;
-                status_is_error = false;
-            } else {
-                status = err;
-                status_is_error = true;
-            }
-        }
+        ImGui::EndChild();
         ImGui::EndTabItem();
     }
 
