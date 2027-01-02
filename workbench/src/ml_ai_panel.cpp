@@ -26,7 +26,7 @@ void MlAiPanel::refresh_models(const BridgeOptions& opt) {
     json out;
     int rc = 0;
     std::string err;
-    if (run_rmtool_json(opt, {"ml", "info"}, out, rc, err) && rc == 0) {
+    if (run_rmtool_json(opt, {"ml", "info", "--json"}, out, rc, err) && rc == 0) {
         models_json = std::move(out);
         models_loaded = true;
     } else {
@@ -37,6 +37,21 @@ void MlAiPanel::refresh_models(const BridgeOptions& opt) {
 
 void MlAiPanel::draw(const BridgeOptions& opt, const char* (*tr)(const char*, const char*)) {
     if (!models_loaded) refresh_models(opt);
+    const bool ai_demo = !env_value("RM_WB_AI_SANDBOX_DEMO").empty();
+    if (ai_demo && !ai_sim_json.contains("scenarios")) {
+        const std::string sp = "/tmp/rmwb_demo_spec.json";
+        const std::string bp = "/tmp/rmwb_demo_brain.rmnet";
+        json o1, o2, o3;
+        int rc = 0;
+        std::string err;
+        run_rmtool_json(opt, {"ai", "init", "--monster-id", "rathalos-demo", "--name", "雄火龙演示", "-o", sp, "--json"}, o1, rc, err);
+        if (run_rmtool_json(opt, {"ai", "train", sp, "-o", bp, "--samples", "800", "--epochs", "25", "--json"}, o2, rc, err))
+            ai_train_json = std::move(o2);
+        if (run_rmtool_json(opt, {"ai", "sim", bp, "--steps", "300", "--json"}, o3, rc, err))
+            ai_sim_json = std::move(o3);
+        ai_spec_path = sp;
+        ai_brain_path = bp;
+    }
 
     if (!status.empty()) {
         ImGui::TextColored(status_is_error ? ui::g_pal.err : ui::g_pal.ok, "%s", status.c_str());
@@ -52,7 +67,7 @@ void MlAiPanel::draw(const BridgeOptions& opt, const char* (*tr)(const char*, co
             json out;
             int rc = 0;
             std::string err;
-            if (run_rmtool_json(opt, {"ml", "adapt"}, out, rc, err) && rc == 0) {
+            if (run_rmtool_json(opt, {"ml", "adapt", "--json"}, out, rc, err) && rc == 0) {
                 const size_t n = out.contains("updated") ? out["updated"].size() : 0;
                 status = n > 0 ? tr("Personal models adapted from feedback.", "已根据个人反馈微调专属模型！")
                                : out.value("message", "No feedback recorded yet.");
@@ -68,7 +83,7 @@ void MlAiPanel::draw(const BridgeOptions& opt, const char* (*tr)(const char*, co
             json out;
             int rc = 0;
             std::string err;
-            if (run_rmtool_json(opt, {"ml", "reset"}, out, rc, err) && rc == 0) {
+            if (run_rmtool_json(opt, {"ml", "reset", "--json"}, out, rc, err) && rc == 0) {
                 status = tr("Reverted personal overrides to factory weights.", "已还原为出厂权重。");
                 status_is_error = false;
                 refresh_models(opt);
@@ -113,7 +128,7 @@ void MlAiPanel::draw(const BridgeOptions& opt, const char* (*tr)(const char*, co
         ImGui::InputTextWithHint("##ml-log-path", tr("Path to log.txt...", "输入 log.txt 路径..."), &log_path);
         ImGui::SameLine();
         if (ImGui::Button(tr("Diagnose Log", "诊断日志")) && !log_path.empty()) {
-            std::vector<std::string> args = {"ml", "diagnose", log_path};
+            std::vector<std::string> args = {"ml", "diagnose", log_path, "--json"};
             if (use_trinity) args.push_back("--trinity");
             json out;
             int rc = 0;
@@ -153,7 +168,7 @@ void MlAiPanel::draw(const BridgeOptions& opt, const char* (*tr)(const char*, co
                 json out;
                 int rc = 0;
                 std::string err;
-                if (run_rmtool_json(opt, {"ml", "feedback", "log", log_path, "--label", kLogLabels[feedback_label_idx]}, out, rc, err) && rc == 0) {
+                if (run_rmtool_json(opt, {"ml", "feedback", "log", log_path, "--label", kLogLabels[feedback_label_idx], "--json"}, out, rc, err) && rc == 0) {
                     status = tr("Feedback saved! Click 'Adapt Personal Models' to update weights.", "已记录反馈！点击上方「用个人履历微调模型」生效。");
                     status_is_error = false;
                 } else {
@@ -169,7 +184,7 @@ void MlAiPanel::draw(const BridgeOptions& opt, const char* (*tr)(const char*, co
         ImGui::InputTextWithHint("##ml-mot-path", tr("Path to motion.json...", "输入 motion.json 路径..."), &motion_path);
         ImGui::SameLine();
         if (ImGui::Button(tr("Check Motion", "检测动作")) && !motion_path.empty()) {
-            std::vector<std::string> args = {"ml", "check-motion", motion_path};
+            std::vector<std::string> args = {"ml", "check-motion", motion_path, "--json"};
             if (use_trinity) args.push_back("--trinity");
             json out;
             int rc = 0;
@@ -198,7 +213,8 @@ void MlAiPanel::draw(const BridgeOptions& opt, const char* (*tr)(const char*, co
     }
 
     // Sub-tab 2: Monster AI Policy Trainer
-    if (ImGui::BeginTabItem(tr("Monster AI Trainer (RmMonsterHookV1)", "怪物 AI 策略训练器"))) {
+    const ImGuiTabItemFlags ai_flags = ai_demo ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
+    if (ImGui::BeginTabItem(tr("Monster AI Trainer (RmMonsterHookV1)", "怪物 AI 策略训练器"), nullptr, ai_flags)) {
         ImGui::TextWrapped("%s", tr(
             "Train compact INT8 neural policies for RmMonsterHookV1 (event 43/44) with zero RM API changes, test in the offline sandbox, and export standalone Lua or C99 code.",
             "免改 RM API，离线训练轻量化 INT8 怪物 AI 策略（对接 RmMonsterHookV1 事件 43/44），在离线沙盒看各距离出招分布，并一键导出零依赖 Lua / C99 模组代码。"));
@@ -212,7 +228,7 @@ void MlAiPanel::draw(const BridgeOptions& opt, const char* (*tr)(const char*, co
             json out;
             int rc = 0;
             std::string err;
-            if (run_rmtool_json(opt, {"ai", "init", "--monster-id", ai_monster_id, "--name", ai_monster_name, "-o", ai_spec_path}, out, rc, err) && rc == 0) {
+            if (run_rmtool_json(opt, {"ai", "init", "--monster-id", ai_monster_id, "--name", ai_monster_name, "-o", ai_spec_path, "--json"}, out, rc, err) && rc == 0) {
                 status = std::string(tr("Template written: ", "已生成模板: ")) + ai_spec_path;
                 status_is_error = false;
             } else {
@@ -231,7 +247,7 @@ void MlAiPanel::draw(const BridgeOptions& opt, const char* (*tr)(const char*, co
         if (ImGui::Button(tr("Train Monster AI", "开始训练怪物 AI"))) {
             std::vector<std::string> args = {
                 "ai", "train", ai_spec_path, "-o", ai_brain_path,
-                "--samples", std::to_string(ai_samples), "--epochs", std::to_string(ai_epochs),
+                "--samples", std::to_string(ai_samples), "--epochs", std::to_string(ai_epochs), "--json",
             };
             if (!ai_hidden.empty() && ai_resume_path.empty()) {
                 args.push_back("--hidden");
@@ -262,7 +278,7 @@ void MlAiPanel::draw(const BridgeOptions& opt, const char* (*tr)(const char*, co
             json out;
             int rc = 0;
             std::string err;
-            if (run_rmtool_json(opt, {"ai", "sim", ai_brain_path, "--steps", "400"}, out, rc, err) && rc == 0) {
+            if (run_rmtool_json(opt, {"ai", "sim", ai_brain_path, "--steps", "400", "--json"}, out, rc, err) && rc == 0) {
                 ai_sim_json = std::move(out);
                 status = tr("Sandbox simulation complete.", "离线战斗沙盒测试完成。");
                 status_is_error = false;
@@ -491,7 +507,7 @@ void MlAiPanel::draw(const BridgeOptions& opt, const char* (*tr)(const char*, co
             int rc = 0;
             std::string err;
             const std::string tgt = ai_export_target == 0 ? "lua" : "c";
-            if (run_rmtool_json(opt, {"ai", "export", ai_brain_path, "--target", tgt, "-o", ai_export_path}, out, rc, err) && rc == 0) {
+            if (run_rmtool_json(opt, {"ai", "export", ai_brain_path, "--target", tgt, "-o", ai_export_path, "--json"}, out, rc, err) && rc == 0) {
                 status = std::string(tr("Exported code: ", "已导出模组代码: ")) + ai_export_path;
                 status_is_error = false;
             } else {
