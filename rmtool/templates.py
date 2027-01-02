@@ -462,6 +462,7 @@ def create(
     *,
     template: str | None = None,
     kind: str | None = None,
+    abi: int | None = None,
     dest: str | None = None,
     name: str | None = None,
     author: str | None = None,
@@ -476,10 +477,16 @@ def create(
     if template not in TEMPLATES:
         raise TemplateError("未知模板 '" + template + "'；可用: " + ", ".join(TEMPLATES))
     simple_kind = SIMPLE_TEMPLATES.get(template)
+    if abi is not None and simple_kind != "native":
+        raise TemplateError("--abi / --v18 仅适用于 --kind native 模板")
+    if abi is not None and abi not in (5, 18):
+        raise TemplateError("--abi 仅支持 5 或 18")
     if simple_kind is not None:
         if kind and kind != simple_kind:
             raise TemplateError("--template " + template + " 与 --kind " + kind + " 不匹配")
         args = [mod_id, "--kind", simple_kind]
+        if abi is not None:
+            args += ["--abi", str(abi)]
         if dest:
             args += ["--dest", dest]
         if name:

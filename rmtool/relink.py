@@ -20,6 +20,8 @@ TOOL_SCRIPTS = {
     "check": "rmod_check.py",
     "audit": "rmod_audit.py",
     "pack": "rmod_pack.py",
+    "compat": "rmod_compat.py",
+    "identity": "rmod_identity.py",
 }
 
 #: Tools that every supported Relink checkout must provide.
