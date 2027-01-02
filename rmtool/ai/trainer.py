@@ -70,6 +70,7 @@ def _train_numpy(
     epochs: int,
     lr: float,
     seed: int,
+    init_weights: list[tuple[list[list[float]], list[float]]] | None = None,
 ) -> tuple[list[tuple[str, str, list[list[float]], list[float]]], float]:
     import numpy as np
 
@@ -78,12 +79,16 @@ def _train_numpy(
     Y = np.asarray(ys, dtype=np.float32)
     dims = [X.shape[1]] + list(hidden_dims) + [Y.shape[1]]
     n_layers = len(dims) - 1
-    Ws = [
-        rng.normal(0.0, math.sqrt(2.0 / dims[i]) if i < n_layers - 1 else math.sqrt(1.0 / dims[i]),
-                   size=(dims[i + 1], dims[i])).astype(np.float32)
-        for i in range(n_layers)
-    ]
-    bs = [np.zeros((dims[i + 1],), dtype=np.float32) for i in range(n_layers)]
+    if init_weights is not None:
+        Ws = [np.asarray(w, dtype=np.float32) for w, _ in init_weights]
+        bs = [np.asarray(b, dtype=np.float32) for _, b in init_weights]
+    else:
+        Ws = [
+            rng.normal(0.0, math.sqrt(2.0 / dims[i]) if i < n_layers - 1 else math.sqrt(1.0 / dims[i]),
+                       size=(dims[i + 1], dims[i])).astype(np.float32)
+            for i in range(n_layers)
+        ]
+        bs = [np.zeros((dims[i + 1],), dtype=np.float32) for i in range(n_layers)]
     mW = [np.zeros_like(w) for w in Ws]
     sW = [np.zeros_like(w) for w in Ws]
     mb = [np.zeros_like(b) for b in bs]
@@ -149,17 +154,22 @@ def _train_pure_python(
     epochs: int,
     lr: float,
     seed: int,
+    init_weights: list[tuple[list[list[float]], list[float]]] | None = None,
 ) -> tuple[list[tuple[str, str, list[list[float]], list[float]]], float]:
     """Zero-dependency pure-Python SGD+momentum fallback when NumPy is absent."""
     rng = random.Random(seed)
     dims = [len(xs[0])] + list(hidden_dims) + [len(ys[0])]
     n_layers = len(dims) - 1
-    Ws = [
-        [[rng.gauss(0.0, math.sqrt(2.0 / dims[i]) if i < n_layers - 1 else math.sqrt(1.0 / dims[i]))
-          for _ in range(dims[i])] for _ in range(dims[i + 1])]
-        for i in range(n_layers)
-    ]
-    bs = [[0.0] * dims[i + 1] for i in range(n_layers)]
+    if init_weights is not None:
+        Ws = [[list(row) for row in w] for w, _ in init_weights]
+        bs = [list(b) for _, b in init_weights]
+    else:
+        Ws = [
+            [[rng.gauss(0.0, math.sqrt(2.0 / dims[i]) if i < n_layers - 1 else math.sqrt(1.0 / dims[i]))
+              for _ in range(dims[i])] for _ in range(dims[i + 1])]
+            for i in range(n_layers)
+        ]
+        bs = [[0.0] * dims[i + 1] for i in range(n_layers)]
     vW = [[[0.0] * dims[i] for _ in range(dims[i + 1])] for i in range(n_layers)]
     vb = [[0.0] * dims[i + 1] for i in range(n_layers)]
 
@@ -236,24 +246,43 @@ def train_monster_ai(
     *,
     samples: int = 2400,
     epochs: int = 40,
-    lr: float = 3.5e-3,
+    lr: float | None = None,
     trace_path: str | Path | None = None,
+    trace_weight: int = 4,
+    resume_path: str | Path | None = None,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Train a Monster AI policy network and save it as a compact INT8 .rmnet file."""
+    """Train or incrementally fine-tune a Monster AI policy network and save as INT8 .rmnet."""
     t0 = time.perf_counter()
     moves = spec.get("moves", [])
     if len(moves) < 2:
         raise ValueError("Monster AI spec must define at least 2 moves")
-    hidden_dims = [int(h) for h in spec.get("hidden_dims", [64, 32])]
-    xs, ys = sample_training_data(spec, n_samples=samples, trace_path=trace_path, seed=seed)
+
+    init_weights: list[tuple[list[list[float]], list[float]]] | None = None
+    if resume_path is not None:
+        base_net = RmNet.load(resume_path)
+        if base_net.task != "monster_ai":
+            raise ValueError(f"--resume model has task={base_net.task!r}, expected 'monster_ai'")
+        if base_net.layers[0].in_dim != STATE_DIM or base_net.layers[-1].out_dim != len(moves):
+            raise ValueError(
+                f"--resume shape mismatch: model is {base_net.layers[0].in_dim}->{base_net.layers[-1].out_dim}, "
+                f"spec expects {STATE_DIM}->{len(moves)}"
+            )
+        hidden_dims = [ly.out_dim for ly in base_net.layers[:-1]]
+        init_weights = [(ly.weights, ly.bias) for ly in base_net.layers]
+        eff_lr = float(lr) if lr is not None else 1.5e-3
+    else:
+        hidden_dims = [int(h) for h in spec.get("hidden_dims", [64, 32])]
+        eff_lr = float(lr) if lr is not None else 3.5e-3
+
+    xs, ys = sample_training_data(spec, n_samples=samples, trace_path=trace_path, trace_weight=trace_weight, seed=seed)
 
     backend = "numpy"
     try:
-        layers, val_top1 = _train_numpy(xs, ys, hidden_dims, epochs=epochs, lr=lr, seed=seed)
+        layers, val_top1 = _train_numpy(xs, ys, hidden_dims, epochs=epochs, lr=eff_lr, seed=seed, init_weights=init_weights)
     except ImportError:
         backend = "pure_python"
-        layers, val_top1 = _train_pure_python(xs, ys, hidden_dims, epochs=epochs, lr=lr, seed=seed)
+        layers, val_top1 = _train_pure_python(xs, ys, hidden_dims, epochs=epochs, lr=eff_lr, seed=seed, init_weights=init_weights)
 
     meta = {
         "name": f"monster-ai-{spec.get('monster_id', 'custom')}",
@@ -266,6 +295,7 @@ def train_monster_ai(
             "state_names": STATE_NAMES,
             "temperature": float(spec.get("temperature", 0.9)),
             "repeat_penalty": float(spec.get("repeat_penalty", 0.55)),
+            "resumed_from": str(resume_path) if resume_path else None,
             "moves": [
                 {
                     "id": m["id"],
@@ -279,16 +309,17 @@ def train_monster_ai(
         },
     }
     n_params = _save_rmnet_pure(out_path, meta, layers, quant="i8")
-    # Quick quantized verification using zero-dep RmNet
     net = RmNet.load(out_path)
+    n_chk = min(120, len(xs))
     i8_ok = sum(
-        1 for x, y in zip(xs[-120:], ys[-120:])
+        1 for x, y in zip(xs[-n_chk:], ys[-n_chk:])
         if max(range(len(moves)), key=lambda j: net.predict(x)[j]) == max(range(len(moves)), key=lambda j: y[j])
-    ) / min(120, len(xs))
+    ) / n_chk
     return {
         "output": str(out_path),
         "monster_id": spec.get("monster_id", "custom"),
         "backend": backend,
+        "resumed": resume_path is not None,
         "samples": len(xs),
         "params": n_params,
         "bytes": Path(out_path).stat().st_size,

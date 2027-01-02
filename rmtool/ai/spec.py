@@ -1,6 +1,7 @@
 """Declarative Monster AI specification, 16-dim combat state encoder, and soft-target teacher."""
 from __future__ import annotations
 
+import csv
 import json
 import math
 import random
@@ -194,20 +195,71 @@ def teacher_move_probs(spec: dict[str, Any], ctx: dict[str, Any]) -> list[float]
     return [e / s for e in exps]
 
 
+def _parse_bool(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val != 0
+    return str(val).strip().lower() in ("1", "true", "yes", "y", "on")
+
+
+def _load_trace_rows(trace_path: str | Path) -> list[dict[str, Any]]:
+    p = Path(trace_path)
+    text = p.read_text(encoding="utf-8", errors="ignore")
+    suffix = p.suffix.lower()
+    rows: list[dict[str, Any]] = []
+    if suffix == ".csv":
+        bool_cols = {"enraged", "fatigued", "airborne", "hunter_healing", "hunter_down", "prev_move_hit"}
+        reader = csv.DictReader(text.splitlines())
+        for raw in reader:
+            row: dict[str, Any] = {}
+            for k, v in raw.items():
+                if not k or v is None or v == "":
+                    continue
+                kk = k.strip()
+                vv = v.strip()
+                if kk in bool_cols:
+                    row[kk] = _parse_bool(vv)
+                elif kk == "move_id":
+                    row[kk] = vv
+                else:
+                    try:
+                        row[kk] = int(vv) if vv.lstrip("-").isdigit() else float(vv)
+                    except ValueError:
+                        row[kk] = vv
+            if row:
+                rows.append(row)
+        return rows
+    stripped = text.strip()
+    if stripped.startswith("["):
+        arr = json.loads(stripped)
+        if isinstance(arr, list):
+            return [r for r in arr if isinstance(r, dict)]
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        row = json.loads(line)
+        if isinstance(row, dict):
+            rows.append(row)
+    return rows
+
+
 def sample_training_data(
     spec: dict[str, Any],
     n_samples: int = 2400,
     trace_path: str | Path | None = None,
+    trace_weight: int = 4,
     seed: int = 42,
 ) -> tuple[list[list[float]], list[list[float]]]:
-    """Generate (state_16d, soft_target_probs) pairs from spec + optional imitation traces."""
+    """Generate (state_16d, soft_target_probs) pairs from spec + optional CSV/JSONL/JSON imitation traces."""
     rng = random.Random(seed)
     moves = spec["moves"]
     n_moves = len(moves)
     xs: list[list[float]] = []
     ys: list[list[float]] = []
 
-    for _ in range(n_samples):
+    for _ in range(max(0, n_samples)):
         ctx = {
             "distance": rng.uniform(0.0, 1500.0),
             "angle_deg": rng.uniform(-180.0, 180.0),
@@ -228,15 +280,12 @@ def sample_training_data(
         xs.append(encode_state(ctx, n_moves))
         ys.append(teacher_move_probs(spec, ctx))
 
-    # Optional Imitation Learning (Behavior Cloning) from JSONL combat traces
+    # Optional Imitation Learning (Behavior Cloning) from CSV / JSONL / JSON combat traces
     if trace_path:
         id_to_idx = {m["id"]: i for i, m in enumerate(moves)}
         act_to_idx = {int(m["action_id"]): i for i, m in enumerate(moves)}
-        for line in Path(trace_path).read_text(encoding="utf-8", errors="ignore").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            row = json.loads(line)
+        reps = max(1, int(trace_weight))
+        for row in _load_trace_rows(trace_path):
             chosen = row.get("move_id")
             idx = id_to_idx.get(chosen) if isinstance(chosen, str) else act_to_idx.get(int(row.get("action_id", -1)))
             if idx is None:
@@ -244,9 +293,10 @@ def sample_training_data(
             onehot = [0.02 / n_moves] * n_moves
             onehot[idx] += 0.98
             state_vec = encode_state(row.get("state", row), n_moves)
-            # Repeat real trace transitions 4x so imitation signal strongly shapes the policy
-            for _r in range(4):
+            for _r in range(reps):
                 xs.append(state_vec)
                 ys.append(onehot)
 
+    if not xs:
+        raise ValueError("No training samples available (set --samples > 0 or provide valid --traces)")
     return xs, ys
