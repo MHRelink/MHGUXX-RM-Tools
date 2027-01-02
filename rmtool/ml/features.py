@@ -96,7 +96,7 @@ def extract_log_features(text: str) -> list[float]:
     for idx, pat in enumerate(_LOG_PATTERNS):
         hits = len(pat.findall(text))
         if hits:
-            vec[idx] = math.log1p(hits) / 3.0
+            vec[idx] = min(math.log1p(hits) / 1.5, 1.5)
     # 96..183: hashed token buckets (88 dims)
     tokens = re.findall(r"[a-zA-Z_][a-zA-Z0-9_.:/-]{2,31}|0x[0-9a-fA-F]{4,8}", text.lower())
     for tok in tokens[:4000]:
@@ -106,7 +106,7 @@ def extract_log_features(text: str) -> list[float]:
     max_b = max(vec[96:184]) if any(vec[96:184]) else 1.0
     for i in range(96, 184):
         if vec[i]:
-            vec[i] = math.log1p(vec[i]) / math.log1p(max_b)
+            vec[i] = (math.log1p(vec[i]) / math.log1p(max_b)) * 0.35
     # 184..191: structural summary stats
     err_lines = sum(1 for ln in lines if "error" in ln.lower() or "fail" in ln.lower() or "fatal" in ln.lower())
     warn_lines = sum(1 for ln in lines if "warn" in ln.lower())

@@ -152,8 +152,10 @@ class RmNet:
             head = "head_motion"
         else:
             raise ValueError(f"Unknown trinity task: {task_name}")
-        h = self.by_name["trunk_1"].forward(h + onehot)
-        h = self.by_name["trunk_2"].forward(h)
+        h = h + onehot
+        for ly in self.layers:
+            if ly.name.startswith("trunk_"):
+                h = ly.forward(h)
         return self.by_name[head].forward(h)
 
     def predict(self, x: list[float], task_name: str | None = None) -> list[float]:
