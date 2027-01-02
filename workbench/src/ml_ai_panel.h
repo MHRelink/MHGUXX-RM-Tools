@@ -36,6 +36,15 @@ struct MlAiPanel {
     nlohmann::json ai_train_json;
     nlohmann::json ai_sim_json;
 
+    // Visual 2D Combat Arena Sandbox state
+    bool sim_playing = true;
+    int sim_turn_idx = 0;
+    float sim_accum_sec = 0.0f;
+    float sim_speed_hz = 1.6f;
+    bool sim_manual_hunter = false;
+    float sim_hunter_dist = 320.0f;
+    float sim_hunter_angle = 15.0f;
+
     std::string status;
     bool status_is_error = false;
     std::string log;
