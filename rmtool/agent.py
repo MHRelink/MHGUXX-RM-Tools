@@ -62,7 +62,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 INSTRUCTIONS = (
     "MHGUXX-Relink Runtime Mods (RM API) authoring toolchain, exposed over MCP. "
-    "Read-only tools (doctor, info, catalog, api, check, inspect, audit, explain, deps, load_plan, log_review, compat, universal, "
+    "Read-only tools (doctor, info, catalog, api, check, inspect, audit, explain, deps, load_plan, motion_review, log_review, compat, universal, "
     "locale_report, templates, presets, release_review, index_verify, coexist, list) are always available. "
     "Write tools (new, content_new, content_batch, release, index, ci_init, pack, install) are refused "
     "with a policy error unless the server was started with --allow-write; ask the user before using them. "
@@ -510,6 +510,15 @@ def _build_load_plan(params: dict[str, Any], ctx: CallContext) -> list[str]:
     if siblings is not None and siblings not in roots:
         roots.append(str(siblings))
     return ["load-plan", *roots]
+
+
+def _build_motion_review(params: dict[str, Any], ctx: CallContext) -> list[str]:
+    args = ["motion-review", params["trace"], "--slot", str(params["slot"])]
+    if params.get("window_ms") is not None:
+        args += ["--window-ms", str(params["window_ms"])]
+    if params.get("baseline") is not None:
+        args += ["--baseline", params["baseline"]]
+    return args
 
 
 def _build_log_review(params: dict[str, Any], ctx: CallContext) -> list[str]:
@@ -1035,6 +1044,21 @@ _TOOLS: list[Tool] = [
         write=False,
         build=_build_load_plan,
         path_args=("mods", "siblings"),
+    ),
+    Tool(
+        name="motion_review",
+        title="Review motion travel",
+        description="Measure sampled XZ travel per continuous slot in local RM trace CSV files.",
+        schema=_schema({
+            "trace": _path("CSV with trial,time,slot,x,z."),
+            "slot": _int("Motion slot number, 0..65535."),
+            "window_ms": _int("Sampling window, 1..60000 milliseconds, default 400."),
+            "baseline": _path("Optional earlier trace with the same route."),
+        }, required=("trace", "slot")),
+        annotations=_annotations(write=False),
+        write=False,
+        build=_build_motion_review,
+        path_args=("trace", "baseline"),
     ),
     Tool(
         name="log_review",

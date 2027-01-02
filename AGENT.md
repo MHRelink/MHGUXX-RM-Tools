@@ -50,7 +50,7 @@ tools such as `doctor`, `presets`, `explain --list`, `deps`, `load_plan`, `coexi
 
 | Rule | What it means in practice |
 |---|---|
-| **Read-only by default** | 20 read-only tools are available. Some require configured checkouts. The 8 write tools (`new`, `content_new`, `content_batch`, `release`, `index`, `ci_init`, `pack`, `install`) are **refused** with `isError=true` / policy error (exit 2) unless the server/CLI was started with `--allow-write`. |
+| **Read-only by default** | 21 read-only tools are available. Some require configured checkouts. The 8 write tools (`new`, `content_new`, `content_batch`, `release`, `index`, `ci_init`, `pack`, `install`) are **refused** with `isError=true` / policy error (exit 2) unless the server/CLI was started with `--allow-write`. |
 | **Roots confine every path** | Every tool path argument (mod dirs, `dest`, `out`, `key`/`pub`/`sig`, `spec_path`, `assets_dir`, …) is resolved **symlink-safe** and must stay inside one of the `--root` directories. Relative paths resolve against the **first** `--root` (default: cwd); absolute paths must already be inside a root. `..` traversal and symlinks that point outside are denied for reads *and* writes. |
 | **Derived outputs stay inside roots** | Defaults are explicit and confined: `new`/`content_new` require `dest`; `release` defaults to `<first root>/dist`; `install` to `<first root>/runtime_mods`; `pack` to `<mod>/out.rmod`; `ci_init` probes its derived `.github/workflows/rm-mod.yml` path and denies it if it would land outside the roots. |
 | **No shell, no arbitrary file access** | No tool takes a shell command, runs a shell, or reads/writes an arbitrary file. Each call is a subprocess `[python, "-B", "-m", "rmtool", ...] --json` (UTF-8 env, no shell) with a per-call `--timeout` (default 120 s). Tools act on the trusted local Relink checkout and workspace; upstream SDK scripts under `--relink` are trusted code. |
@@ -59,13 +59,13 @@ tools such as `doctor`, `presets`, `explain --list`, `deps`, `load_plan`, `coexi
 | **stdout is protocol-only** | `rmtool mcp` writes only JSON-RPC messages to stdout. Diagnostics go to stderr, or to a JSONL `--log-file` (then stderr stays quiet). Never parse stderr as protocol data. |
 | **`--relink` / `--ports` / `--log-file` are operator config** | These server/CLI options are trusted inputs supplied by the human/launcher, not by tool arguments; they are not confined by `--root`. Point `--relink` only at a trustworthy MHGUXX-Relink checkout. |
 
-## Tool matrix (28 tools: 20 read-only + 8 write)
+## Tool matrix (29 tools: 21 read-only + 8 write)
 
 `mode` = `read` (always available) or `write` (requires `--allow-write`). **Relink** = needs a
 resolved MHGUXX-Relink checkout. Full argument schemas: `rmtool agent manifest --json` or
 [docs/AGENT-INTEGRATION.md](docs/AGENT-INTEGRATION.md#tool-reference).
 
-### Read-only (20)
+### Read-only (21)
 
 | Tool | Relink | Purpose / key arguments |
 |---|---|---|
@@ -80,6 +80,7 @@ resolved MHGUXX-Relink checkout. Full argument schemas: `rmtool agent manifest -
 | `deps` | no | Dependency/version/conflict/advisory/load-order analysis. `target`, `siblings?`. Exit 1 with JSON for problems. |
 | `load_plan` | no | Preflight load plan over mod dirs/root. `mods[]` (≥1), `siblings?`. Exit 1 with JSON for blocking problems. |
 | `log_review` | no | Read one local RM `log` and optionally compare post-load errors with a `baseline` log. Keep private excerpts local. |
+| `motion_review` | no | Compare sampled horizontal movement for one motion slot in local trace CSV files. |
 | `compat` | no | Check `mods[]` IDs against a trusted team registry. Start the server with an absolute `MHGUXX_COMPAT` path. |
 | `universal` | no | Validate `stage` and optional `resources[]` names for Windows x64 and Android ARM64. No ZIP output. |
 | `locale_report` | no | Compare `locales/*.ini` against a reference language. `mod`, `ref?`, `langs?[]`. Exit 1 with JSON for issues. |
@@ -169,7 +170,7 @@ alone. `agent call` exits `0` (ok), `1` (tool failure with structured result), `
 
 - Synchronous request/response only: no MCP progress notifications, cancellation, streaming,
   sampling, elicitation, resources or prompts. Long calls block that request; use `--timeout`.
-- No arbitrary file read/write or shell tool; only the 28 registered tools, confined to `--root`.
+- No arbitrary file read/write or shell tool; only the 29 registered tools, confined to `--root`.
 - Local stdio transport only (no HTTP/SSE, no auth, no OAuth). One server process per client.
 - MCP is implemented with the Python standard library (no third-party MCP SDK dependency); it
   targets protocol revisions `2025-06-18`, `2025-03-26`, `2024-11-05` and newline/Content-Length
@@ -189,7 +190,7 @@ alone. `agent call` exits `0` (ok), `1` (tool failure with structured result), `
 - **两种接入方式**：`rmtool mcp`（MCP stdio 服务器，JSON-RPC 2.0，协议 `2025-06-18`，兼容
   `2025-03-26`/`2024-11-05`；默认按行分隔 JSON，自动识别并镜像 `Content-Length` 帧）与
   `rmtool agent call TOOL --args JSON`（无 MCP 客户端时直接调用，同一套策略/信封/退出码）。
-- **先看清单**：`rmtool agent manifest --json`（28 个工具 = 20 只读 + 8 写入，含 JSON Schema、
+- **先看清单**：`rmtool agent manifest --json`（29 个工具 = 21 只读 + 8 写入，含 JSON Schema、
   annotations、安全模型）；`rmtool agent config --root . --relink <Relink>` 生成可直接粘贴的
   `mcpServers` 配置。
 - **安全默认**：只读工具永远可用；8 个写入工具（`new`/`content_new`/`content_batch`/`release`/
