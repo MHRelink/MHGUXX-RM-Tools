@@ -20,7 +20,7 @@ from pathlib import Path
 
 from .relink import RelinkRepo
 
-SECTIONS = ("hooks", "events", "exports", "wasm_imports", "lua_api", "manifest", "content_fields")
+SECTIONS = ("hooks", "events", "exports", "wasm_imports", "lua_api", "manifest", "content_fields", "capabilities")
 
 _REQUIRED_MANIFEST_KEYS = {"id", "name", "version", "kind", "api", "game"}
 
@@ -194,6 +194,33 @@ def content_fields(repo: RelinkRepo) -> list[str]:
     return fields
 
 
+def capabilities(repo: RelinkRepo) -> list[dict[str, object]]:
+    """V18 capability IDs declared with ``#define RM_CAP_*`` in ``runtime/mod_capabilities.h``."""
+    text = _read(repo.root / "runtime" / "mod_capabilities.h")
+    entries: list[dict[str, object]] = []
+    seen: set[int] = set()
+    for match in re.finditer(
+        r"^\s*#define\s+(RM_CAP_(?!FLAG_)[A-Z0-9_]+)\s+(0x[0-9a-fA-F]+)u?(?:\s*//\s*(.*))?$",
+        text,
+        re.M,
+    ):
+        macro = match.group(1)
+        cap_id = int(match.group(2), 16)
+        comment = (match.group(3) or "").strip()
+        if cap_id in seen:
+            continue
+        seen.add(cap_id)
+        entries.append(
+            {
+                "id": f"0x{cap_id:04x}",
+                "macro": macro,
+                "description": comment,
+            }
+        )
+    entries.sort(key=lambda item: int(str(item["id"]), 16))
+    return entries
+
+
 def build_catalog(repo: RelinkRepo, sections: list[str] | tuple[str, ...] | None = None) -> dict[str, object]:
     """Build the selected catalog sections plus basic metadata."""
     selected = list(sections) if sections else list(SECTIONS)
@@ -213,6 +240,7 @@ def build_catalog(repo: RelinkRepo, sections: list[str] | tuple[str, ...] | None
         "lua_api": lua_api,
         "manifest": manifest,
         "content_fields": content_fields,
+        "capabilities": capabilities,
     }
     for name in selected:
         data[name] = builders[name](repo)

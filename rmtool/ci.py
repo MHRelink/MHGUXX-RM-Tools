@@ -130,7 +130,19 @@ if [ "$MOD_PATH" = "." ]; then
   # clean folder named after the mod id.
   mod_id="$(sed -n 's/^[[:space:]]*id[[:space:]]*=[[:space:]]*//p' mod.ini | head -n 1 | sed 's/[[:space:]][#;].*$//; s/[[:space:]]*$//' | tr -d '\\r')"
   mod_id="${mod_id:-mod}"
-  if ! printf '%s' "$mod_id" | grep -Eq '^[A-Za-z0-9._-]{1,48}$' || [ "$mod_id" = "." ] || [ "$mod_id" = ".." ]; then
+  if ! python - "$mod_id" <<'PY'
+import sys
+s = sys.argv[1]
+b = s.encode("utf-8")
+ok = (
+    bool(s)
+    and len(b) <= 48
+    and s not in (".", "..")
+    and not any(c in "/\\\\" or ord(c) < 0x20 or ord(c) == 0x7F for c in s)
+)
+sys.exit(0 if ok else 1)
+PY
+  then
     echo "invalid mod id in mod.ini: $mod_id" >&2
     exit 1
   fi

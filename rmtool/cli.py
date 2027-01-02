@@ -321,12 +321,14 @@ def cmd_templates(args: argparse.Namespace) -> int:
 def cmd_new(args: argparse.Namespace) -> int:
     if getattr(args, "json", False):
         return _cmd_new_json(args)
+    abi = 18 if getattr(args, "v18", False) else getattr(args, "abi", None)
     try:
         return templates.create(
             _relink(args),
             args.mod_id,
             template=args.template,
             kind=args.kind,
+            abi=abi,
             dest=args.dest,
             name=args.name,
             author=args.author,
@@ -340,6 +342,7 @@ def cmd_new(args: argparse.Namespace) -> int:
 def _cmd_new_json(args: argparse.Namespace) -> int:
     """Additive ``rmtool new --json`` report (used by the agent ``new`` tool)."""
     template = args.template or args.kind
+    abi = 18 if getattr(args, "v18", False) else getattr(args, "abi", None)
     try:
         repo = _relink(args)
         code, out, err = _capture_process_output(
@@ -348,6 +351,7 @@ def _cmd_new_json(args: argparse.Namespace) -> int:
                 args.mod_id,
                 template=args.template,
                 kind=args.kind,
+                abi=abi,
                 dest=args.dest,
                 name=args.name,
                 author=args.author,
@@ -430,6 +434,16 @@ def cmd_check(args: argparse.Namespace) -> int:
 def cmd_audit(args: argparse.Namespace) -> int:
     tool_args = (["--json"] if args.json else []) + list(args.targets)
     return _run_tool("audit", args, tool_args)
+
+
+def cmd_compat_report(args: argparse.Namespace) -> int:
+    tool_args = list(getattr(args, "compat_args", [])) or ["--help"]
+    return _run_tool("compat", args, tool_args)
+
+
+def cmd_identity(args: argparse.Namespace) -> int:
+    tool_args = list(getattr(args, "identity_args", [])) or ["--help"]
+    return _run_tool("identity", args, tool_args)
 
 
 def cmd_pack(args: argparse.Namespace) -> int:
@@ -1544,6 +1558,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_relink(p)
     p.add_argument("mod_id", metavar="MOD_ID", help="mod id (directory name / [mod] id)")
     p.add_argument("--kind", choices=("lua", "native", "wasm"), help="starter kind (delegates to upstream rmod_new.py; local templates are lua-only)")
+    p.add_argument("--abi", type=int, choices=(5, 18), help="native ABI starter version (5 or 18; delegates to rmod_new.py --abi)")
+    p.add_argument("--v18", action="store_true", help="shorthand for --abi 18 with --kind native (V18 capability/lifecycle/environment scaffold)")
     p.add_argument("--template", choices=templates.TEMPLATES, help="starter template: " + ", ".join(templates.TEMPLATES))
     p.add_argument("--dest", metavar="DIR", help="destination root (upstream: rmod_new.py --dest)")
     p.add_argument("--name", help="display name")
@@ -1579,6 +1595,14 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_relink(p)
     p.add_argument("--json", action="store_true", help="capture upstream output as one JSON report (additive; default: raw passthrough)")
     p.set_defaults(func=cmd_pack)
+
+    p = sub.add_parser("compat-report", help="validate/summarize V18 compatibility.json (delegates to rmod_compat.py)")
+    _add_common_relink(p)
+    p.set_defaults(func=cmd_compat_report)
+
+    p = sub.add_parser("identity", help="manage V18 .identity/mapping.json (delegates to rmod_identity.py)")
+    _add_common_relink(p)
+    p.set_defaults(func=cmd_identity)
 
     rel = sub.add_parser(
         "release",
@@ -2229,6 +2253,10 @@ def main(argv: list[str] | None = None) -> int:
         raw_attr: str | None = None
         if getattr(args, "command", None) == "pack":
             raw_attr = "pack_args"
+        elif getattr(args, "command", None) == "compat-report":
+            raw_attr = "compat_args"
+        elif getattr(args, "command", None) == "identity":
+            raw_attr = "identity_args"
         elif getattr(args, "command", None) == "ports" and getattr(args, "ports_command", None) not in (None, "mh4g"):
             raw_attr = "args"
         if raw_attr is None:
@@ -2236,6 +2264,10 @@ def main(argv: list[str] | None = None) -> int:
         setattr(args, raw_attr, list(extras))
     if getattr(args, "command", None) == "pack" and not getattr(args, "pack_args", None):
         args.pack_args = []
+    if getattr(args, "command", None) == "compat-report" and not getattr(args, "compat_args", None):
+        args.compat_args = []
+    if getattr(args, "command", None) == "identity" and not getattr(args, "identity_args", None):
+        args.identity_args = []
     if getattr(args, "command", None) == "ports" and getattr(args, "ports_command", None) and not hasattr(args, "args"):
         args.args = []
     if not getattr(args, "command", None):
